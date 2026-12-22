@@ -1,0 +1,110 @@
+using dc;
+using dc.en;
+using dc.en.inter;
+using dc.pr;
+using Math=System.Math;
+
+namespace DeadCellsMultiplayerMod;
+
+public partial class ModEntry
+{
+    private void CancelManualTeammateTravel(TeammateTravelState why)
+    {
+        if(manualTeammateIntent==null)return;
+        following=0;manualTeammateIntent=null;
+        travelUntil=0;loadingMap="";graphRequested=0;savedMaps=null;expectedFollowSeed=null;
+        TravelStatus(TeammateTravelPolicy.Text(why)+"，没有强制传送。");
+    }
+
+    private static IEnumerable<ZDoor> EnumerateTeammateDoors(Level here,int desiredBranch)
+    {
+        var entities=here.entities;var subLevels=here.game?.subLevels;
+        if(entities==null || subLevels==null)yield break;
+        for(int i=0;i<entities.length;i++)
+        {
+            if(entities.getDyn(i) is not ZDoor {destroyed:false,lockZDoor:false,destMap:{}} door)continue;
+            for(int j=0;j<subLevels.length;j++)
+                if(subLevels.getDyn(j) is Level candidate && candidate.map==door.destMap &&
+                   (desiredBranch==0?!candidate.isSubLevel:candidate.isSubLevel && ComputeCanonicalBranchToken(candidate)==desiredBranch))
+                {yield return door;break;}
+        }
+    }
+
+    private bool TryUseNativeTeammateDoor(ZDoor door)
+    {
+        if(me is not {destroyed:false,life:>0} local || local._level is not {destroyed:false} here ||
+           door.destroyed || door._level!=here || door.destMap==null || door.lockZDoor)return false;
+        // Move only the initiating player's Hero. Never use activateSubLevel as a
+        // substitute for a native rejection; plot/rune locks must still apply.
+        int fromX=local.cx,fromY=local.cy;
+        double fromXr=local.xr,fromYr=local.yr;
+        replayDoor=true;
+        try
+        {
+            local.setPosCase(door.cx,door.cy,null,null);
+            if(!door.canBeActivated(local))
+            {
+                local.setPosCase(fromX,fromY,fromXr,fromYr);
+                return false;
+            }
+            door.onActivate(local,false);
+            nextBeacon=0;
+            return true;
+        }
+        catch
+        {
+            if(!local.destroyed && local._level==here)
+                local.setPosCase(fromX,fromY,fromXr,fromYr);
+            return false;
+        }
+        finally { replayDoor=false; }
+    }
+
+    internal static bool IsNativeTeammateStand(Level level,int x,int y,int? anchorRoom)
+    {
+        if(level.map is not {} map || !TeammateTravelPolicy.InInterior(x,y,map.wid,map.hei) ||
+           map.getRoomAt(x,y) is not {} room ||
+           anchorRoom is int same && room.id!=same)return false;
+        int floor=map.getGroundY(x,y);
+        int ceiling=map.getCeilY(x,y,true,true);
+        if(!TeammateTravelPolicy.HasGroundAndHeadroom(y,floor,ceiling) ||
+           !map.checkCollRect(x,y-1,1,2,false))return false;
+        var es=level.entities;
+        if(es==null || es.length>8000)return false;
+        // Be conservative near an actual native hazard entity rather than spawning
+        // a probe body (which could activate hidden rooms or deal damage).
+        for(int i=0;i<es.length;i++)
+        {
+            if(es.getDyn(i) is not Entity e || e.destroyed || e is not (LevelTrap or FireWall))
+                continue;
+            double dx=Math.Abs(x-e.cx),dy=Math.Abs(y-e.cy);
+            if(e is dc.en.ltrap.Lava or dc.en.ltrap.LavaGiant)
+            {
+                if(dx<=Math.Max(2,e.radius/24.0) && y>=e.cy-2)return false;
+            }
+            else if(dx<=2 && dy<=2)return false;
+        }
+        return true;
+    }
+
+    private static bool TryChooseNativeTeammateArrival(Level level,Location target,out int x,out int y)
+    {
+        x=y=0;
+        var map=level.map;
+        if(map==null || map.getRoomAt(target.X,target.Y) is not {} r ||
+           !IsNativeTeammateStand(level,target.X,target.Y,r.id))return false;
+        foreach(int dx in TeammateTravelPolicy.AdjacentOrder)
+        {
+            int candidate=target.X+dx;
+            if(!IsNativeTeammateStand(level,candidate,target.Y,r.id))continue;
+            // Do not select a nearby coordinate through a separating wall even
+            // if both coordinates share the same room label.
+            bool corridor=true;
+            for(int k=1;k<Math.Abs(dx);k++)
+                corridor&=IsNativeTeammateStand(level,target.X+Math.Sign(dx)*k,target.Y,r.id);
+            if(!corridor)continue;
+            x=candidate;y=target.Y;return true;
+        }
+        return false;
+    }
+}

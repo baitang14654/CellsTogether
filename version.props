@@ -1,0 +1,19 @@
+<Project>
+  <!--
+    《共生 · Cells Together》统一版本配置文件（后续更新版本只需修改此文件！）
+    修改后运行 Together\Build.ps1 或 Together\PackageRelease.ps1，
+    版本号会自动同步到：
+      1) 主界面顶部英文名与版本角标（Cells Together · Alpha 6.6.0 / v1.0.31）
+      2) modinfo.json 与 CellsTogether.dll 程序集版本
+      3) 联机握手版本与日志诊断标记（BuildInfo）
+      4) 分发安装包压缩包文件名与 SHA-256 校验文件
+  -->
+  <PropertyGroup>
+    <ModEnglishName>Cells Together</ModEnglishName>
+    <ModDisplayVersion>Alpha 6.6.0</ModDisplayVersion>
+    <ModPackageTag>Alpha6.6.0</ModPackageTag>
+    <ModSemVer>1.0.31</ModSemVer>
+    <ModInformationalVersion>1.0.31-alpha6.6.0</ModInformationalVersion>
+    <ModProtocolVersion>35031</ModProtocolVersion>
+  </PropertyGroup>
+</Project>

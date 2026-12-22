@@ -1,0 +1,8 @@
+Cells Together / 共生 1.0.31-alpha6.6.0-hybridhero.2
+A community fork of DeadCellsMultiplayerMod by Alexey and contributors.
+Upstream MIT license included in LICENSE.txt.
+https://github.com/vaiserYT/DeadCellsMultiplayerMod
+Source revision 10d895ba389368f57e496b0b6ec7a9c06dd91984
+Changes include party-size HP scaling, synchronized scroll confirmation, chat, shared keys, private gear rolls, host unlock queries, team exits, DLC verification and next-level respawn.
+Requires the original Steam game and DCCM 35.14.2.
+https://github.com/dead-cells-core-modding/core/releases/tag/v35.14.2

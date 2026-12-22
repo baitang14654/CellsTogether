@@ -1,0 +1,5 @@
+<Project>
+  <PropertyGroup Condition="Exists('$(DOTNET_ROOT)\dotnet.exe') and Exists('$(DCCM_MDK_ROOT)\tools\DCCMTool.dll')">
+    <_DCCM_Tools>&quot;$(DOTNET_ROOT)\dotnet.exe&quot; &quot;$(DCCM_MDK_ROOT)\tools\DCCMTool.dll&quot;</_DCCM_Tools>
+  </PropertyGroup>
+</Project>
