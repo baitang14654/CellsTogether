@@ -65,6 +65,7 @@ public partial class ModEntry
 
     internal void NotifyLocalWeaponPrepareFromKingWeaponHooks(Weapon self)
     {
+        if(self!=null && me!=null && SameNativeProxy(self.owner,me))ReleaseArenaGuard();
         if(_netRole == NetRole.None || self == null || me == null)
             return;
 

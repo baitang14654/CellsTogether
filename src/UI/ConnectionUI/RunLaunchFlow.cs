@@ -51,7 +51,7 @@ internal static partial class LobbySession
             initialLevelSeed: null,
             difficulty: bossCells,
             bossCells: bossCells,
-            dlcFlags: 0,
+            dlcFlags: NetRef is {IsHost:true} host ? (ulong)host.CommitContent() : 0,
             saveSlot: ResolveSaveSlotNumber(null),
             route: route,
             targetArena: initialLevelId);
@@ -175,13 +175,15 @@ internal static partial class LobbySession
         // the coordinator has not observed the role transition yet, adopt it here rather than
         // rejecting a valid launch that nothing would ever re-offer.
         var localNet = NetRef;
-        if (localNet != null && localNet.IsAlive && !localNet.IsHost)
+        var client = localNet is { IsAlive: true, IsHost: false } ? localNet : null;
+        if (client != null)
             RunLaunchCoordinator.EnsureClientRoleForIncomingLaunch();
 
         var accepted = RunLaunchCoordinator.TryAcceptRemoteDescriptor(
             descriptor,
             out var ack,
-            out var isNewCommit);
+            out var isNewCommit,
+            client);
 
         // ACK immediately from the receive path. The host waits on a worker so Steam packet polling stays alive.
         NetRef?.SendRunLaunchAck(ack, flush: true);
@@ -275,7 +277,18 @@ internal static partial class LobbySession
         }
     }
 
-    internal static void ReceiveRunLaunchQueuedPayload(string payload)
+    // A door commit is sent only after RUNQUEUED. Queue at the local
+    // confirmed door, never just on RUNEXEC and never wait for EXITCOMMIT.
+    internal static void PrepareClientRushDoor(string? type,bool spectator)
+    {
+        if(NetRef is not {IsAlive:true,IsHost:false} ||
+           RunLaunchCoordinator.GetCurrentRemoteDescriptor() is not {BossRush:true} d ||
+           RunLaunchCoordinator.HasLocalQueued(d.Sequence) ||
+           !RushDoorBarrier.CanQueue(d.Route,type,HasPendingRemoteBossRushLaunch(),spectator))return;
+        NotifyClientLaunchQueued(d.Sequence);
+    }
+
+    internal static void ReceiveRunLaunchQueuedPayload(string payload,int sender,long lease)
     {
         if (!RunLaunchWireCodec.TryDecodeQueued(payload, out var queued, out var decodeError) || queued == null)
         {
@@ -283,7 +296,7 @@ internal static partial class LobbySession
             return;
         }
 
-        RunLaunchCoordinator.ReceiveClientQueued(queued);
+        RunLaunchCoordinator.ReceiveClientQueued(queued,sender,lease);
     }
 
     /// <summary>
@@ -307,7 +320,10 @@ internal static partial class LobbySession
         // The client is invoking the authoritative native loader for this sequence now.
         // Consume it immediately so later host SEED/RUNEXEC rebroadcasts cannot schedule
         // unconsumed_host_launch_seq_* after the world is already built.
-        MarkRemoteLaunchSequenceConsumed(sequence, "client_launch_queued");
+        // Boss Rush opens the custom selector before User.newGame. Keep its
+        // seed available until TryConsumeNextRemoteRunSeed runs in that hook.
+        if(RunLaunchCoordinator.GetCurrentRemoteDescriptor() is not {BossRush:true})
+            MarkRemoteLaunchSequenceConsumed(sequence, "client_launch_queued");
 
         net.SendRunLaunchQueued(queued, flush: true);
         _log?.Information("[NetMod][RunLaunch] Client sent RUNQUEUED seq={Sequence}", sequence);
@@ -319,7 +335,7 @@ internal static partial class LobbySession
     /// client requires the executable authoritative launch (and confirms RUNQUEUED); the host requires
     /// the client's RUNQUEUED. Neither side ever generates its own Boss Rush.
     /// </summary>
-    internal static bool TryBeginLocalBossRushLoad(out string reason)
+    internal static bool TryBeginLocalBossRushLoad(out string reason,DoorReceipt receipt=default)
     {
         reason = string.Empty;
         var net = NetRef;
@@ -339,7 +355,8 @@ internal static partial class LobbySession
             }
             if (!net.HasRemote)
                 return true;
-            if (RunLaunchCoordinator.HasClientQueued(sequence))
+            if (receipt.Valid ? RunLaunchCoordinator.AllRushPeersQueued(sequence,receipt,net)
+                              : RunLaunchCoordinator.HasClientQueued(sequence))
                 return true;
 
             reason = "waiting for friend to queue the same Boss Rush launch";

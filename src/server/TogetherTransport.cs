@@ -5,6 +5,7 @@ public sealed partial class NetNode
     {
         lock (_hostCacheSync) return _cachedHostLevelGraphsByLevelId.ContainsKey(id);
     }
+    internal volatile RescueReceipt? PendingRescue;
     private string? travelPacket;
     internal void SendTravelPacket(int peer,string packet)
     {
@@ -21,28 +22,48 @@ public sealed partial class NetNode
         else if(tcp!=null) _=SendLineToClientSafe(tcp,line);
     }
     internal string? TakeTravelPacket()=>Interlocked.Exchange(ref travelPacket,null);
-    private readonly Queue<(int Sender,long Lease,string Data)> together = new();
+    private readonly Queue<(int Sender,long Lease,string Data,long Epoch,long Until)> together = new();
+    private readonly VisualBacklog frameBudget = new();
     private void ClearTogetherTransport()
     {
+        PendingRescue=null;
         Interlocked.Exchange(ref travelPacket,null);
         lock (together) together.Clear();
     }
-    private void QueueTogether(int sender,string data)
+    private void QueueTogether(int sender,string data,long epoch=0)
     {
-        var split=data.IndexOf('|');
-        if (split>=0 && PersonalSaveBoundary.IsLegacyProgressAction(data[..split])) return;
-        var lease=CombatPlayerLease(sender);
+        if (TogetherDelivery.Retired(data)) return;
+        var lease=epoch!=0?epoch:CombatPlayerLease(sender);
         if (lease==0) return;
         lock (together)
-            if (together.Count < 512) together.Enqueue((sender,lease,data));
+        {
+            long now=Environment.TickCount64;
+#if TOGETHER_QA
+            QaBurstIncoming(sender,data,now);
+#endif
+            frameBudget.Enqueue(together,(sender,lease,data,epoch,TogetherDelivery.Expires(data,now)),now);
+        }
     }
-    internal bool ReadTogether(out (int Sender,string Data) item)
+    internal bool ReadTogether(out (int Sender,string Data) item)=>ReadTimedTogether(out item,out _);
+
+    internal bool ReadTimedTogether(out (int Sender,string Data) item,out long until)
     {
+        until=0;
         lock (together)
         {
+#if TOGETHER_QA
+            if(QaBurstHold()){item=default;return false;}
+            QaCaptureAidMailbox();
+#endif
             while (together.TryDequeue(out var pending))
             {
-                if (pending.Lease!=CombatPlayerLease(pending.Sender)) continue;
+                long lease=pending.Epoch==0 ? CombatPlayerLease(pending.Sender) : 0;
+                var seat=IsHost && pending.Epoch==0 ? Published(pending.Sender) : localSeat;
+                if(!TogetherDelivery.Current(pending,Environment.TickCount64,lease,seat))continue;
+#if TOGETHER_QA
+                QaBurstOut(pending.Sender,pending.Data);
+#endif
+                until=pending.Until;
                 item=(pending.Sender,pending.Data);
                 return true;
             }
@@ -52,8 +73,19 @@ public sealed partial class NetNode
     }
     internal void SendTogetherTo(int peer,string data)
     {
-        if(!IsHost || peer is <2 or >4 || data.Length>508 || data.IndexOfAny(['\r','\n'])>=0) return;
+        if(peer is <1 or >4 || peer==1 && (IsHost || localSeat is not {HostedArena:true}) || data.Length>508 || data.IndexOfAny(['\r','\n'])>=0) return;
         var line="CT1|"+data+"\n";
+        if(!IsHost)
+        {
+            if(localSeat is {Delegated:true} seat && WrapCombat(seat,line,peer) is {} packet)_=SendLineSafe(packet);
+            return;
+        }
+        if(localSeat is {HostedArena:true} arena && CombatWire.Scoped(line))
+        {
+            if(WrapCombat(arena,line,peer) is {} packet)SendCombatTo(peer,packet,arena);
+            return;
+        }
+        if(SkipRoomCombat(peer,line))return;
         ClientConnection? tcp;
         SteamClientConnection? steam;
         lock(_clientsLock)

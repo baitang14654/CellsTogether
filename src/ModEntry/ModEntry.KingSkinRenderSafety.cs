@@ -333,8 +333,6 @@ namespace DeadCellsMultiplayerMod
                 SendCurrentRoomTarget(force: true);
                 if (_net is { IsAlive: true, IsHost: false } && LobbySession._inActualRun)
                     saveTravelAt = Environment.TickCount64 + 900;
-                else if (_net is { IsAlive: true, IsHost: true } && LobbySession._inActualRun)
-                    BroadcastHostGameTime(_net, force: true);
             }
             catch (Exception ex)
             {

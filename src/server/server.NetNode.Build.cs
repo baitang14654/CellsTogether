@@ -68,11 +68,6 @@ public sealed partial class NetNode
         return action == RemoteAttackAction.Interrupt ? "INT" : "ATK";
     }
 
-    private static string BuildHpLine(int id, int life, int maxLife, int lif, int bonusLife, int recover)
-    {
-        return $"HP|{id}|{life}|{maxLife}|{lif}|{bonusLife}|{recover}\n";
-    }
-
     private static string SanitizeProtocolToken(string? value, int maxLength)
     {
         return ProtocolWire.SanitizeToken(value, maxLength);
@@ -82,14 +77,14 @@ public sealed partial class NetNode
     {
         lock (_sync)
         {
-            if (!_hasLocalHpSnapshot)
+            if (_localHealth is not { } health)
             {
                 line = string.Empty;
                 return false;
             }
 
             var senderId = ID > 0 ? ID : 1;
-            line = BuildHpLine(senderId, _localHpLife, _localHpMaxLife, _localHpLif, _localHpBonusLife, _localHpRecover);
+            line = health.Encode(senderId);
             return true;
         }
     }
@@ -103,7 +98,7 @@ public sealed partial class NetNode
 
         return string.Create(
             CultureInfo.InvariantCulture,
-            $"EXITCOMMIT|{commit.Sequence}|{commit.DoorCx}|{commit.DoorCy}|{Safe(commit.FromLevelId)}|{Safe(commit.DestinationLevelId)}|{commit.Source.Run}|{commit.Source.Seed}|{commit.Source.Branch}|{commit.Source.Generation}|{commit.Source.Layout}|{commit.AfterRecipe}|{(commit.ExistingDestinationSeed?.ToString(CultureInfo.InvariantCulture)??"-")}|{commit.ExistingDestinationLayout}\n");
+            $"EXITCOMMIT|{commit.Sequence}|{commit.DoorCx}|{commit.DoorCy}|{Safe(commit.FromLevelId)}|{Safe(commit.DestinationLevelId)}|{commit.Source.Run}|{commit.Source.Seed}|{commit.Source.Branch}|{commit.Source.Generation}|{commit.Source.Layout}|{commit.AfterRecipe}|{(commit.ExistingDestinationSeed?.ToString(CultureInfo.InvariantCulture)??"-")}|{commit.ExistingDestinationLayout}|{commit.Receipt.Encode()}\n");
     }
 
     private static string BuildExitReadyLine(ExitReadyState state)
@@ -114,7 +109,7 @@ public sealed partial class NetNode
             .Replace("\n", string.Empty, StringComparison.Ordinal);
         return string.Create(
             CultureInfo.InvariantCulture,
-            $"EXITREADY|{state.UserId}|{state.DoorCx}|{state.DoorCy}|{(state.Pressed ? 1 : 0)}|{(state.InsideCircle ? 1 : 0)}|{(state.IsOutOfGame ? 1 : 0)}|{(state.IsOnScreen ? 1 : 0)}|{safeLevelId}\n");
+            $"EXITREADY|{state.UserId}|{state.DoorCx}|{state.DoorCy}|{(state.Pressed ? 1 : 0)}|{(state.InsideCircle ? 1 : 0)}|{(state.IsOutOfGame ? 1 : 0)}|{(state.IsOnScreen ? 1 : 0)}|{safeLevelId}|{state.Consent.Encode()}\n");
     }
 
     private static string BuildPlayerDownLine(PlayerDownState state)
@@ -155,27 +150,5 @@ public sealed partial class NetNode
     }
 
     private static string BuildPosLine(int id, double cx, double cy, int dir, string? levelId = null, long positionSequence = 0)
-    {
-        return string.Create(
-            CultureInfo.InvariantCulture,
-            $"{id}|{cx}|{cy}|{dir}|{SanitizeWireToken(levelId)}|{positionSequence}\n");
-    }
-
-    /// <summary>
-    /// Level ids never contain | \r \n in practice, but the protocol needs the guarantee. Checking
-    /// for the characters first keeps the position path (one send per hero per frame) allocation
-    /// free for the normal case instead of paying three Replace scans per packet.
-    /// </summary>
-    private static string SanitizeWireToken(string? value)
-    {
-        if (string.IsNullOrEmpty(value))
-            return string.Empty;
-        if (value.IndexOf('|') < 0 && value.IndexOf('\r') < 0 && value.IndexOf('\n') < 0)
-            return value;
-
-        return value
-            .Replace("|", "/", StringComparison.Ordinal)
-            .Replace("\r", string.Empty, StringComparison.Ordinal)
-            .Replace("\n", string.Empty, StringComparison.Ordinal);
-    }
+        => DeadCellsMultiplayerMod.PositionWire.Encode(id,cx,cy,dir,levelId,positionSequence);
 }

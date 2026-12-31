@@ -15,12 +15,12 @@ namespace DeadCellsMultiplayerMod;
 public partial class ModEntry
 {
     private readonly WorldPickups worldPickups=new();
-    private sealed record KnownPickup(string Kind,Entity? Native,NativeWorldWitness World,int X,int Y);
+    private sealed record KnownPickup(string Kind,Entity? Native,NativeWorldWitness World,int X,int Y,bool Moving=false);
     // ItemDrop.onActivate (#10050 PC12-13) / canBeActivated (#10049 PC1391-1392), build 35.
     private const int ItemDropPickCooldown=425721856;
     private sealed record PendingAsyncKey(
         NetNode Net,string Scope,string Kind,int X,int Y,int Ticket,
-        int[] BeforeStocks,Entity Native,HlAction<bool> CallbackAnchor,long Until);
+        int[] BeforeStocks,Entity Native,Inventory Bag,long Epoch,HlAction<bool> CallbackAnchor,long Until);
     private readonly Dictionary<WorldPickups.Site,PendingAsyncKey> pendingAsyncKeys=[];
     private readonly Dictionary<WorldPickups.Site,KnownPickup> observedPickups=[];
     private readonly Dictionary<string,int> keySeen=[];
@@ -33,16 +33,19 @@ public partial class ModEntry
 #endif
     private string pickupLocalScope="";
     private Level? lastPickupIndexLevel;
-    private static readonly string[] SharedStocks=TogetherRules.Keys.Order(StringComparer.Ordinal).ToArray();
+    private static readonly string[] SharedStocks=PickupWire.StockKinds;
     private static string FingerprintScope(NativeWorldWitness w)=>w.IsValid?
         CoopWorldScope.Encode(w.Map,w.Run,w.Seed,w.Branch,w.Layout):"";
 
     private void ResetWorldPickups()
     {
         ResetDynamicDrops();
+        ResetRuneExchange();
+        ResetDeferred();
+        floorItems.Clear(); nextItemSurvey=0; Array.Clear(surveyWindow); Array.Clear(surveyCount);
         worldPickups.Restore(null); worldPickups.ClearInFlight(); pendingAsyncKeys.Clear();
         observedPickups.Clear(); keySeen.Clear(); requestedKeys.Clear(); nextPickupReply.Clear();
-        authorityScrolls.Clear(); scrolls.ResetSession(); localScrollRequest=null;
+        scrolls.ResetSession(); localScrollRequest=null;
         keyStockRevision=keyStockPoll=nextKeyCheck=nextPickupIndex=0;
         pickupTicket=0; pickupLocalScope=""; lastPickupIndexLevel=null;
     }
@@ -55,8 +58,7 @@ public partial class ModEntry
         try
         {
             System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(path)!);
-            var payload=System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(
-                new PersonalRoomFile(2,personalRoomWorld,personalRoomSeed,personalProfiles,personalNativeAttempt,worldPickups.Capture(),hostTradeRecovery));
+            var payload=EncodeRoom(personalProfiles);
             using(var durable=new System.IO.FileStream(tmp,System.IO.FileMode.Create,System.IO.FileAccess.Write,System.IO.FileShare.None))
             {durable.Write(payload);durable.Flush(flushToDisk:true);}
             System.IO.File.Move(tmp,path,true);
@@ -111,6 +113,9 @@ public partial class ModEntry
                 if(!TogetherRules.Scroll(kind=Kind(ScrollItem(e))) || IsPersonalScrollEntity(e))continue;
                 type="scroll";
             }
+            // Keep the seeded shrine at this site available even when a
+            // dynamic scroll has landed on it. Challenge has one reward.
+            if(type=="scroll" && e is ItemDrop && world.Map!="Challenge")continue;
             var (x,y)=PickupSite(type,e);
             var tag=WorldPickups.At(scope,type,x,y,kind);
             if(observedPickups.Count<4096 || observedPickups.ContainsKey(tag))
@@ -139,12 +144,22 @@ public partial class ModEntry
         return ++pickupTicket;
     }
 
-    private bool CommitPickup(string scope,string type,int x,int y,string kind,int ticket,int? keyTotal=null,bool dynamic=false)
+    private bool CommitPickup(string scope,string type,int x,int y,string kind,int ticket,int? keyTotal=null,bool dynamic=false,int dropId=0)
     {
         var before=worldPickups.Capture();
-        if(!worldPickups.Commit(new(scope,type,x,y,kind,ticket,dynamic)))return false;
+        if(!worldPickups.Commit(new(scope,type,x,y,kind,ticket,dynamic,dropId)))return false;
         if(keyTotal is int total)worldPickups.SetStock(kind,total);
         return StoreWorldPickups(before);
+    }
+
+    // A confirmed grant or debit (including another player's) is not evidence
+    // that a still-open native prompt for the same key has succeeded.
+    private void RebaseKeyAttempts(string kind,int count)
+    {
+        if(pendingAsyncKeys.Count==0)return;
+        int index=Array.IndexOf(SharedStocks,kind);
+        if(index<0)return;
+        foreach(var pending in pendingAsyncKeys.Values)pending.BeforeStocks[index]=count;
     }
 
     private void ApplyKeyStock(string kind,int count)
@@ -162,12 +177,14 @@ public partial class ModEntry
         for(int j=old;j>count;j--)if(!bag.removeOne(id))break;
         if(old!=count)me.hudUpdateKeyStock();
         keySeen[kind]=bag.countItemKind(id);
+        RebaseKeyAttempts(kind,keySeen[kind]);
     }
 
-    private void RemovePickup(WorldPickups.Receipt receipt)
+    private void RemovePickup(WorldPickups.Receipt receipt,bool live=false,(int X,int Y)? keyOrigin=null)
     {
         if(CurrentWorldScope!=receipt.Scope || me?._level?.entities is not {} list)return;
-        RetireReplicaDrop(receipt);
+        if(receipt.DropId>0){RetireScroll(receipt,me._level,live);return;}
+        RetireReplicaDrop(receipt,keyOrigin);
         for(int i=0;i<list.length && i<4096;i++)
         {
             if(list.getDyn(i) is not Entity {destroyed:false} e)continue;
@@ -183,20 +200,22 @@ public partial class ModEntry
         }
     }
 
-    private void SendSpent(NetNode n,WorldPickups.Receipt receipt,int peer=0)
+    private void SendSpent(NetNode n,WorldPickups.Receipt receipt,int peer=0,int picker=0,int requestX=0,int requestY=0)
     {
-        string line=$"pickupSpent|{actorEpoch}|{receipt.Scope}|{receipt.Type}|{receipt.Kind}|{receipt.X}|{receipt.Y}|{receipt.Ticket}";
-        if(receipt.Dynamic)line+="|drop";
+        string line=PickupWire.Spent(actorEpoch,receipt,picker,requestX,requestY);
         if(peer>0)n.SendTogetherTo(peer,line);else n.SendTogether(line);
     }
 
     private void SendKeyStock(NetNode n,int peer=0)
     {
         if(actorEpoch<=0 || me?.inventory is not {} bag)return;
-        string csv=string.Join(',',SharedStocks.Select(k=>worldPickups.HasStock(k)?worldPickups.KeyCount(k):bag.countItemKind(k.AsHaxeString())));
-        string line=$"keyStockV2|{actorEpoch}|{keyStockRevision}|{personalRoomWorld}|{csv}";
+        string line=PickupWire.Stock(actorEpoch,keyStockRevision,personalRoomWorld,SharedStocks.Select(
+            k=>worldPickups.HasStock(k)?worldPickups.KeyCount(k):bag.countItemKind(k.AsHaxeString())));
         if(peer>0)n.SendTogetherTo(peer,line);else n.SendTogether(line);
-        if(peer==0 && SyncTraversalScope())n.SendTogether($"runRuneStock|{CurrentWorldScope}|{sharedTraversal}");
+#if TOGETHER_QA
+        KeepKeyStock(n,line);
+#endif
+        if(peer==0 && SyncTraversalScope())n.SendTogether(RoomRuneWire.Floor(CurrentWorldScope,sharedTraversal));
     }
 
     private bool TryPreemptKeyItemDrop(ItemDrop e)
@@ -242,13 +261,15 @@ public partial class ModEntry
         int ticket=NextPickupTicket();
         var site=WorldPickups.At(scope,"key",x,y,kind);
         if(!worldPickups.TryBeginInFlight(scope,"key",x,y,kind,ticket))return true;
+        long epoch=actorEpoch;
         bool threw=false,callbackInvoked=false,callbackPicked=false,syncPhase=true;
         HlAction<bool>? wrapped=null;
         wrapped=new HlAction<bool>(picked =>
         {
+            if(callbackInvoked)return;
             callbackInvoked=true;
             callbackPicked=picked;
-            if(!syncPhase)ResolveAsyncKeyPickup(site,picked);
+            if(!syncPhase)ResolveAsyncKeyPickup(site,wrapped!,picked);
             cb?.Invoke(picked);
         });
         try { orig(me,e,item,wrapped); }
@@ -271,7 +292,7 @@ public partial class ModEntry
             }
             else
             {
-                pendingAsyncKeys[site]=new(n,scope,kind,x,y,ticket,beforeStocks,e,wrapped,Environment.TickCount64+30000);
+                pendingAsyncKeys[site]=new(n,scope,kind,x,y,ticket,beforeStocks,e,bag,epoch,wrapped,Environment.TickCount64+30000);
             }
         }
         return true;
@@ -313,11 +334,19 @@ public partial class ModEntry
         return true;
     }
 
-    private void ResolveAsyncKeyPickup(WorldPickups.Site site,bool picked)
+    private bool CurrentKeyAttempt(PendingAsyncKey pending,Inventory bag,string scope,Level? level) =>
+        pending.Net==_net && pending.Net.IsAlive && pending.Epoch==actorEpoch &&
+        pending.Scope==scope && SameNativeProxy(pending.Bag,bag) && level is {destroyed:false} &&
+        SameNativeProxy(pending.Native._level,level);
+
+    private void ResolveAsyncKeyPickup(WorldPickups.Site site,HlAction<bool> callback,bool picked)
     {
-        if(!pendingAsyncKeys.Remove(site,out var pending))return;
+        // Reset can reuse both a cell and a ticket. The original native callback
+        // uniquely identifies an attempt even after leaving and rejoining a room.
+        if(!pendingAsyncKeys.TryGetValue(site,out var pending) || !ReferenceEquals(pending.CallbackAnchor,callback))return;
+        pendingAsyncKeys.Remove(site);
         worldPickups.CancelInFlight(pending.Scope,"key",pending.X,pending.Y,pending.Kind);
-        if(!pending.Net.IsAlive || me?.inventory is not {} bag)return;
+        if(me?.inventory is not {} bag || !CurrentKeyAttempt(pending,bag,CurrentWorldScope,me._level))return;
         var afterStocks=CaptureSharedKeyStocks(bag);
         bool bagMutated=WorldPickups.HasKeyPickupBagMutation(pending.Kind,SharedStocks,pending.BeforeStocks,afterStocks);
         var outcome=WorldPickups.ClassifyKeySettlement(
@@ -333,7 +362,7 @@ public partial class ModEntry
         NetNode n,string scope,string kind,int x,int y,int ticket,
         int[] beforeStocks,int[] afterStocks,bool bagMutated,Entity? native)
     {
-        worldPickups.Commit(new(scope,"key",x,y,kind,ticket,native is ItemDrop));
+        if(!worldPickups.Commit(new(scope,"key",x,y,kind,ticket,native is ItemDrop)))return;
         int kindIndex=Array.IndexOf(SharedStocks,kind);
         int reportedTotal;
         if(bagMutated)
@@ -345,16 +374,19 @@ public partial class ModEntry
                 int actual=Math.Clamp(afterStocks[i],0,64);
                 worldPickups.SetStock(SharedStocks[i],actual);
                 keySeen[SharedStocks[i]]=actual;
+                RebaseKeyAttempts(SharedStocks[i],actual);
             }
             reportedTotal=kindIndex>=0?afterStocks[kindIndex]:0;
         }
         else
         {
-            reportedTotal=kindIndex>=0?Math.Min(64,beforeStocks[kindIndex]+1):1;
+            reportedTotal=kindIndex>=0?Math.Min(64,afterStocks[kindIndex]+1):1;
             worldPickups.SetStock(kind,reportedTotal);
             ApplyKeyStock(kind,reportedTotal);
         }
-        StoreWorldPickups(rollback:null);
+        // Native inventory has already changed. Retry the snapshot without
+        // applying the pickup or its feedback a second time.
+        if(!StoreWorldPickups(rollback:null) && floorSaveAt==0)floorSaveAt=Environment.TickCount64+1200;
         keyStockRevision++;
         if(native is {destroyed:false} ent && ent._level is {destroyed:false})ent.destroy();
         if(worldPickups.Get(scope,"key",x,y,kind) is {} spent)SendSpent(n,spent);
@@ -362,11 +394,13 @@ public partial class ModEntry
         Logger.Information("[Together][Pickup] Key committed {Key} at {Scope} {X},{Y} total={Total}",kind,scope,x,y,reportedTotal);
     }
 
-    private void CompleteKeyPickup(NetNode n,string scope,string kind,int x,int y,int total,Entity? native)
+    private void CompleteKeyPickup(NetNode n,string scope,string kind,int x,int y,int total,Entity? native,
+        int picker,int requestX,int requestY)
     {
         ApplyKeyStock(kind,total);keyStockRevision++;
         if(native is {destroyed:false} e && e._level is {destroyed:false})e.destroy();
-        if(worldPickups.Get(scope,"key",x,y,kind) is {} spent)SendSpent(n,spent);
+        if(worldPickups.Get(scope,"key",x,y,kind) is {} spent)
+            SendSpent(n,spent,0,picker,requestX,requestY);
         SendKeyStock(n);
         Logger.Information("[Together][Pickup] Key committed {Key} at {Scope} {X},{Y} total={Total}",kind,scope,x,y,total);
     }
@@ -374,8 +408,7 @@ public partial class ModEntry
     private bool ReceiveKey(NetNode n,int sender,string[] p)
     {
         if(p[0] is not ("keyGainV2" or "keyUseV2" or "keyStockV2" or "keyAskV2" or "pickupSpent"))return false;
-        if(p.Length<3 || !SyncPersonalRoom(n) || actorEpoch<=0 ||
-           !long.TryParse(p[1],out long epoch) || epoch!=actorEpoch)return true;
+        if(p.Length<3 || !SyncPersonalRoom(n) || !PickupWire.Current(p,actorEpoch))return true;
         if(n.IsHost)
         {
 #if TOGETHER_QA
@@ -384,22 +417,28 @@ public partial class ModEntry
                     sender,p.Length==5?p[3]:"-",p.Length==5?p[4]:"-",keyStockRevision,p[2]);
 #endif
             if(!TryGetAuthorityPeer(n,sender,out var peer,out int px,out int py,requireReady:p[0]=="keyGainV2") ||
-               !CoopWorldScope.Matches(FingerprintScope(peer),p[2]))return true;
+               !PickupWire.KeyScope(p,sender,actorEpoch,FingerprintScope(peer)))return true;
             string scope=p[2];
+#if TOGETHER_QA
+            ObserveKeyRequest(sender,p);
+#endif
             var reply=nextPickupReply.GetValueOrDefault(sender);
-            if(p[0]=="keyAskV2" && p.Length==3 && Environment.TickCount64>=reply.Next)
+            if(PickupWire.RequestPage(p,Environment.TickCount64,reply.Next))
             {
+#if TOGETHER_QA
+                ObserveDoorKeyPoll(true);
+#endif
                 int offset=reply.Scope==scope?reply.Offset:0;
                 var page=worldPickups.NextPage(scope,ref offset);
                 nextPickupReply[sender]=(Environment.TickCount64+950,scope,offset);
                 SendKeyStock(n,sender);
                 foreach(var row in page)SendSpent(n,row,sender);
             }
-            else if(p[0]=="keyGainV2" && p.Length is 6 or 7 && TogetherRules.Keys.Contains(p[3]) &&
-                int.TryParse(p[4],out int x) && int.TryParse(p[5],out int y) && JoinReturnPoint.ValidCell(x,y))
+            else if(PickupWire.ReadGain(p,out int x,out int y))
             {
                 var request=(sender,n.CombatPlayerLease(sender),scope,p[3],x,y);
-                if(scatteredKeyReceipts.TryGetValue(request,out var alias) && Environment.TickCount64<alias.Until)
+                if(scatteredKeyReceipts.TryGetValue(request,out var alias) && Environment.TickCount64<alias.Until &&
+                   (alias.Picker==sender || p.Length==7))
                 {SendSpent(n,alias.Receipt,sender);SendKeyStock(n,sender);return true;}
                 if(worldPickups.Get(scope,"key",x,y,p[3]) is {} spent){SendSpent(n,spent,sender);SendKeyStock(n,sender);return true;}
                 if(worldPickups.IsInFlight(scope,"key",x,y,p[3]))return true;
@@ -410,22 +449,29 @@ public partial class ModEntry
                     x=row.X;y=row.Y;
                     if(worldPickups.IsInFlight(scope,"key",x,y,row.Kind))return true;
                     int total=bag.countItemKind(row.Kind.AsHaxeString())+1;
-                    if(CommitPickup(scope,"key",x,y,row.Kind,NextPickupTicket(),total,row.Native is ItemDrop))
+                    if(CommitPickup(scope,"key",x,y,row.Kind,NextPickupTicket(),total,row.Moving || row.Native is ItemDrop))
                     {
-                        // Retries carry the replica's old position. Never consume a
-                        // second nearby key while the first receipt is in flight.
+                        // Another guest may already have pressed the same airborne
+                        // key. Their delayed request must not fall through to the
+                        // next closest one. Scope this to existing connections.
                         if(scattered && worldPickups.Get(scope,"key",x,y,row.Kind) is {} taken)
-                            scatteredKeyReceipts[request]=(taken,Environment.TickCount64+6500);
-                        CompleteKeyPickup(n,scope,row.Kind,x,y,total,row.Native);
+                        {
+                            long until=Environment.TickCount64+6500;
+                            for(int id=2;id<=4;id++)
+                            {
+                                long lease=id==sender?request.Item2:n.CombatPlayerLease(id);
+                                if(lease>0)scatteredKeyReceipts[(id,lease,scope,row.Kind,request.x,request.y)]=(taken,until,sender);
+                            }
+                        }
+                        CompleteKeyPickup(n,scope,row.Kind,x,y,total,row.Native,sender,request.x,request.y);
                     }
                 }
             }
-            else if(p[0]=="keyUseV2" && p.Length==5 && TogetherRules.Keys.Contains(p[3]) &&
-                long.TryParse(p[4],out long rev) && rev==keyStockRevision &&
-                FindAuthoritativeLevel(peer,true)?.entities is {} all && me?.inventory is {} live)
+            else if(PickupWire.ReadUse(p,keyStockRevision) && me?.inventory is {} live)
             {
-                bool atDoor=false;
-                for(int j=0;j<all.length && j<4096;j++)
+                var all=FindAuthoritativeLevel(peer,true)?.entities;
+                bool atDoor=all==null && FindFloorItem("door",p[3],peer,px,py,px,py,false)!=null;
+                for(int j=0;all!=null && j<all.length && j<4096;j++)
                     if(all.getDyn(j) is Entity {destroyed:false} e && Math.Abs(e.cx-px)<=5 && Math.Abs(e.cy-py)<=4 &&
                         (e is LockedDoor {keyKind:{} direct} && direct.ToString()==p[3] ||
                          e is LockedDoorButton {door:{keyKind:{} tied}} && tied.ToString()==p[3] ||
@@ -446,24 +492,37 @@ public partial class ModEntry
             return true;
         }
         if(sender!=1)return true;
-        if(p[0]=="keyStockV2" && p.Length==5 && p[3]==personalRoomWorld &&
-           long.TryParse(p[2],out long revision) && revision>=keyStockRevision)
+#if TOGETHER_QA
+        ObserveKeyStock(p);
+#endif
+        if(PickupWire.ReadStock(p,sender,actorEpoch,personalRoomWorld,keyStockRevision,out long revision,out var parsed))
         {
-            var csv=p[4].Split(',');if(csv.Length!=SharedStocks.Length)return true;
-            var parsed=new int[csv.Length];
-            for(int i=0;i<parsed.Length;i++)if(!int.TryParse(csv[i],out parsed[i]) || parsed[i] is <0 or >64)return true;
             keyStockRevision=revision;
             for(int i=0;i<parsed.Length;i++)ApplyKeyStock(SharedStocks[i],parsed[i]);
+#if TOGETHER_QA
+            ObserveDoorKeyPoll(false);
+#endif
         }
-        else if(p[0]=="pickupSpent" && p.Length is 8 or 9 && p[2]==CurrentWorldScope &&
-            int.TryParse(p[5],out int x)&&int.TryParse(p[6],out int y)&&int.TryParse(p[7],out int number))
+        else if(p[0]=="pickupSpent" && PickupWire.ReadSpent(p,CurrentWorldScope) is {} receipt)
         {
-            var receipt=new WorldPickups.Receipt(p[2],p[3],x,y,p[4],number,p.Length==9 && p[8]=="drop");
-            if(!WorldPickups.Valid(receipt))return true;
+            int x=receipt.X,y=receipt.Y;
             if(receipt.Type=="key" && TogetherRules.Keys.Contains(receipt.Kind))
             {
+                bool fresh=worldPickups.Get(receipt.Scope,"key",x,y,receipt.Kind)==null;
                 if(!worldPickups.Observe(receipt))return true;
-                requestedKeys.Remove((receipt.Scope,receipt.Kind,x,y));RemovePickup(receipt);
+                (int X,int Y)? origin=null;
+                if(p.Length==12 && int.TryParse(p[9],out int picker) && picker is >=2 and <=4 &&
+                    int.TryParse(p[10],out int originalX) && int.TryParse(p[11],out int originalY) &&
+                    JoinReturnPoint.ValidCell(originalX,originalY) && DynamicDrop.InRange(originalX,originalY,x,y))
+                {
+                    if(fresh && (originalX!=x || originalY!=y))origin=(originalX,originalY);
+                    if(fresh &&
+                       requestedKeys.Remove((receipt.Scope,receipt.Kind,originalX,originalY),out var request) &&
+                       picker==n.id && Environment.TickCount64<request.Until)
+                        PlayConfirmedKey(originalX,originalY);
+                }
+                requestedKeys.Remove((receipt.Scope,receipt.Kind,x,y));
+                RemovePickup(receipt,keyOrigin:origin);
             }
             else if(receipt.Type=="scroll" && TogetherRules.Scroll(receipt.Kind))ObserveScrollReceipt(receipt);
         }
@@ -472,7 +531,7 @@ public partial class ModEntry
 
     internal void PublishNativeDoorKeySpend(Hero hero,string kind,int before)
     {
-        if(_net is not {IsAlive:true,IsHost:false,id:>0} n || hero!=me || !LobbySession._inActualRun ||
+        if(_net is not {IsAlive:true,IsHost:false,id:>0} n || !SameNativeProxy(hero,me) || !LobbySession._inActualRun ||
            !TogetherRules.Keys.Contains(kind) || !SyncPersonalRoom(n) || actorEpoch<=0 ||
            CurrentWorldScope is not {Length:>0} scope || !MayMergeNativeWorld(n) ||
            !keySeen.TryGetValue(kind,out int recorded) || recorded!=before)return;
@@ -486,7 +545,11 @@ public partial class ModEntry
         // key request. Both messages use the same ordered Together peer stream.
         SendCurrentTravelLocation(n,map,branch);
         keySeen[kind]=after;
-        n.SendTogether($"keyUseV2|{actorEpoch}|{scope}|{kind}|{keyStockRevision}");
+        string line=PickupWire.Use(actorEpoch,scope,kind,keyStockRevision);
+        n.SendTogether(line);
+#if TOGETHER_QA
+        RepeatKeyDebit(n,line);
+#endif
     }
 
     private void TickKeys(NetNode n)
@@ -494,6 +557,7 @@ public partial class ModEntry
         if(!SyncPersonalRoom(n) || actorEpoch<=0 || me?.inventory is not {} bag ||
            me._level is not {destroyed:false} level || CurrentWorldScope is not {Length:>0} scope)return;
         long now=Environment.TickCount64;
+        SurveyFloor(n,level,now);
         TickDynamicDrops(n,level,scope,now);
         if(pickupLocalScope!=scope)
         {
@@ -509,12 +573,12 @@ public partial class ModEntry
             var afterStocks=CaptureSharedKeyStocks(bag);
             foreach(var (site,pending) in pendingAsyncKeys.ToArray())
             {
-                bool bagMutated=WorldPickups.HasKeyPickupBagMutation(pending.Kind,SharedStocks,pending.BeforeStocks,afterStocks);
-                bool expired=now>=pending.Until || pending.Scope!=scope || pending.Native.destroyed || pending.Native._level!=level;
-                if(!bagMutated && !expired)continue;
+                bool active=CurrentKeyAttempt(pending,bag,scope,level);
+                bool bagMutated=active && WorldPickups.HasKeyPickupBagMutation(pending.Kind,SharedStocks,pending.BeforeStocks,afterStocks);
+                if(active && !bagMutated && now<pending.Until && !pending.Native.destroyed)continue;
                 pendingAsyncKeys.Remove(site);
                 worldPickups.CancelInFlight(pending.Scope,"key",pending.X,pending.Y,pending.Kind);
-                if(bagMutated || (pending.Native.destroyed && pending.Scope==scope))
+                if(active && (bagMutated || pending.Native.destroyed))
                     SettleCommittedHostKey(n,pending.Scope,pending.Kind,pending.X,pending.Y,pending.Ticket,pending.BeforeStocks,afterStocks,bagMutated,pending.Native);
             }
         }
@@ -528,14 +592,15 @@ public partial class ModEntry
                 else if(e.destroyed || e._level?.destroyed!=false)observedPickups[key]=row with {Native=null};
             }
         }
-        if(!n.IsHost && now>=keyStockPoll){keyStockPoll=now+3500;n.SendTogether($"keyAskV2|{actorEpoch}|{scope}");}
+        if(!n.IsHost && now>=keyStockPoll){keyStockPoll=now+3500;n.SendTogether(PickupWire.Ask(actorEpoch,scope));}
         foreach(var (key,req) in requestedKeys.ToArray())
         {
             if(now>=req.Until || key.Scope!=scope || Math.Abs(key.X-me.cx)>5 || Math.Abs(key.Y-me.cy)>4)
             {requestedKeys.Remove(key);continue;}
             if(now<req.Next)continue;
-            var suffix=NearbyDrop(level,key.Kind,key.X,key.Y,false,false) is {} e && e.cx==key.X && e.cy==key.Y?"|drop":"";
-            requestedKeys[key]=(now+480,req.Until);n.SendTogether($"keyGainV2|{actorEpoch}|{scope}|{key.Kind}|{key.X}|{key.Y}{suffix}");
+            bool dropped=NearbyDrop(level,key.Kind,key.X,key.Y,false,false) is {} e && e.cx==key.X && e.cy==key.Y;
+            requestedKeys[key]=(now+480,req.Until);
+            n.SendTogether(PickupWire.Gain(actorEpoch,scope,key.Kind,key.X,key.Y,dropped));
         }
         if(now<nextKeyCheck)return;
         nextKeyCheck=now+300;
@@ -552,7 +617,7 @@ public partial class ModEntry
             if(n.IsHost && count is >=0 and <=64)
             {
                 var snapshot=worldPickups.Capture();worldPickups.SetStock(kind,count);
-                if(StoreWorldPickups(snapshot)){keySeen[kind]=count;keyStockRevision++;SendKeyStock(n);}
+                if(StoreWorldPickups(snapshot)){keySeen[kind]=count;RebaseKeyAttempts(kind,count);keyStockRevision++;SendKeyStock(n);}
             }
             else if(!n.IsHost && count<before)
             {

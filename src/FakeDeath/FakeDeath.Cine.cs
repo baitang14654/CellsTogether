@@ -161,6 +161,14 @@ namespace DeadCellsMultiplayerMod
                     continue;
                 }
 
+                if (IsOtherRescueBranch(state.UserId))
+                {
+                    DisposeRemoteDownedCine(state.UserId);
+                    if (clientIds[index] == state.UserId && clients[index] is { destroyed: false })
+                        QueueClientDisposeWithTransition(index);
+                    continue;
+                }
+
                 var client = clients[index];
                 if (client == null)
                 {
@@ -178,13 +186,12 @@ namespace DeadCellsMultiplayerMod
 
                 _scratchActiveCorpseIds.Add(state.UserId);
 
-                // Never create a second corpse cinematic once the local player is also downed.
-                // If this remote corpse already existed (the local player died second), keep and
-                // update that single cinematic; otherwise the brief all-down state needs no new one.
+                // Keep an existing body. A spectator can also witness a later
+                // fall in a three- or four-player room. A wipe needs no new cine.
                 RemoteDownedCorpse? cine = null;
                 if (_remoteDownedCines.TryGetValue(state.UserId, out var existingCine) && existingCine != null)
                     cine = existingCine;
-                else if (!_localFakeDead)
+                else if (!_localFakeDead || CanShowLaterFall(net, state.UserId))
                     cine = EnsureRemoteDownedCine(state, client);
 
                 if (cine != null)
@@ -223,6 +230,38 @@ namespace DeadCellsMultiplayerMod
             }
         }
 
+        private bool CanShowLaterFall(NetNode net, int victim)
+        {
+            int watching = _spectatedRemoteCameraId;
+            if (!_automaticDownedSpectateActive || watching <= 0 || _reviveOnArrival ||
+                _localDeadCine is not { destroyed:false } || me?._level?.game?.curCine is { destroyed:false })
+                return false;
+
+            long now = Environment.TickCount64;
+            return RescueGuidance.SpectatorHasSurvivor(RescueGroup(net, victim), net.id, victim, watching,
+                _allDownedRestartQueued, RecentCard(victim, now), RecentCard(watching, now)) &&
+                TryResolveRemoteCameraTarget(watching, out _);
+        }
+
+        // A pit can briefly spoil the raw room marker. Require both an independent
+        // travel beacon and a current combat seat before suppressing a same-map body.
+        private bool IsOtherRescueBranch(int peer)
+        {
+            if (_net is not { IsAlive: true } n || n != personalNet || n != travelSession ||
+                actorEpoch <= 0 || peer is < 1 or > 4 || n.id == peer ||
+                !locations.TryGetValue(peer, out var at))
+                return false;
+            var group = n.IsHost ? assignments[peer] : n.LocalSeat;
+            if (group == null || group.Contains(n.id) == group.Contains(peer))
+                return false;
+            long now = Environment.TickCount64;
+            if (n.IsHost ? !ConfirmedSeatMember(n, group, peer) : now - lastSeatAt is < 0 or > 3200)
+                return false;
+            var here = CurrentNativeWorld(me?._level);
+            return here.Run == personalRoomSeed &&
+                   RescueGuidance.OtherBranch(here, group, n.id, peer, at.Map, at.Branch, now - at.Seen);
+        }
+
         private bool IsRemoteDownedVisibleInCurrentLevel(int userId, string? localLevelId)
         {
             if (userId <= 0 || !_remoteDowned.TryGetValue(userId, out var state) || state == null)
@@ -255,6 +294,12 @@ namespace DeadCellsMultiplayerMod
         {
             if (userId <= 0)
                 return;
+
+            if (IsOtherRescueBranch(userId))
+            {
+                _remoteReviveVisibilityGraceUntilTicks.Remove(userId);
+                return;
+            }
 
             _remoteReviveVisibilityGraceUntilTicks[userId] = Stopwatch.GetTimestamp() +
                 (long)(Stopwatch.Frequency * RemoteReviveVisibilityGraceSeconds);
@@ -365,6 +410,11 @@ namespace DeadCellsMultiplayerMod
             try
             {
                 var previousCine = dc.pr.Game.Class.ME?.curCine;
+                // GameCinematic's base constructor destroys a cancellable
+                // curCine before RemoteDownedCorpse can restore the pointer.
+                // Keep the downed state and retry after the local scene ends.
+                if (previousCine is { destroyed:false } && !IsModFakeDeathCine(previousCine))
+                    return null;
                 s_constructingFakeDeathCineDepth++;
                 RemoteDownedCorpse created;
                 try
@@ -408,7 +458,7 @@ namespace DeadCellsMultiplayerMod
                 DisposeRemoteDownedCine(_scratchStaleCorpseIds[i]);
         }
 
-        private void ShowReviveHintFor(int userId, string? customHint = null)
+        private void ShowReviveHintFor(int userId, RescueBinding binding, string? customHint = null)
         {
             if (_remoteDownedCines.Count == 0)
                 return;
@@ -423,7 +473,7 @@ namespace DeadCellsMultiplayerMod
                 try
                 {
                     if (pair.Key == userId)
-                        cine.SetInteractionLabel(labelText);
+                        cine.SetInteractionLabel(labelText,binding);
                     else
                         cine.SetInteractionLabel(null);
                 }

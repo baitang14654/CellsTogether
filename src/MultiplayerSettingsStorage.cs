@@ -20,6 +20,10 @@ public enum DebugModuleId
 public sealed class MultiplayerSettingsData
 {
     public bool EnableMobsSync { get; set; } = true;
+    public bool FreeRoutes { get; set; }
+    public double PartyVolume { get; set; } = 0.65;
+    public bool HoldTeamScrolls { get; set; }
+    public bool ShowPartyMap { get; set; } = true;
 
     public double MobsInterpolationQuality { get; set; } = 0.20;
 
@@ -69,8 +73,8 @@ public static class MultiplayerSettingsStorage
     private const string ConfigName = "DeadCellsMultiplayerMod.MultiplayerSettings";
     private const double InterpolationMin = 0.20;
     private const double InterpolationMax = 1.00;
-    private const double HpMultiplierMin = 0.25;
-    private const double HpMultiplierMax = 8.00;
+    private const double HpMultiplierMin = RoomHealth.Min;
+    private const double HpMultiplierMax = RoomHealth.Max;
     public const string NoStartPerkValue = "None";
 
     private static readonly object SyncRoot = new();
@@ -96,6 +100,67 @@ public static class MultiplayerSettingsStorage
             {
                 _isDebugSectionEnabledCache ??= ResolveDebugSectionEnabledUnsafe();
                 return _isDebugSectionEnabledCache.Value;
+            }
+        }
+    }
+
+    public static double PartyVolume
+    {
+        get { lock (SyncRoot) return Clamp(EnsureDataNormalizedUnsafe().PartyVolume,0,1); }
+        set
+        {
+            lock (SyncRoot)
+            {
+                var data=EnsureDataNormalizedUnsafe();
+                double v=Clamp(value,0,1);
+                if(Approximately(data.PartyVolume,v))return;
+                data.PartyVolume=v;
+                SaveUnsafe();
+            }
+        }
+    }
+
+    public static bool HoldTeamScrolls
+    {
+        get { lock (SyncRoot) return EnsureDataNormalizedUnsafe().HoldTeamScrolls; }
+        set
+        {
+            lock (SyncRoot)
+            {
+                var data=EnsureDataNormalizedUnsafe();
+                if(data.HoldTeamScrolls==value)return;
+                data.HoldTeamScrolls=value;
+                SaveUnsafe();
+            }
+        }
+    }
+
+    public static bool ShowPartyMap
+    {
+        get { lock (SyncRoot) return Config.Value?.ShowPartyMap ?? true; }
+        set
+        {
+            lock (SyncRoot)
+            {
+                var data=EnsureDataNormalizedUnsafe();
+                if(data.ShowPartyMap==value)return;
+                data.ShowPartyMap=value;
+                SaveUnsafe();
+            }
+        }
+    }
+
+    public static bool FreeRoutes
+    {
+        get { lock (SyncRoot) return EnsureDataNormalizedUnsafe().FreeRoutes; }
+        set
+        {
+            lock (SyncRoot)
+            {
+                var data = EnsureDataNormalizedUnsafe();
+                if (data.FreeRoutes == value) return;
+                data.FreeRoutes = value;
+                SaveUnsafe();
             }
         }
     }

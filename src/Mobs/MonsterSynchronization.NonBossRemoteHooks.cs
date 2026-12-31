@@ -178,17 +178,8 @@ public partial class MobsSynchronization
             orig(self);
         };
 
-        // Medusa, Morpher, and Imp inspect game.hero directly during sight-cone/AI updates.
-        Hook_Medusa.fixedUpdate += (orig, self) =>
-        {
-            if (IsHost(LobbySession.NetRef) && self != null && !self.destroyed &&
-                TryPickHostRemoteGhostForEntity(self, 24.0 * 28.0, 24.0 * 16.0, out var ghost))
-            {
-                WithScopedGameHeroProbe(self._level, ghost, () => orig(self));
-                return;
-            }
-            orig(self);
-        };
+        InstallMedusa();
+        // Morpher and Imp inspect game.hero directly during their AI updates.
         Hook_Morpher.behaviourAi += (orig, self) =>
         {
             if (IsHost(LobbySession.NetRef) && self != null && !self.destroyed &&

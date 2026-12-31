@@ -17,6 +17,9 @@ public sealed partial class NetNode
         }
 
         internal void Clear() => _items.Clear();
+#if TOGETHER_QA
+        internal IReadOnlyList<T> QaContents => _items;
+#endif
 
         internal int RemoveAll(Predicate<T> match) => _items.RemoveAll(match);
 
@@ -74,11 +77,18 @@ public sealed partial class NetNode
             _slots.Clear();
         }
 
-        internal void Upsert(TKey key, TValue value)
+        internal void RemoveAll(Predicate<TValue> match, Func<TValue, TKey> key)
+        {
+            if (_items.RemoveAll(match) == 0) return;
+            _slots.Clear();
+            for (int i = 0; i < _items.Count; i++) _slots[key(_items[i])] = i;
+        }
+
+        internal void Upsert(TKey key, TValue value, Func<TValue, TValue, TValue>? merge = null)
         {
             if (_slots.TryGetValue(key, out var slot))
             {
-                _items[slot] = value;
+                _items[slot] = merge == null ? value : merge(_items[slot], value);
                 return;
             }
 
@@ -121,8 +131,6 @@ public sealed partial class NetNode
     private HostSpawnAnchor? _latestHostSpawnAnchor;
     private readonly PendingQueue<PlayerDownState> _pendingPlayerDownStates = new(PendingControlStateLimit);
     private readonly PendingQueue<PlayerReviveRequest> _pendingPlayerReviveRequests = new(PendingControlStateLimit);
-    private readonly PendingQueue<string> _pendingBossCineLevelIds = new(PendingBossCineLimit);
-    private readonly PendingQueue<BossHeroTeleportEvent> _pendingBossHeroTeleports = new(PendingInteractionLimit);
     private readonly PendingQueue<InterDoorEvent> _pendingInterDoorEvents = new(PendingInteractionLimit);
     private readonly PendingQueue<InterElevatorEvent> _pendingInterElevatorEvents = new(PendingInteractionLimit);
     private readonly PendingQueue<InterElevatorStateEvent> _pendingInterElevatorStateEvents = new(PendingInteractionLimit);

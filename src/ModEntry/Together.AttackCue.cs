@@ -6,7 +6,6 @@ namespace DeadCellsMultiplayerMod;
 
 public partial class ModEntry
 {
-    private const long AttackCueWaitMs=320;
     private readonly Dictionary<int,(AttackCue Cue,long Until)> pendingAttackCues=[];
     private readonly Dictionary<int,(int Serial,long Until)> seenAttackCues=[];
     private readonly Dictionary<int,long> hostNativeAttackCueAt=[];
@@ -39,7 +38,18 @@ public partial class ModEntry
         // The replica may skip charge preparation, or replay it late. Neither
         // simulates enough to author a reliable combat cue. Keep its vanilla FX for
         // all other entities, and use only the host's actual native warning here.
-        if (!n.IsHost) return;
+        if (!n.DrivesCombat)
+        {
+            // Host-resident side rooms simulate attacks locally while the
+            // host keeps their HP ledger. That host cannot see these cues.
+            if (MobSync.HasResidentBranchPresentation(mob))
+            {
+                nativeAttackCueDepth++;
+                try { renderNative(); }
+                finally { nativeAttackCueDepth--; }
+            }
+            return;
+        }
 
         nativeAttackCueDepth++;
         try { renderNative(); }
@@ -55,22 +65,24 @@ public partial class ModEntry
         int serial=++nativeAttackCueSerial;
         n.SendTogether($"prewarn|{scope}|{id}|{serial}");
 #if TOGETHER_QA
-        QaAttackWarning645(mob,serial,source:true);
+        QaAttackWarning645(mob,serial,source:true,now,0);
 #endif
 
     }
 
-    private bool ReceiveAttackCue(NetNode n,int sender,string[] fields)
+    private bool ReceiveAttackCue(NetNode n,int sender,string[] fields,long until)
     {
         if(fields[0]!="prewarn") return false;
-        if(n.IsHost || sender!=1 || IsRemoteKingTransitionActive ||
+        if(n.DrivesCombat || sender!=1 || IsRemoteKingTransitionActive ||
             !MultiplayerSettingsStorage.EnableMobsSync ||
             !AttackCue.TryRead(fields,CurrentWorldScope,out var cue)) return true;
         long now=Environment.TickCount64;
+        // Waiting for a local sprite or camera shares the original receipt deadline.
+        if(now>=until) return true;
         if(seenAttackCues.TryGetValue(cue.MobId,out var recent)&&cue.Serial<=recent.Serial) return true;
         if(pendingAttackCues.Count>=96 && !pendingAttackCues.ContainsKey(cue.MobId)) return true;
         seenAttackCues[cue.MobId]=(cue.Serial,now+1800);
-        pendingAttackCues[cue.MobId]=(cue,now+AttackCueWaitMs);
+        pendingAttackCues[cue.MobId]=(cue,until);
 #if TOGETHER_QA
         QaAttackReceipt645(cue);
 #endif
@@ -80,7 +92,7 @@ public partial class ModEntry
 
     private void TickAttackCues(NetNode n)
     {
-        if(n.IsHost || pendingAttackCues.Count==0 && seenAttackCues.Count==0) return;
+        if(n.DrivesCombat || pendingAttackCues.Count==0 && seenAttackCues.Count==0) return;
         var now=Environment.TickCount64;
         var scope=CurrentWorldScope;
         foreach(var (id,entry) in pendingAttackCues)
@@ -101,7 +113,7 @@ public partial class ModEntry
                 // normal local camera owns visibility, not the host's camera.
                 fx.attackAnnounce(mob);
 #if TOGETHER_QA
-                QaAttackWarning645(mob,entry.Cue.Serial,source:false);
+                QaAttackWarning645(mob,entry.Cue.Serial,source:false,now,entry.Until);
 #endif
 
             }

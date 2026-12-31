@@ -51,7 +51,7 @@ public partial class ModEntry
     private bool RecoveryIsActivatingNativeLevel(Level level,long now)=>
         guestBarrier is {IssuedTravel:true} g &&
         (IsRemoteKingTransitionActive || passageFrames>0 ||
-         level.game?.curCine is {destroyed:false} || level!=g.Before && (!g.RebuiltParent || now<g.NativeMatureAt));
+         level.game?.curCine is {destroyed:false} || !SameNativeProxy(level,g.Before) && (!g.RebuiltParent || now<g.NativeMatureAt));
 
     private bool ShouldPauseNativeWorld(Level level)=>
         IsRecoveryBarrierBlocking(_net) && !RecoveryIsActivatingNativeLevel(level,Environment.TickCount64);
@@ -174,7 +174,8 @@ public partial class ModEntry
             // keeps reporting active in the *main origin* after the host's
             // already committed whole-level exit is a different case.
             if((TravelReady || DownedWorldReady) && native.IsValid && p.Ready && p.World.Branch==0 &&
-                crossing is {} move && native.Map==move.To && p.World.Map==move.From &&
+                crossing is {} move && native.Map==move.To && move.Commit.Source.SameGrid(p.World) &&
+               move.Includes(n,i) && DoorConsent.Fresh(now-move.StillReady[i]) && !IsInMenu(i) &&
                 now-move.Start>=16500 && p.At>move.Start+9000)
             {
                 var prior=stuckAtCommittedDoor[i];
@@ -197,7 +198,7 @@ public partial class ModEntry
         {
             int unrepaired=!t.Target.SameGrid(current)?t.Repairs&connected:live.Gate.Unrepaired(connected);
             int ready=live.Gate.Ready(connected)&~unrepaired;
-            string data=FormattableString.Invariant($"wend|{t.Epoch}|{t.Room}|{ready}|{unrepaired}|{(t.Target.SameGrid(current)?1:0)}");
+            string data=t.End(ready,unrepaired,t.Target.SameGrid(current));
             n.ClearMobSyncQueues();
             n.SendTogether(data);
             barrierTerminal=(now+6000,now+500,data);
@@ -234,10 +235,8 @@ public partial class ModEntry
         EnsureWorldBarrierSession(n);
         if(n.IsHost)
         {
-            if(p[0]=="wback" && p.Length==5 && hostBarrier is {} active && sender is >=2 and <=4 &&
-                active.Leases[sender]!=0 && active.Leases[sender]==n.CombatPlayerLease(sender) &&
-                long.TryParse(p[1],out var epoch) && epoch==active.Gate.Ticket.Epoch && p[2]==active.Gate.Ticket.Room &&
-                int.TryParse(p[3],out var phase))active.Gate.Observe(sender,phase,p[4]);
+            if(hostBarrier is {} active && sender is >=2 and <=4)
+                active.Gate.Accept(p,sender,active.Leases,n.CombatPlayerLease(sender));
             return true;
         }
         if(sender!=1 || NativeRoomFor(n) is not {} room)return true;
@@ -248,10 +247,13 @@ public partial class ModEntry
                 t.Epoch<=finishedBarrierEpoch || guestBarrier is {} previous && previous.Ticket.Epoch>=t.Epoch)return true;
             var before=me?._level;
             bool inPlace=t.NeedsRestore(n.id) && t.MayRefreshInPlace(CurrentNativeWorld(before),
-                before is {destroyed:false} && before.game?.curLevel==before,
+                before is {destroyed:false} && SameNativeProxy(before.game?.curLevel,before),
                 guestBarrierWaitingUntil>0 || worldSyncHold?.Net==n || following!=0 ||
                 IsRemoteKingTransitionActive || MultiplayerModUI.LevelExit.LevelExitSync.Active?.IsTransitionInProgress==true);
             supersededRecovery=null;
+#if TOGETHER_QA
+            if(inPlace && before!=null)before=RefreshBeforeView(before,t);
+#endif
             guestBarrier=new(t,now,before)
             {
                 Restore=t.NeedsRestore(n.id),
@@ -263,7 +265,7 @@ public partial class ModEntry
             waitingDoor=null;
             if(!inPlace)worldRecoveryTarget=t.Target;
             n.ClearMobSyncQueues();
-            n.SendTogether($"wback|{t.Epoch}|{t.Room}|1|-");
+            n.SendTogether(t.Acknowledge(false));
             Logger.Warning("[WorldBarrier] Guest paused ticket={Epoch} target={World} restore={Restore} inPlace={InPlace}",t.Epoch,t.Target.Summary(),guestBarrier.Restore,inPlace);
             MultiplayerUI.PushSystemMessage(guestBarrier.Restore?"房主已暂停，正在恢复一致的游戏世界…":"队友正在恢复，请稍候。",6,1);
             return true;
@@ -272,16 +274,14 @@ public partial class ModEntry
             return true;
         if(p[0]=="wpage")
         {
-            if(g.Restore && g.Payload==null && g.Pages.Read(p,"wpage") is {} wire &&
-                string.Equals(NativeWorldRecipe.Digest(wire),g.Ticket.SnapshotDigest,StringComparison.OrdinalIgnoreCase))
-                g.Payload=wire;
+            if(g.Restore && g.Payload==null)
+                g.Payload=g.Pages.Read(p,"wpage",g.Ticket.SnapshotDigest);
             return true;
         }
-        if(p[0]!="wend" || p.Length!=6 || p[5] is not ("0" or "1") || p[2]!=room || !int.TryParse(p[3],out var ready) || !int.TryParse(p[4],out var failed) ||
-            (ready&~g.Ticket.Peers)!=0 || (failed&~g.Ticket.Repairs)!=0 || (ready&failed)!=0)return true;
+        if(!g.Ticket.ReadEnd(p,sender,out var ready,out bool current))return true;
         finishedBarrierEpoch=seq;
-        if(p[5]=="0" && g.InPlace && CancelSameGridRefresh(n,g))return true;
-        if(p[5]=="0" && g.Restore && !g.InPlace)
+        if(!current && g.InPlace && CancelSameGridRefresh(n,g))return true;
+        if(!current && g.Restore && !g.InPlace)
         {
             // Host changed native world while this checkpoint was in flight.
             // This is not a disconnect or proof of a corrupt local world.
@@ -298,7 +298,7 @@ public partial class ModEntry
         }
         if(g.Restore && (!g.Applied || (ready&WorldRecoveryTicket.Bit(n.id))==0))
         {
-            if(p[5]!="1" || !CancelSameGridRefresh(n,g))
+            if(!current || !CancelSameGridRefresh(n,g))
                 EndFailedGuestWorldBarrier(n,"host ended recovery before a matching native world was installed");
             return true;
         }
@@ -318,7 +318,7 @@ public partial class ModEntry
     private bool CancelSameGridRefresh(NetNode n,GuestWorldBarrier g)
     {
         if(!g.InPlace || g.IssuedTravel || me?._level is not {destroyed:false} level ||
-           !g.Ticket.MayRefreshInPlace(CurrentNativeWorld(level),g.Before==level && level.game?.curLevel==level,
+           !g.Ticket.MayRefreshInPlace(CurrentNativeWorld(level),SameNativeProxy(g.Before,level) && SameNativeProxy(level.game?.curLevel,level),
                 worldSyncHold?.Net==n || NativeRoomFor(n)!=g.Ticket.Room))return false;
         finishedBarrierEpoch=Math.Max(finishedBarrierEpoch,g.Ticket.Epoch);
         guestBarrier=null;
@@ -364,7 +364,7 @@ public partial class ModEntry
         if(now>=g.AckAt)
         {
             g.AckAt=now+520;
-            n.SendTogether($"wback|{t.Epoch}|{t.Room}|{(g.Applied?2:1)}|{(g.Applied?t.SnapshotDigest:"-")}");
+            n.SendTogether(t.Acknowledge(g.Applied));
         }
         if(!g.Restore || g.Applied || !g.InPlace && g.Actor==null)return;
         if(!g.InPlace && (n.GetNativeWorldRecipe(t.Room,t.Target.Run,t.MapOfRecipe,t.RecipeSerial-1) is not {} recipe ||
@@ -381,7 +381,7 @@ public partial class ModEntry
         var local=CurrentNativeWorld(level);
         // In place there is no transition, no hero restore and no teleport.
         // A changed native level never qualifies for this path.
-        if(g.InPlace && !t.MayRefreshInPlace(local,g.Before==level && level.game?.curLevel==level,worldSyncHold?.Net==n))return;
+        if(g.InPlace && !t.MayRefreshInPlace(local,SameNativeProxy(g.Before,level) && SameNativeProxy(level.game?.curLevel,level),worldSyncHold?.Net==n))return;
         if(t.Target.SameGrid(local) && (g.InPlace || g.RebuiltParent) && g.Payload is {} data && (TravelReady || DownedWorldReady))
         {
             if(now<g.NextTravelAt)return;

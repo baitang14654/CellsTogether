@@ -43,7 +43,20 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             }
 
             if (TryResolveSafeBossNemesisTarget(mob, target, out var safeBossTarget))
+            {
+                // #1037 also adds 100 threat and calls #1042. A local Hero
+                // kept for native nemesis reads must not replace the remote
+                // player just selected by this DookuBeast attack packet.
+                if(mob is dc.en.mob.boss.DookuBeast && IsClient(LobbySession.NetRef) &&
+                   IsClientNetworkAttackReplayAllowed(mob) && !HasResidentBranchPresentation(mob) &&
+                   !IsSameNativeEntity(target,safeBossTarget) && IsKnownPlayerEntity(target) &&
+                   IsSameNativeEntity(mob.aTarget,target))
+                {
+                    mob.nemesisTarget=safeBossTarget;
+                    return;
+                }
                 target = safeBossTarget;
+            }
             else if (BossSyncHelpers.IsBossMob(mob))
                 return;
 
@@ -257,7 +270,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                     if (!string.IsNullOrWhiteSpace(top.group?.ToString()))
                         group = top.group.ToString();
                     reverse = top.reverse;
-                    if (top.speed > 0.0)
+                    if (top.speed > 0.0 && double.IsFinite(top.speed))
                         speed = top.speed;
                 }
             }
@@ -297,7 +310,8 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             string encodedGroup;
             try
             {
-                encodedGroup = Uri.EscapeDataString(group);
+                // Tilde is an unreserved URI character and the field separator here.
+                encodedGroup = Uri.EscapeDataString(group).Replace("~", "%7E", StringComparison.Ordinal);
             }
             catch
             {
@@ -348,7 +362,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             var speedPart = hasLegacyFrame ? parts[3] : parts[2];
 
             var reverse = reversePart == "1";
-            if (!double.TryParse(speedPart, NumberStyles.Float, CultureInfo.InvariantCulture, out var speed))
+            if (!double.TryParse(speedPart, NumberStyles.Float, CultureInfo.InvariantCulture, out var speed) || !double.IsFinite(speed))
                 speed = 1.0;
 
             parsed = new ParsedAnimPayload(group, reverse, System.Math.Clamp(speed, 0.01, MaxClientAnimPayloadSpeed));
@@ -531,6 +545,28 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
 
         private static long s_livingTrackedBossCacheTickMs;
         private static bool s_livingTrackedBossCacheValue;
+
+        // Read the same native target that the attack hook resolves. HUD
+        // traffic must never set aggro, force animations or touch combat state.
+        internal static int BossTargets(Level level, NetNode n)
+        {
+            if (!n.DrivesCombat || !HasLivingTrackedBoss()) return 0;
+            int result = 0;
+            lock (Sync)
+            {
+                for (int i = 0; i < trackedMobs.Count; i++)
+                {
+                    var boss = trackedMobs[i];
+                    if (boss is not {destroyed:false, life:>0} || boss._level != level ||
+                        !BossSyncHelpers.IsBossMob(boss)) continue;
+                    var target = ResolveCurrentHostPlayerCombatTarget(boss);
+                    int id = ResolveHostTargetUserId(target,n.id);
+                    if (id is >=1 and <=4 && target != null && IsNamedCombatParticipant(boss,target,n,id))
+                        result |= 1 << id;
+                }
+            }
+            return result;
+        }
 
         /// <summary>
         /// True while any tracked, non-destroyed boss encounter combatant is still alive in the

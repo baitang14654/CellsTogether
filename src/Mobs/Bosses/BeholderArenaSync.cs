@@ -11,31 +11,85 @@ namespace DeadCellsMultiplayerMod.Mobs.Bosses;
 /// Boss-specific adapter for Conjunctivius (internal type <c>dc.en.mob.boss.Beholder</c>).
 /// </summary>
 /// <remarks>
-/// Two pieces of this fight are gameplay-critical, are decided by native logic that only the host
-/// runs correctly, and have no entity of their own to carry them:
-///
-///   * <b>Vulnerability.</b> <c>Beholder.canBeHitBy</c> is the native gate that makes the boss
-///     shielded while its tentacles are up. A client replica computes it from ITS OWN tentacle
-///     state, so any divergence produced the reported symptoms in both directions: a boss the
-///     client could damage during the shielded phase, or one that stayed permanently invulnerable
-///     because the client believed tentacles were still alive.
-///   * <b>Arena platforms.</b> <c>Beholder.setPlatformsState</c> raises/lowers the arena platforms
-///     for a phase. It changes collision, so a client whose platforms disagree is standing on
-///     geometry the host does not have.
-///
-/// Tentacles themselves are deliberately NOT re-described here: <c>BeholderTtcl</c> derives from
-/// <c>dc.en.Mob</c>, so it is already an ordinary authoritative registry entity with a host sync id,
-/// HP, death and despawn handling. Duplicating it into the boss payload would create a second,
-/// competing description of the same objects. What this adapter adds is the state that the
-/// tentacles IMPLY, which is exactly the part the entity sync cannot carry.
-///
-/// The host only ever OBSERVES native decisions here (it never overrides its own fight), and the
-/// client applies them. Host validation therefore stays final by construction.
+/// The player running the arena publishes the native vulnerability,
+/// hiding, platform and tentacle-skill decisions. Other players run their
+/// own local effects and bind the resulting tentacles to the mob registry.
+/// Only the registry carries per-entity IDs, health, deaths and despawns.
 /// </remarks>
 internal static class BeholderArenaSync
 {
     internal const string VulnerablePrefix = "bvul:";
     internal const string PlatformsPrefix = "bplat:";
+    internal const string HiddenPrefix = "bhide:";
+    internal const string WavePrefix = "bwave:";
+    private sealed class Encounter
+    {
+        public TentacleWave Created;
+        public TentacleWave Announced;
+        public int Applied;
+        public long MissingSince;
+        public bool Replaying;
+        public bool Repaired;
+        public bool InShield;
+    }
+    private static readonly ConditionalWeakTable<Beholder,Encounter> Encounters = new();
+
+    // v35 HL 29075 calls this native factory from the tentacles skill.
+    // An intro that ended late can swallow the whole one-shot skill event.
+    // Remember the actual batch, never infer a count from a health ratio.
+    private static void OnTentacles(Hook_Beholder.orig_createTentacles orig, Beholder boss, int count, bool sweep)
+    {
+        if (LobbySession.NetRef is not {IsAlive:true} net || !MultiplayerSettingsStorage.EnableMobsSync ||
+            boss._level?.map?.id?.ToString() != "BeholderPit")
+        {
+            orig(boss,count,sweep);
+            return;
+        }
+        var state = Encounters.GetOrCreateValue(boss);
+        if (!net.DrivesCombat && !state.Replaying && state.Repaired && state.InShield) return;
+        orig(boss,count,sweep);
+        if (net.DrivesCombat)
+            state.Created = new TentacleWave(System.Math.Max(state.Created.Number,state.Applied)+1, count, sweep);
+        else if (state.InShield && state.Announced.Valid)
+            state.Applied = state.Announced.Number;
+    }
+
+    private static bool HasLiveTentacles(Beholder boss)
+    {
+        if (boss._level?.entities is not {} list || list.length > 8000) return true;
+        for (int i=0; i<list.length; i++)
+            if (list.getDyn(i) is BeholderTtcl {destroyed:false,life:>0}) return true;
+        return false;
+    }
+
+    // Run after the registry pass on the main thread, never while iterating
+    // its dictionaries. Let the original skill arrive first. A missing batch
+    // is recreated once with the real boss as parent and bound by the roster.
+    internal static void TickReplica(NetNode net, dc.pr.Level? level, long now)
+    {
+        if (net.DrivesCombat || !MultiplayerSettingsStorage.EnableMobsSync ||
+            level is not {destroyed:false, boss:Beholder {destroyed:false,life:>0,bHidden:true,isDying:false} boss} ||
+            !Encounters.TryGetValue(boss,out var state) || !state.InShield ||
+            !state.Announced.Valid || state.Applied >= state.Announced.Number ||
+            level.game?.curCine is {destroyed:false} || boss.bossRoom == null || boss.cd?.fastCheck == null ||
+            level.map?.id?.ToString() != "BeholderPit" || net.LocalSeat is not {} group ||
+            !group.World.SameGrid(ModEntry.CurrentNativeWorld(level))) return;
+        var wave = state.Announced;
+        if (HasLiveTentacles(boss)) { state.Applied = wave.Number; return; }
+        if (state.MissingSince == 0) state.MissingSince = now;
+        if (now-state.MissingSince < 360) return;
+        state.Replaying = true;
+        state.Applied = wave.Number;
+        try
+        {
+            boss.createTentacles(wave.Count,wave.Sweep);
+            state.Repaired = true;
+            MobsSynchronization.MobsSynchronization.RefreshCombatRoster(net,group.World.Generation);
+            Serilog.Log.Information("[Relay] Recovered missing native Beholder wave {Wave} count={Count}",wave.Number,wave.Count);
+        }
+        finally { state.Replaying = false; }
+    }
+
 
     /// <summary>Last value native <c>canBeHitBy</c> returned on the host, per boss instance.</summary>
     private static readonly ConditionalWeakTable<Beholder, StrongBox<bool>> HostVulnerable = new();
@@ -59,6 +113,7 @@ internal static class BeholderArenaSync
 
         try
         {
+            Hook_Beholder.createTentacles += OnTentacles;
             Hook_Beholder.canBeHitBy += Hook_Beholder_canBeHitBy;
             Hook_Beholder.setPlatformsState += Hook_Beholder_setPlatformsState;
             BossSyncDiag.Trace("beholder arena hooks installed");
@@ -81,7 +136,7 @@ internal static class BeholderArenaSync
         if (net == null || !net.IsAlive)
             return native;
 
-        if (net.IsHost)
+        if (net.DrivesCombat)
         {
             // Observe only. The host's own fight is untouched; we just remember what it decided so
             // the state can be published with the boss snapshot.
@@ -110,7 +165,7 @@ internal static class BeholderArenaSync
         if (net == null || !net.IsAlive)
             return;
 
-        if (net.IsHost)
+        if (net.DrivesCombat)
         {
             Remember(HostPlatformsUp, self, state);
             BossSyncDiag.Trace("beholder platforms host state={State}", state);
@@ -128,21 +183,31 @@ internal static class BeholderArenaSync
         if (parts == null || mob is not Beholder beholder)
             return;
 
-        if (HostVulnerable.TryGetValue(beholder, out var vuln) && vuln != null)
+        // A phase may end without the owner attempting a hit. Sampling the
+        // native v35 gate also refreshes replicas after the last tentacle
+        // dies. The query checks bHidden, canBeHit, cooldown and isDying.
+        if (LobbySession.NetRef?.DrivesCombat==true && ModEntry.me is {destroyed:false} hero &&
+            hero._level==beholder._level && !beholder.destroyed && beholder.cd?.fastCheck!=null)
+            parts.Add(VulnerablePrefix + (beholder.canBeHitBy(hero) ? "1" : "0"));
+        else if (HostVulnerable.TryGetValue(beholder, out var vuln) && vuln != null)
             parts.Add(VulnerablePrefix + (vuln.Value ? "1" : "0"));
 
+        parts.Add(HiddenPrefix + (beholder.bHidden ? "1" : "0"));
+        if (beholder.bHidden && Encounters.TryGetValue(beholder,out var state) &&
+            state.Created.Valid && HasLiveTentacles(beholder))
+            parts.Add(WavePrefix+state.Created.Wire);
         if (HostPlatformsUp.TryGetValue(beholder, out var platforms) && platforms != null)
             parts.Add(PlatformsPrefix + (platforms.Value ? "1" : "0"));
     }
 
     /// <summary>Client: adopt the authoritative arena state parsed from the boss snapshot.</summary>
-    internal static void ApplyState(Mob mob, bool? vulnerable, bool? platformsUp)
+    internal static void ApplyState(Mob mob, bool? vulnerable, bool? platformsUp, bool? hidden, TentacleWave wave)
     {
         if (mob is not Beholder beholder)
             return;
 
         var net = LobbySession.NetRef;
-        if (net == null || !net.IsAlive || net.IsHost)
+        if (net == null || !net.IsAlive || net.DrivesCombat)
             return;
 
         if (vulnerable.HasValue)
@@ -153,6 +218,33 @@ internal static class BeholderArenaSync
                 Remember(ClientVulnerable, beholder, vulnerable.Value);
                 BossSyncDiag.Trace("beholder vulnerability applied vulnerable={Vulnerable}", vulnerable.Value);
             }
+        }
+
+        // v35 toggleVisibility also expels ammo and starts camera/phase scripts.
+        // Only mirror its contact and tracking flags. Platforms may move on their
+        // own during cinematics and are not a reliable indicator of hiding.
+        if (hidden.HasValue && !beholder.isDying && beholder.life > 0)
+        {
+            var state = Encounters.GetOrCreateValue(beholder);
+            if (!hidden.Value)
+            {
+                state.Announced = default;
+                state.Repaired = false;
+                state.MissingSince = 0;
+            }
+            else
+            {
+                if (!state.InShield) beholder.deleteAllSpikes();
+                if (wave.Valid && wave.Number > state.Announced.Number)
+                {
+                    state.Announced = wave;
+                    state.MissingSince = 0;
+                }
+            }
+            state.InShield = hidden.Value;
+            beholder.bHidden = hidden.Value;
+            beholder.hasEntityTouchChecks = !hidden.Value;
+            beholder.cameraTrackingDisabled = hidden.Value;
         }
 
         if (!platformsUp.HasValue)
@@ -181,6 +273,7 @@ internal static class BeholderArenaSync
     /// <summary>Drops per-encounter state so a later fight cannot inherit the previous one.</summary>
     internal static void Reset()
     {
+        Encounters.Clear();
         HostVulnerable.Clear();
         HostPlatformsUp.Clear();
         ClientVulnerable.Clear();

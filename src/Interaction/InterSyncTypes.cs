@@ -40,6 +40,8 @@ public readonly struct InterElevatorEvent
 
 public readonly struct InterElevatorStateEvent
 {
+    // Captured by this receiver, never read from a peer's payload.
+    internal long Connection { get; init; }
     public readonly int UserId;
     public readonly double AnchorX;
     public readonly double AnchorY;
@@ -109,6 +111,8 @@ internal static class InterActivatorAddress
 
 public readonly struct InterPressurePlateEvent
 {
+    // Captured by this receiver, never read from a peer's payload.
+    internal long Connection { get; init; }
     public readonly int UserId;
     public readonly double X;
     public readonly double Y;
@@ -169,22 +173,6 @@ public readonly struct InterTeleportEvent
         X = x;
         Y = y;
         LevelId = levelId ?? string.Empty;
-    }
-}
-
-public readonly struct BossHeroTeleportEvent
-{
-    public readonly int UserId;
-    public readonly double X;
-    public readonly double Y;
-    public readonly int Dir;
-
-    public BossHeroTeleportEvent(int userId, double x, double y, int dir)
-    {
-        UserId = userId;
-        X = x;
-        Y = y;
-        Dir = dir;
     }
 }
 

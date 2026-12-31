@@ -8,6 +8,10 @@ public sealed partial class NetNode
     private void ClearRemoteStateLocked()
     {
         _remotes.Clear();
+        _roomHealth = null;
+        localSeat=null;
+        combatSeats=new PublishedSeat?[5];
+        separateMobGrids=ActivePartyCount=0;
         _primaryRemoteId = 0;
         _hasRemote = false;
         _connectedClientCount = 0;
@@ -16,8 +20,6 @@ public sealed partial class NetNode
         _pendingExitReadyStates.Clear();
         _pendingExitTransitionCommits.Clear();
         _latestHostSpawnAnchor = null;
-        _pendingBossCineLevelIds.Clear();
-        _pendingBossHeroTeleports.Clear();
         _pendingPlayerDownStates.Clear();
         _pendingPlayerReviveRequests.Clear();
         _pendingInterDoorEvents.Clear();
@@ -82,6 +84,11 @@ public sealed partial class NetNode
         RemoveRemoteLocked(userId);
         _pendingAttacks.RemoveAll(a => a.Id == userId);
         _pendingMobHits.RemoveAll(h => h.UserId == userId);
+        _pendingMobDraws.RemoveAll(d => d.UserId == userId, static d => (d.Generation,d.UserId,d.MobIndex));
+        _pendingInterDoorEvents.RemoveAll(s => s.UserId == userId);
+        _pendingInterElevatorEvents.RemoveAll(s => s.UserId == userId);
+        _pendingInterElevatorStateEvents.RemoveAll(s => s.UserId == userId);
+        _pendingInterPressurePlateEvents.RemoveAll(s => s.UserId == userId);
         _pendingMobDies.RemoveAll(d => d.UserId == userId);
         _pendingExitReadyStates.RemoveAll(s => s.UserId == userId);
         _pendingPlayerDownStates.RemoveAll(s => s.UserId == userId);

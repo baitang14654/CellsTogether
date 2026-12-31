@@ -26,15 +26,21 @@ public sealed partial class NetNode
         {
             lock (_hostCacheSync)
             {
-                var sequenceChanged = !_cachedHostRunLaunchSequence.HasValue ||
-                                      _cachedHostRunLaunchSequence.Value != descriptor.Sequence;
-                _cachedHostRunCommitPayload = payload;
-                if (sequenceChanged)
+                // A late join and the resend beacon must observe one coherent launch. Only a
+                // commit advances its identity. Enriching that commit preserves EXEC and READY.
+                var current = _cachedHostRun;
+                if (current != null && current.HasSameIdentity(descriptor))
                 {
-                    _cachedHostRunExecutePayload = null;
-                    _cachedHostRunReadyPayload = null;
+                    if (RunLaunchCoordinator.ValidateDescriptorUpdate(current, descriptor).Length != 0) return;
                 }
-                _cachedHostRunLaunchSequence = descriptor.Sequence;
+                else
+                {
+                    if (current != null && current.SessionId == descriptor.SessionId &&
+                        descriptor.Sequence <= current.Sequence) return;
+                    ClearHostLaunchLocked();
+                }
+                _cachedHostRun = descriptor;
+                _cachedHostRunCommitPayload = payload;
             }
         }
 
@@ -89,8 +95,8 @@ public sealed partial class NetNode
         {
             lock (_hostCacheSync)
             {
+                if (!MatchesHostLaunchLocked(execute.SessionId, execute.RunId, execute.Sequence)) return;
                 _cachedHostRunExecutePayload = payload;
-                _cachedHostRunLaunchSequence = execute.Sequence;
             }
         }
 
@@ -114,8 +120,8 @@ public sealed partial class NetNode
         {
             lock (_hostCacheSync)
             {
+                if (!MatchesHostLaunchLocked(ready.SessionId, ready.RunId, ready.Sequence)) return;
                 _cachedHostRunReadyPayload = payload;
-                _cachedHostRunLaunchSequence = ready.Sequence;
             }
         }
 
@@ -128,7 +134,7 @@ public sealed partial class NetNode
         if (cancel == null)
             return;
 
-        ClearCachedHostRunLaunch(cancel.Sequence);
+        if (!TryClearHostLaunch(cancel.Sequence, cancel)) return;
         if (!HasAnyConnection())
             return;
 
@@ -139,29 +145,34 @@ public sealed partial class NetNode
             SendRaw(line);
     }
 
-    internal void ClearCachedHostRunLaunch(int sequence)
-    {
-        if (_role != NetRole.Host)
-            return;
+    private bool MatchesHostLaunchLocked(Guid session, long run, int sequence) =>
+        _cachedHostRun is { } current && current.SessionId == session && current.RunId == run &&
+        current.Sequence == sequence;
 
+    private void ClearHostLaunchLocked()
+    {
+        _cachedHostRun = null;
+        _cachedHostRunCommitPayload = null;
+        _cachedHostRunExecutePayload = null;
+        _cachedHostRunReadyPayload = null;
+        _cachedHostSeed = null;
+        _cachedHostRunSeedSequence = null;
+        _cachedHostLaunchKind = null;
+    }
+
+    internal void ClearCachedHostRunLaunch(int sequence) => TryClearHostLaunch(sequence, null);
+
+    private bool TryClearHostLaunch(int sequence, RunLaunchCancel? cancel)
+    {
+        if (_role != NetRole.Host) return false;
         lock (_hostCacheSync)
         {
-            if (_cachedHostRunLaunchSequence.HasValue &&
-                _cachedHostRunLaunchSequence.Value != sequence)
-            {
-                return;
-            }
-
-            _cachedHostRunCommitPayload = null;
-            _cachedHostRunExecutePayload = null;
-            _cachedHostRunReadyPayload = null;
-            _cachedHostRunLaunchSequence = null;
-            if (_cachedHostRunSeedSequence == sequence)
-            {
-                _cachedHostSeed = null;
-                _cachedHostRunSeedSequence = null;
-                _cachedHostLaunchKind = null;
-            }
+            if (_cachedHostRun != null && _cachedHostRun.Sequence != sequence) return false;
+            if (cancel != null && !MatchesHostLaunchLocked(cancel.SessionId, cancel.RunId, cancel.Sequence))
+                return false;
+            if (_cachedHostRun == null && _cachedHostRunSeedSequence != sequence) return false;
+            ClearHostLaunchLocked();
+            return true;
         }
     }
 
@@ -177,6 +188,9 @@ public sealed partial class NetNode
         {
             lock (_hostCacheSync)
             {
+                if (_cachedHostRun is { } current &&
+                    (sequence != current.Sequence || seed != current.RunSeed ||
+                     !string.Equals(safeLaunchKind, current.LaunchKind, StringComparison.Ordinal))) return;
                 _cachedHostSeed = seed;
                 _cachedHostRunSeedSequence = sequence;
                 _cachedHostLaunchKind = safeLaunchKind;
@@ -315,27 +329,39 @@ public sealed partial class NetNode
         // _log.Information("[NetNode] Sent boss rune {BossRune}", bossRune);
     }
 
+    internal RoomHealth CombatRules
+    {
+        get
+        {
+            if(!IsHost)return HostHealth??default;
+            lock(_hostCacheSync)return _cachedHostRules??default;
+        }
+    }
+
     public void SendHpMultipliers()
     {
-        var mobsMult = MultiplayerSettingsStorage.MobsHpMultiplier;
-        var bossesMult = MultiplayerSettingsStorage.BossesHpMultiplier;
-        if (_role == NetRole.Host)
-        {
-            lock (_hostCacheSync)
-            {
-                _cachedHostMobsHpMult = mobsMult;
-                _cachedHostBossesHpMult = bossesMult;
-            }
-        }
+        if(!IsHost)return;
+        // Import old preferences once, without touching the player's regular configuration.
+        var rules=RoomHealth.FromPreferences(MultiplayerSettingsStorage.MobsHpMultiplier,MultiplayerSettingsStorage.BossesHpMultiplier);
+#if TOGETHER_QA
+        rules=ModEntry.QaLobbyRules(rules);
+#endif
+        TryPrepareRules(rules);
+    }
 
-        if (!HasAnyConnection())
+    internal bool TryPrepareRules(RoomHealth requested)
+    {
+        if(!IsHost || !requested.Valid || LobbySession._inActualRun || CommittedContent>=0)return false;
+        RoomHealth next;
+        lock(_hostCacheSync)
         {
-            _log.Information("[NetNode] Skip sending HP multipliers: no connected client");
-            return;
+            if(_disposed || CommittedContent>=0 || (_cachedHostRules?.Revision??0)!=requested.Revision)return false;
+            next=requested with {Revision=requested.Revision+1};
+            _cachedHostRules=next;
+            Volatile.Write(ref _combatRuleRevision,next.Revision);
         }
-
-        var payload = $"{mobsMult.ToString(CultureInfo.InvariantCulture)}|{bossesMult.ToString(CultureInfo.InvariantCulture)}";
-        SendRaw("HPMULT|" + payload);
+        if(HasAnyConnection())SendRaw("HPMULT|"+next.Payload);
+        return true;
     }
 
     public void SendLevelDesc(string json)
@@ -568,7 +594,7 @@ public sealed partial class NetNode
             seed = _cachedHostSeed;
             seedSequence = _cachedHostRunSeedSequence;
             launchKind = _cachedHostLaunchKind;
-            sequence = _cachedHostRunLaunchSequence ?? 0;
+            sequence = _cachedHostRun?.Sequence ?? 0;
         }
 
         if (string.IsNullOrWhiteSpace(commitPayload))
@@ -618,22 +644,10 @@ public sealed partial class NetNode
 
     public void SendHP(double life, double maxLife, double lif, double bonusLife, double recover)
     {
-        lock (_sync)
-        {
-            _localHpLife = (int)System.Math.Round(life, System.MidpointRounding.AwayFromZero);
-            _localHpMaxLife = (int)System.Math.Round(maxLife, System.MidpointRounding.AwayFromZero);
-            _localHpLif = (int)System.Math.Round(lif, System.MidpointRounding.AwayFromZero);
-            _localHpBonusLife = (int)System.Math.Round(bonusLife, System.MidpointRounding.AwayFromZero);
-            _localHpRecover = (int)System.Math.Round(recover, System.MidpointRounding.AwayFromZero);
-            _hasLocalHpSnapshot = true;
-        }
-
-        if (!HasAnyConnection())
-        {
+        if (!PlayerHealthFrame.TrySample(life, maxLife, lif, bonusLife, recover, out var health))
             return;
-        }
-        var idPart = ID > 0 ? $"{ID}|" : string.Empty;
-        SendRaw($"HP|{idPart}{life}|{maxLife}|{lif}|{bonusLife}|{recover}");
+        lock (_sync) _localHealth = health;
+        if (HasAnyConnection()) SendRaw(health.Encode(ID));
     }
 
     public void SendLevelId(int senderId, string levelId)
@@ -865,21 +879,31 @@ public sealed partial class NetNode
 
     public void SendMobMoves(IReadOnlyList<MobMoveSnapshot> moves)
     {
-        if (_role != NetRole.Host)
+        if (!LeadsEnemyActions)
             return;
         if (!HasAnyConnection())
             return;
         if (moves == null || moves.Count == 0)
             return;
 
-        var line = MobWireCodec.BuildMobMovesLine(moves);
-        MobSyncTrace.RecordWireSend("move", moves.Count, line.Length);
-        _ = SendLineSafe(line);
+        // In the lab, exercise the same packet boundaries as Steam over loopback.
+#if TOGETHER_QA
+        const int budget = CombatWire.MoveBytes;
+#else
+        int budget = _useSteamTransport ? CombatWire.MoveBytes : 4096;
+#endif
+        for (int offset = 0; offset < moves.Count;)
+        {
+            int first = offset;
+            var line = MobWireCodec.TakeMobMovesLine(moves, ref offset, budget);
+            MobSyncTrace.RecordWireSend("move", offset - first, line.Length);
+            _ = SendLineSafe(line);
+        }
     }
 
     public void SendMobAttack(int mobIndex, string skillId, bool requiresTargetInArea, int? data, double x, double y, int targetUserId, int dir = 0, int generation = 0)
     {
-        if (_role != NetRole.Host)
+        if (!LeadsEnemyActions)
             return;
         if (!HasAnyConnection())
             return;
@@ -911,7 +935,7 @@ public sealed partial class NetNode
 
     public void SendMobHit(int mobIndex, int hp, double x, double y, int generation = 0)
     {
-        if (_role != NetRole.Client)
+        if (_role != NetRole.Client && localSeat is not {HostedArena:true})
             return;
         if (!HasAnyConnection())
             return;
@@ -942,7 +966,7 @@ public sealed partial class NetNode
     /// </summary>
     public void SendMobRegistry(int generation, IReadOnlyList<MobRegistryEntry> entries)
     {
-        if (_role != NetRole.Host)
+        if (!DrivesCombat)
             return;
         if (!HasAnyConnection())
             return;
@@ -955,7 +979,7 @@ public sealed partial class NetNode
 
     public void SendMobDraw(int mobIndex, bool isOutOfGame, bool isOnScreen, int generation = 0)
     {
-        if (_role != NetRole.Client)
+        if (_role != NetRole.Client && localSeat is not {HostedArena:true})
             return;
         if (!HasAnyConnection())
             return;
@@ -970,7 +994,7 @@ public sealed partial class NetNode
 
     public void SendMobDrawBatch(IReadOnlyList<MobDraw> draws)
     {
-        if (_role != NetRole.Client)
+        if (_role != NetRole.Client && localSeat is not {HostedArena:true})
             return;
         if (!HasAnyConnection())
             return;
@@ -983,14 +1007,15 @@ public sealed partial class NetNode
         _ = SendLineSafe(line);
     }
 
-    public void SendExitReady(int doorCx, int doorCy, bool pressed, bool insideCircle, bool isOutOfGame, bool isOnScreen, string? levelId = null)
+    internal void SendExitReady(int doorCx, int doorCy, bool pressed, bool insideCircle, bool isOutOfGame, bool isOnScreen, string levelId, DoorConsent choice)
     {
         if (!HasAnyConnection())
             return;
         if (ID <= 0)
             return;
 
-        var state = new ExitReadyState(ID, doorCx, doorCy, pressed, insideCircle, isOutOfGame, isOnScreen, levelId);
+        if(!choice.Valid || pressed!=(choice.Token>0))return;
+        var state = new ExitReadyState(ID, doorCx, doorCy, pressed, insideCircle, isOutOfGame, isOnScreen, levelId,choice);
         var line = BuildExitReadyLine(state);
         _ = SendLineSafe(line);
     }
@@ -1028,52 +1053,37 @@ public sealed partial class NetNode
         return false;
     }
 
+#if TOGETHER_QA
+    private int _qaDropPass;
+#endif
     /// <summary>Host only: publish the authoritative decision to run one level transition.</summary>
-    internal void SendExitTransitionCommit(long sequence,int doorCx,int doorCy,string? fromLevelId,string? destinationLevelId,
-        NativeWorldWitness source,long afterRecipe,int? existingDestinationSeed,ulong existingDestinationLayout)
+    internal bool SendExitTransitionCommit(ExitTransitionCommit commit,int id,long lease)
     {
-        if (_role != NetRole.Host)
-            return;
-        if (!HasAnyConnection())
-            return;
-        if (sequence <= 0)
-            return;
-
-        if(!source.IsValid)return;
-        var commit=new ExitTransitionCommit(sequence,doorCx,doorCy,fromLevelId,destinationLevelId,source,afterRecipe,existingDestinationSeed,existingDestinationLayout);
-        _ = SendLineSafe(BuildExitCommitLine(commit));
-        _log.Information(
-            "[NetNode][ExitSync] Sent transition commit seq={Sequence} door={DoorCx}:{DoorCy} from={From} to={To}",
-            sequence,
-            doorCx,
-            doorCy,
-            fromLevelId ?? string.Empty,
-            destinationLevelId ?? string.Empty);
-    }
-
-    public void SendBossCine(string levelId)
-    {
-        if (!HasAnyConnection())
-            return;
-        if (string.IsNullOrWhiteSpace(levelId))
-            return;
-
-        var safe = levelId.Replace("\r", string.Empty).Replace("\n", string.Empty).Trim();
-        if (string.IsNullOrEmpty(safe))
-            return;
-
-        SendRaw($"BOSSCINE|{safe}");
-    }
-
-    public void SendBossHeroTeleport(double x, double y, int dir)
-    {
-        if (!HasAnyConnection())
-            return;
-        if (ID <= 0)
-            return;
-
-        SendRaw(
-            $"BOSSHEROTELE|{ID.ToString(CultureInfo.InvariantCulture)}|{x.ToString(CultureInfo.InvariantCulture)}|{y.ToString(CultureInfo.InvariantCulture)}|{dir.ToString(CultureInfo.InvariantCulture)}");
+        if (_role!=NetRole.Host || !commit.Source.IsValid || !commit.Receipt.Valid || commit.Sequence<=0 ||
+            id is <2 or >4 || commit.Receipt.Token(id)==0 || lease==0)return false;
+        ClientConnection? tcp;
+        SteamClientConnection? steam;
+        lock(_clientsLock)
+        {
+            if(CombatPlayerLease(id)!=lease)return false;
+            _clients.TryGetValue(id,out tcp);
+            _steamClients.TryGetValue(id,out steam);
+        }
+#if TOGETHER_QA
+        if(id==2 && Environment.GetEnvironmentVariable("QA_MAPS")?.StartsWith("coopExitRetry")==true &&
+           System.Threading.Interlocked.Exchange(ref _qaDropPass,1)==0)
+        {
+            _log.Information("[PassageQA] dropped initial decision #{Seq} for #{Peer}",commit.Sequence,id);
+            return true;
+        }
+#endif
+        var line=BuildExitCommitLine(commit);
+        if(steam!=null)_=SendLineToSteamClientSafe(steam,line);
+        else if(tcp!=null)_=SendLineToClientSafe(tcp,line);
+        else return false;
+        _log.Information("[ExitSync] Sent agreed exit #{Seq} to player {Player} {From} -> {To}",
+            commit.Sequence,id,commit.FromLevelId,commit.DestinationLevelId);
+        return true;
     }
 
     public void SendInterDoor(int userId, double x, double y, string action, bool broken, string levelId)

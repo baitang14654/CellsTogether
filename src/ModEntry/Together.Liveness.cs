@@ -10,16 +10,37 @@ public partial class ModEntry
     private string traceArea="";
     private void Contact(int peer)
     {
-        if (peer is <1 or >4) return;
-        lastContact[peer]=Environment.TickCount64;
-        if (silent.Remove(peer)) Logger.Information("[Together] Peer {Peer} traffic resumed",peer);
+        if (PresenceWire.Contact(peer,Environment.TickCount64,lastContact,silent)) Logger.Information("[Together] Peer {Peer} traffic resumed",peer);
     }
 
-    internal static bool SilentGhost(dc.Entity entity)
+    internal static bool SilentGhost(dc.Entity entity, bool forCombat=false)
     {
         if (entity is not GhostKing ghost || Instance is not {} self) return false;
         int slot=Array.IndexOf(clients,ghost);
-        return slot<0 || clientIds[slot]<=0 || self.silent.Contains(clientIds[slot]);
+        if(slot<0 || clientIds[slot] is not (>=1 and <=4))return true;
+        var peer=clientIds[slot];
+        // The new roster may precede the frame that removes a departing ghost.
+        if(forCombat && _net is {IsHost:false,LocalSeat:{} seat} && !seat.Contains(peer))return true;
+        return self.silent.Contains(peer) || _net is {IsHost:true} n &&
+            (self.observedTravelLeases[peer]!=n.CombatPlayerLease(peer) || !self.lastContact.ContainsKey(peer));
+    }
+
+    private void ClearPeerPresentation(int peer)
+    {
+        foreach (var key in displays.Keys.Where(k=>k.Peer==peer).ToArray())
+            if (displays.Remove(key,out var old)) old.Remove();
+        receivedPose.Remove(peer);
+        MultiplayerModUI.lifeUI.MultiplayerUI.ShowPartyHint(peer,PartyHint.Clear);
+        if(peer is >=1 and <=4)
+        {
+            ForgetSignal(peer);
+            rescueMarkers[peer]?.Close();
+            rescueMarkers[peer]=null;
+            farDownSeen[peer]=0;
+        }
+        movement.Remove(peer);
+        perkBusy.Remove(peer);
+        remoteScrollBusy.Remove(peer);
     }
 
     private void Pulse(NetNode n)
@@ -27,7 +48,7 @@ public partial class ModEntry
         long now=Environment.TickCount64;
         if (now<nextPulse) return;
         nextPulse=now+750;
-        n.SendTogether($"pulse|{Area}|{n.id}");
+        n.SendTogether(PresenceWire.Pulse(Area,n.id));
         if (traceArea!=Area)
         {
             traceArea=Area;
@@ -38,14 +59,13 @@ public partial class ModEntry
             RefreshOnline(n);
             foreach (var peer in online)
             {
-                if (peer==n.id || lastContact.TryAdd(peer,now)) continue;
-                var age=now-lastContact[peer];
-                if (age<6000 || !silent.Add(peer)) continue;
+                // Joining and generating the first level can take longer than
+                // the inactivity window. Only age a real gameplay heartbeat.
+                if (peer==n.id || !lastContact.TryGetValue(peer,out var contact)) continue;
+                var age=now-contact;
+                if (!PresenceWire.Suspend(peer,now,contact,silent)) continue;
                 Logger.Warning("[Together] Peer {Peer} silent for {Ms}ms in {Area}, suspending combat targeting",peer,age,Area);
-                foreach (var key in displays.Keys.Where(k=>k.Peer==peer).ToArray())
-                    if (displays.Remove(key,out var old)) old.Image?.remove();
-                movement.Remove(peer);
-                perkBusy.Remove(peer);
+                ClearPeerPresentation(peer);
             }
         }
         if (now<nextTrace) return;
@@ -74,9 +94,16 @@ public partial class ModEntry
         if (projectiles.Remove(entity,out var shot) && shot.Id>0)
         {
             boundShots.Remove(shot.Id);
-            if (_net is {IsAlive:true,IsHost:true} host && !IsRemoteKingTransitionActive)
+            // Level.unregisterEntity usually runs before UpdateShots can see
+            // a destroyed release. No first physics tick means no shot ever
+            // appeared on the wire. Don't send an orphan end marker.
+            if(DiscardPendingArrow(shot,now))return;
+            // A second speculative body must never claim the same id in
+            // the interval between a local detonation and the remote finish.
+            if(shot.NativeFuseBurst || shot.Blast!=null)shotLedger.End(shot.Id,now);
+            if (_net is {IsAlive:true,LeadsEnemyActions:true} host && !shot.Finishing && !IsRemoteKingTransitionActive)
             {
-                SendShotGone(host,shot.Id,shot.NativeGrenadeBurst);
+                SendShotGone(host,shot.Id,shot.NativeFuseBurst,shot.Blast,shot.AirStepped?shot.Air:null);
             }
         }
     }

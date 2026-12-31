@@ -36,9 +36,50 @@ public partial class ModEntry
         h._level?.viewport?.track(h,false);
     }
 
+    // #2057 restores coordinates and velocity but leaves a ladder's
+    // collision mode active. #2155 can then hold the new position on
+    // the wrong rope. #2133 is a no-op in non-climbing modes.
+    private void InstallLighthouseReturn()
+    {
+        Hook_Hero.respawnOnLastStable+=(orig,h,climb,immunity)=>
+        {
+            if(_net is not {IsAlive:true} || !SameNativeProxy(h,me) || _localFakeDead ||
+               h is not {destroyed:false,life:>0,_level:{destroyed:false,map:{} map} level} ||
+               map.id?.ToString()!="Lighthouse")
+            {
+                orig(h,climb,immunity);
+                return;
+            }
+#if TOGETHER_QA
+            int x=h.cx,y=h.cy;
+            var mode=h.collisionMode?.Index;
+#endif
+            h.stopClimbing();
+            bool Valid(int cx,int cy)=>cx>0 && cx<map.wid-1 && cy>=0 && cy<map.hei && map.getRoomAt(cx,cy)!=null;
+            var backup=SameNativeProxy(level,safeGroundLevel) ? safeGround : null;
+            if(backup is {} a && (h.lastStablePt is not {} pt || !Valid(pt.cx,pt.cy)) &&
+               Valid(a.X,a.Y) && SafeJoinDestination(level,a.X,a.Y))
+                h.lastStablePt=new dc.tool.CPoint(a.X,a.Y);
+            orig(h,climb,immunity);
+            if(h.destroyed || h.life<=0 || _localFakeDead || !SameNativeProxy(level,h._level))return;
+            // Native hazard avoidance can choose a different tile from
+            // lastStablePt. Never replace a valid result or skip fall damage.
+            if(!Valid(h.cx,h.cy) && backup is {} b && Valid(b.X,b.Y) && SafeJoinDestination(level,b.X,b.Y))
+            {
+                h.lastStablePt=new dc.tool.CPoint(b.X,b.Y);
+                h.setPosCase(b.X,b.Y,null,null);
+                level.viewport?.track(h,false);
+            }
+#if TOGETHER_QA
+            Logger.Information("[TowerFallQA] {Data:l}",System.Text.Json.JsonSerializer.Serialize(new
+                {x,y,mode,h.cx,h.cy,after=h.collisionMode?.Index,h.life,climb,valid=Valid(h.cx,h.cy),backupX=backup?.X}));
+#endif
+        };
+    }
+
     private void TickFatalFallRecovery(long now)
     {
-        if(_localFakeDead || IsRemoteKingTransitionActive || following!=0 || TradeFreezesWorld || AwaitingScroll ||
+        if(_localFakeDead || IsRemoteKingTransitionActive || following!=0 || TradeSealed || AwaitingScroll ||
            me is not {destroyed:false,life:>0,_level:{destroyed:false,map:{} map,game:{paused:false,curCine:null}} level} h ||
            h.cd?.fastCheck is not {} cd || ShouldPauseNativeWorld(level))
         {belowLevelSince=0;return;}

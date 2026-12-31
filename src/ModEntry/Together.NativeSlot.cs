@@ -86,12 +86,16 @@ public partial class ModEntry
                 var value=new byte[data.length];
                 Marshal.Copy(data.b,value,0,value.Length);
                 if (path.EndsWith(".dat",StringComparison.OrdinalIgnoreCase) && !SaveIdentity.IsNative(value)) return;
+#if TOGETHER_QA
+                if(GjOmitPostImage(path))return;
+#endif
                 Directory.CreateDirectory(Path.GetDirectoryName(path)!);
                 var tmp=path+"."+Environment.ProcessId+"."+Guid.NewGuid().ToString("N")+".tmp";
                 try
                 {
                     File.WriteAllBytes(tmp,value);
                     File.Move(tmp,path,true);
+                    activeTradeWrite?.Replaced(Path.GetFullPath(path));
                 }
                 finally { if(File.Exists(tmp)) File.Delete(tmp); }
             }

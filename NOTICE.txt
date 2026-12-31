@@ -1,8 +1,38 @@
-Cells Together / 共生 1.0.31-alpha6.6.0-hybridhero.2
-A community fork of DeadCellsMultiplayerMod by Alexey and contributors.
-Upstream MIT license included in LICENSE.txt.
+Cells Together / 共生 1.0.36
+Based on DeadCellsMultiplayerMod by Alexey and contributors.
+The upstream MIT license is included in LICENSE.
 https://github.com/vaiserYT/DeadCellsMultiplayerMod
-Source revision 10d895ba389368f57e496b0b6ec7a9c06dd91984
-Changes include party-size HP scaling, synchronized scroll confirmation, chat, shared keys, private gear rolls, host unlock queries, team exits, DLC verification and next-level respawn.
-Requires the original Steam game and DCCM 35.14.2.
-https://github.com/dead-cells-core-modding/core/releases/tag/v35.14.2
+Upstream source revision 10d895ba389368f57e496b0b6ec7a9c06dd91984
+Historical base revision a9d9a89ec6e87c4be89c64d6b90e29348d8c5c39 (HybridHero2)
+Changes include per-level combat, pause handling, cross-map progress,
+DLC negotiation, party status, revives, chat, equipment gifts, deferred
+scrolls, co-op save recovery, local profiles, opt-in travel and story
+participation, party signals, spatial teammate sound effects, shared-folder
+multiplayer, resolution-aware co-op menus and split-party boss encounters.
+The mod requires a separate original Steam copy of Dead Cells v35.
+The player distribution uses Dead Cells Core Modding 35.17.4.
+https://github.com/dead-cells-core-modding/core/releases/tag/v35.17.4
+Dead Cells and Steam belong to their respective rights holders.
+
+Dead Cells Core Modding 35.17.4 (included in the Full distribution)
+MIT License
+
+Copyright (c) 2025-2026 Dead Cells Core Modding
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

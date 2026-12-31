@@ -5,97 +5,148 @@ namespace DeadCellsMultiplayerMod;
 
 public partial class ModEntry
 {
-    private long _nextGameTimeSyncSendMs;
-    private bool _forceNextGameTimeSnap;
-    private const long GameTimeSyncIntervalMs = 1000;
+    private readonly Dictionary<string,double> guestClocks=new(StringComparer.Ordinal);
+    private readonly Dictionary<string,string> guestCooldowns=new(StringComparer.Ordinal);
+    private string? lastClockSkills;
+    private double lastClockUpload=-1;
+    private long nextClockAt,nextClockSave;
+    private bool dirtyClocks;
 
-    internal void ForceNextGameTimeSnap()
+    // Main.update #5656 asks #682 before adding tmod. Do not try to undo a
+    // running frame after timed doors, malaise or skill saves have seen it.
+    private bool PersonalPause => _net is {IsAlive:true} && LobbySession._inActualRun &&
+        (RoomEndingActive || _localFakeDead || _fakeDeathFlowInProgress || LocalMenuOpen || UsingCollector || ChoosingPerk ||
+         activeForge is {destroyed:false} || IsRemoteKingTransitionActive || ResumingLevel ||
+         IsRecoveryBarrierBlocking(_net) || IsJoinPlacementPending(_net));
+
+    private void InstallIndividualTime()
     {
-        _forceNextGameTimeSnap = true;
+        dc.pr.Hook_Game.isGameTimeRunning+=(orig,g)=>
+        {
+            if(PersonalPause && SameNativeProxy(g,me?._level?.game))return false;
+            return orig(g);
+        };
+        // #1527 uses this multiplier only for countdown, leaving other actors and attacks live.
+        dc.tool.skill.Hook_OldSkill.getCooldownSpeed+=(orig,skill)=>
+            skill.owner is dc.en.Hero owner && SameNativeProxy(owner,me) &&
+            (PersonalPause || IsPersonalStory(owner._level?.game?.curCine)) ? 0.0 : orig(skill);
     }
 
-    internal void BroadcastHostGameTime(NetNode? n, bool force = false)
+    private bool PauseOwnMap(dc.pr.Level level)
     {
-        if (n == null || !n.IsAlive || !n.IsHost || !LobbySession._inActualRun)
-            return;
-
-        var now = Environment.TickCount64;
-        if (!force && now < _nextGameTimeSyncSendMs)
-            return;
-
-        var g = me?._level?.game ?? game ?? dc.pr.Game.Class.ME;
-        if (g?.data == null)
-            return;
-
-        double hostTimeS;
-        bool running;
-        try
+        if(!LocalMenuOpen || _localFakeDead || _net is not {IsAlive:true} n ||
+           !SameNativeProxy(level,level.game?.curLevel) || !MayMergeNativeWorld(n))return false;
+        long now=Environment.TickCount64;
+        int members=1<<n.id,menus=0,down=0;
+        var here=CurrentNativeWorld(level);
+        if(!here.IsValid)return false;
+        if(n.IsHost)
         {
-            hostTimeS = g.data.gameTimeS;
-            running = g.isGameTimeRunning();
+            for(int id=2;id<=4;id++)
+            {
+                if(n.CombatPlayerLease(id)<=0)continue;
+                if(!worldPeerWitnesses.TryGetValue(id,out var w) || now-w.At>3200 || w.World.Run!=here.Run)return false;
+                if(!w.World.SameGrid(here))continue;
+                members|=1<<id;
+                if(w.Activity.HasFlag(PlayerActivity.Menu))menus|=1<<id;
+                if(w.Activity.HasFlag(PlayerActivity.Downed))down|=1<<id;
+            }
         }
-        catch
+        else
         {
-            return;
+            if(n.LocalSeat is not {} seat || now-lastSeatAt>3200 || !seat.World.SameGrid(here))return false;
+            members=seat.Mask;
+            menus=seatMenus;
+            foreach(int id in _remoteDowned.Keys)if(id is >=1 and <=4)down|=1<<id;
         }
+        return TogetherRules.PauseOnlyMap(LocalMenuOpen,level.game?.curCine is {destroyed:false},
+            !IsRemoteKingTransitionActive,n.id,members,menus,down);
+    }
 
-        if (!double.IsFinite(hostTimeS) || hostTimeS < 0.0)
-            return;
+    private void RestorePersonalClock(PersonalRun? saved)
+    {
+        if(me?._level?.game?.data is not {} data)return;
+        // Fresh mid-run participants start at zero. Legacy profiles retain
+        // their native continue value. Only a personal restore may rebase it.
+        double next=saved?.ResumeSeconds ?? (saved==null?0:data.gameTimeS);
+        if(!PresenceWire.ValidTime(next))return;
+        double prior=data.gameTimeS;
+        data.gameTimeS=next;
+        if(double.IsFinite(prior) && Math.Abs(next-prior)>.0001)ShiftSavedSkillCooldownsByDelta(next-prior);
+        // Native #4591 stores absolute deadlines under the old item permanentId.
+        // Re-key only the skills still in the saved slots. #4592 supplies the
+        // correct frame rate and invokes the native onSetCooldown callback.
+        if(saved?.ResumeCooldowns==null||!ActiveCooldown.Read(saved.ResumeCooldowns,out var skills)||
+           me.activeSkillsManager is not {savedCooldowns:{} deadlines} manager||me.inventory is not {} gear)return;
+        bool applied=false;
+        foreach(var row in skills)
+        {
+            if(row.Slot>=gear.nbActives||gear.getActiveOn(row.Slot) is not {} item||
+               !row.Matches(row.Slot,Kind(item),item.getRawItemLevel())||manager.getOldSkill(item)==null)continue;
+            deadlines.set(item.permanentId,next+row.Milliseconds/1000.0);
+            applied=true;
+        }
+        if(applied)manager.restoreItemCooldowns();
+    }
 
-        _nextGameTimeSyncSendMs = now + GameTimeSyncIntervalMs;
-        var area = Area;
-        var payload = string.Create(
-            CultureInfo.InvariantCulture,
-            $"gtime|{hostTimeS:F3}|{(running ? 1 : 0)}|{area}|{(force ? 1 : 0)}");
-        n.SendTogether(payload);
+    private string? CurrentSkillClocks()
+    {
+        if(me?.activeSkillsManager is not {} manager||me.inventory is not {} gear)return null;
+        List<string>? rows=null;
+        for(int slot=0;slot<gear.nbActives&&slot<8;slot++)
+        {
+            if(gear.getActiveOn(slot) is not {} item||manager.getOldSkill(item) is not {coolDownF:>0} skill)continue;
+            var key=Kind(item);
+            if(!PersonalProfile.Resource(key))continue;
+            double ms=skill.framesToSec(skill.coolDownF)*1000;
+            if(ms is not (>0 and <=3600000))continue;
+            (rows??=[]).Add(new ActiveCooldown(slot,key,item.getRawItemLevel(),(int)Math.Ceiling(ms)).Wire);
+        }
+        return rows==null?null:string.Join(';',rows);
+    }
+
+    private void FlushPersonalClocks()
+    {
+        if(dirtyClocks && personalNet is {IsHost:true} && personalRoomSeed>0 &&
+           personalRoomSlot==LobbySession.ResolveSaveSlotNumber(null) && StoreWorldPickups(null))dirtyClocks=false;
     }
 
     private void TickGameTimeSync(NetNode n)
     {
-        if (n.IsHost)
-            BroadcastHostGameTime(n, force: false);
+        if(personalNet!=n || actorEpoch<=0 || !LobbySession._inActualRun)return;
+        long now=Environment.TickCount64;
+        if(n.IsHost)
+        {
+            if(now>=nextClockSave && dirtyClocks && !IsRemoteKingTransitionActive && pendingFreshPersonalNet==null)
+            {
+                nextClockSave=now+30000;
+                FlushPersonalClocks();
+            }
+            return;
+        }
+        if(!personalRestored || now<nextClockAt || me?._level?.game?.data is not {} data)return;
+        double elapsed=data.gameTimeS;
+        nextClockAt=now+500;
+        if(!PresenceWire.ValidTime(elapsed)||elapsed<lastClockUpload)return;
+        var skills=CurrentSkillClocks();
+        if(elapsed==lastClockUpload&&skills==lastClockSkills)return;
+        lastClockUpload=elapsed;
+        lastClockSkills=skills;
+        n.SendTogether(PresenceWire.Clock(actorEpoch,elapsed,skills));
     }
 
-    private bool ReceiveGameTimeSync(NetNode n, int sender, string[] p)
+    private bool ReceiveGameTimeSync(NetNode n,int sender,string[] p)
     {
-        if (p.Length < 3 || p[0] != "gtime")
-            return false;
-        if (n.IsHost || sender != 1)
-            return true;
-
-        if (!double.TryParse(p[1], NumberStyles.Float, CultureInfo.InvariantCulture, out var hostTimeS) ||
-            !double.IsFinite(hostTimeS) || hostTimeS < 0.0)
-            return true;
-
-        var forceFromHost = p.Length >= 5 && p[4] == "1";
-        var forceSnap = _forceNextGameTimeSnap || forceFromHost;
-
-        var g = me?._level?.game ?? game ?? dc.pr.Game.Class.ME;
-        if (g?.data == null)
-            return true;
-
-        try
+        if(p[0]!="gtime")return false;
+        if(n==personalNet && PresenceWire.Time(p,n.IsHost,sender,actorEpoch,out double elapsed) &&
+           personalPeers.TryGetValue(sender,out var peer) && peer.Lease>0 && n.CombatPlayerLease(sender)==peer.Lease &&
+           (guestClocks.Count<64 || guestClocks.ContainsKey(peer.Key)) && elapsed>=guestClocks.GetValueOrDefault(peer.Key))
         {
-            var localTimeS = g.data.gameTimeS;
-            if (!TogetherRules.ResolveSyncedGameTime(localTimeS, hostTimeS, forceSnap, out var nextTimeS, out var deltaS))
-            {
-                _forceNextGameTimeSnap = false;
-                return true;
-            }
-
-            g.data.gameTimeS = nextTimeS;
-            _forceNextGameTimeSnap = false;
-
-            // Keep saved item cooldown timestamps aligned with the shifted gameTimeS so a backward
-            // snap never extends an active skill's remaining cooldown.
-            if (Math.Abs(deltaS) >= 0.05)
-                ShiftSavedSkillCooldownsByDelta(deltaS);
+            guestClocks[peer.Key]=elapsed;
+            if(p.Length==4)guestCooldowns[peer.Key]=p[3];
+            else guestCooldowns.Remove(peer.Key);
+            dirtyClocks=true;
         }
-        catch (Exception ex)
-        {
-            Logger.Debug(ex, "[Together] Game time sync apply skipped");
-        }
-
         return true;
     }
 

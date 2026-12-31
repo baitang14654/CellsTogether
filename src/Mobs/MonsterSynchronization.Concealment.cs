@@ -45,7 +45,7 @@ public partial class MobsSynchronization
 
     private static bool IsClientInVerifiedResidentBranch(dc.pr.Level? level) =>
         level is {destroyed:false} &&
-        LobbySession.NetRef is {IsAlive:true,IsHost:false} n &&
+        LobbySession.NetRef is {IsAlive:true,DrivesCombat:false} n &&
         residentWireSession==n &&
         residentPresentationUntil>=Environment.TickCount64 &&
         SameNativeMobLevel(residentPresentationLevel,level) &&

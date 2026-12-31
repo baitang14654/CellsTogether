@@ -147,6 +147,9 @@ namespace DeadCellsMultiplayerMod
                 GameDataSync.SwapToLocalSerializerSync();
                 MainThreadPump.EnqueueCriticalMainThreadCoalesced("game:restore-original-user", () =>
                 {
+                    // Another guest session may already own the difficulty and
+                    // serializer projection by the time the game drains this queue.
+                    if (CurrentRole == NetRole.Client) return;
                     try
                     {
                         var main = dc.Main.Class.ME;
@@ -194,7 +197,7 @@ namespace DeadCellsMultiplayerMod
             return false;
         }
 
-        private static NetNode? _restartFenceNet;
+        private static NetNode.RestartAttempt? _restartAttempt;
         private static long _restartRecipeFloor, _restartNextRequest, _restartWarnAt;
         private static bool _restartWaitWarned;
         public static void ReceiveHostRunRestart(int seed,long recipeFloor)
@@ -202,15 +205,14 @@ namespace DeadCellsMultiplayerMod
             lock (Sync)
             {
                 if(_role!=NetRole.Client || NetRef is not {IsHost:false} net ||
-                   _restartFenceNet==net && recipeFloor<=_restartRecipeFloor)return;
-                _restartFenceNet=net;
+                   net.PrepareRestart(seed,recipeFloor) is not {} attempt ||
+                   ReferenceEquals(attempt,_restartAttempt))return;
+                _restartAttempt=attempt;
                 _restartRecipeFloor=recipeFloor;
                 _restartNextRequest=0;
                 _restartWarnAt=Environment.TickCount64+24000;
                 _restartWaitWarned=false;
-                // Clear exactly once per ordered attempt marker. A retransmission
-                // cannot erase a newer recipe already received for this attempt.
-                GameDataSync.ResetRestartPackets();
+                // The network path already advanced the packet generation.
                 _remoteSeed = seed;
                 _seedArrived = true;
                 if (_role == NetRole.Client)
@@ -399,7 +401,8 @@ namespace DeadCellsMultiplayerMod
                 seed = _pendingClientRestartSeed.Value;
                 if(_pendingClientRestartReason=="host_same_run_restart")
                 {
-                    if(NetRef is not {IsHost:false,IsAlive:true} net || _restartFenceNet!=net ||
+                    if(NetRef is not {IsHost:false,IsAlive:true} net ||
+                       _restartAttempt==null || !net.OwnsRestart(_restartAttempt) ||
                        MUser.GetCurrentCoopId() is not {} room)return;
                     if(net.GetNativeWorldRecipe(room,seed,"PrisonStart",_restartRecipeFloor) is not {} recipe ||
                        !recipe.IsFreshEntrance(room,seed,_restartRecipeFloor) || !GameDataSync.HasNativeRecipeGraphs(recipe))
@@ -631,30 +634,15 @@ namespace DeadCellsMultiplayerMod
             }
         }
 
-        internal static int NativeWorldContentMask()
-        {
-            try
-            {
-                ReadOnlySpan<uint> ids=[1046440,1204130,1451460,1580050,2101430];
-                int mask=0;
-                for(int i=0;i<ids.Length;i++)if(Steamworks.SteamApps.BIsDlcInstalled(new Steamworks.AppId_t(ids[i])))mask|=1<<i;
-                return mask;
-            }
-            catch{return 0;}
-        }
-
         private static string ContentProblem()
         {
             try
             {
                 if (!ModEntry.EnsureSteamApiForNetworking("Together DLC"))
-                    throw new InvalidOperationException("请先启动 Steam。");
-                (uint id, string name)[] packs = [(1046440, "巨人崛起"), (1204130, "坏种"),
-                    (1451460, "致命坠落"), (1580050, "王后与海"), (2101430, "重返恶魔城")];
-                var missing = packs.Where(p => !Steamworks.SteamApps.BIsDlcInstalled(new Steamworks.AppId_t(p.id)))
-                                   .Select(p => p.name).ToArray();
-                if (missing.Length == 0) return "";
-                return "请安装 " + string.Join("、", missing);
+                    return "请先启动 Steam。";
+                RefreshContent();
+                if(!RoomFilterReady)return "无法加载本机的关卡内容检查，请确认正在使用随包启动器和 Steam 版游戏。";
+                return "";
             }
             catch (Exception e) { return "无法验证 Steam DLC。" + e.Message; }
         }
@@ -664,7 +652,7 @@ namespace DeadCellsMultiplayerMod
             var problem = ContentProblem();
             if (problem == "") return true;
             _log?.Warning("[Together] {Problem}", problem);
-            ShowConnectionErrorPopup(screen, "共生需要全部游戏内容 DLC", problem, () => ShowMultiplayerMenu(screen));
+            ShowConnectionErrorPopup(screen, "无法读取已安装的 DLC", problem, () => ShowMultiplayerMenu(screen));
             return false;
         }
 

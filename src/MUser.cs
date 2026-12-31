@@ -259,27 +259,7 @@ namespace DeadCellsMultiplayerMod
 
         private static int ResolveSaveSlotNumber(int? slot) => LobbySession.ResolveSaveSlotNumber(slot);
 
-        private static string GetSaveRootPath()
-        {
-            try
-            {
-                var saveRoot = dc.tool.File.Class.PATH?.ToString();
-                if (!string.IsNullOrWhiteSpace(saveRoot))
-                    return IOPath.GetFullPath(saveRoot);
-            }
-            catch
-            {
-            }
-
-            try
-            {
-                return IOPath.GetFullPath("save");
-            }
-            catch
-            {
-                return IOPath.Combine(Environment.CurrentDirectory, "save");
-            }
-        }
+        private static string GetSaveRootPath()=>LobbySession.GetSaveRootPath();
 
         private static string? NormalizeMetadataValue(string? value)
         {

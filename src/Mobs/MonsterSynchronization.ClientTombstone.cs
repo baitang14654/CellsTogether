@@ -87,6 +87,9 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             };
 
             s_clientMobTombstonesBySyncId[syncId] = tomb;
+#if TOGETHER_QA
+            QaBeastBinding(mob, syncId, "tombstone", reason);
+#endif
             MobSyncTrace.LogClientTombstoneCreated(syncId, tomb.Type, reason ?? "client_unregister");
         }
 
@@ -222,6 +225,9 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             // the recovery log entry specific; both paths are idempotent.
             s_clientMobTombstonesBySyncId.Remove(syncId);
             MobSyncTrace.LogClientTombstoneRecovery(syncId, effectiveType, true, "replica_bound");
+#if TOGETHER_QA
+            QaBeastBinding(replica, syncId, "restored");
+#endif
             recovered = replica;
             return true;
         }
@@ -270,6 +276,9 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
 
         private static void LogRemoveAttemptLocked(Mob? mob, int syncId, string reason)
         {
+#if TOGETHER_QA
+            QaBeastBinding(mob, syncId, "remove-attempt", reason);
+#endif
             MobSyncTrace.LogRemoveAttempt(
                 syncId,
                 reason,

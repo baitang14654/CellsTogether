@@ -934,7 +934,8 @@ public partial class ModEntry
         if (ModEntry.IsRemotePlayerDowned(attack.Id))
             return true;
 
-        if (!TryGetClientIndex(localId, attack.Id, out var index))
+        if (!TryGetClientIndex(localId, attack.Id, out var index) ||
+            clientIds[index] != attack.Id || _pendingClientDisposeTicks.ContainsKey(index))
             return true;
 
         var client = clients[index];
@@ -943,7 +944,8 @@ public partial class ModEntry
 
         try
         {
-            if (client.life <= 0 || !client._targetable)
+            if (me?._level is not { destroyed: false } level || client.destroyed || client.life <= 0 ||
+                !client._targetable || !SameNativeProxy(client._level, level))
                 return true;
         }
         catch
@@ -957,6 +959,9 @@ public partial class ModEntry
                 client.TriggerRemoteDiveAttackLand(DecodeRemoteDiveHeight(attack.Ammo));
             else
                 client.TriggerRemoteDiveAttackStart();
+            // The dive overwrites the animation outside ReceiveGhostCoords. A new
+            // run frame must be accepted even when it matches the pre-dive group.
+            clientLastBodyAnims[index] = null;
         }
         catch (Exception ex)
         {

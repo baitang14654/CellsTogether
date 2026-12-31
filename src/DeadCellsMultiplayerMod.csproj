@@ -1,30 +1,15 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
-  <Import Project="..\version.props" Condition="Exists('..\version.props')" />
+  <Import Project="..\version.props" />
 
   <PropertyGroup>
-    <ModDisplayVersion>Alpha 6.6.0 Hybrid Hero 2</ModDisplayVersion>
-    <ModPackageTag>Alpha6.6.0-HybridHero2</ModPackageTag>
-    <ModSemVer>1.0.31</ModSemVer>
-    <ModInformationalVersion>1.0.31-alpha6.6.0-hybridhero.2</ModInformationalVersion>
-    <ModProtocolVersion>35031</ModProtocolVersion>
-  </PropertyGroup>
-
-  <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework>net11.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <SupportedOSPlatformVersion>7.0</SupportedOSPlatformVersion>
     <SupportedOSPlatform>Windows</SupportedOSPlatform>
     <NoWarn>$(NoWarn);CA1416;CS0414;CS9107</NoWarn>
-    <DefineConstants Condition="'$(TogetherProbe)' == 'yes'">$(DefineConstants);TOGETHER_QA</DefineConstants>
-    <!-- Release version (single source of truth in Together\version.props) -->
-    <ModEnglishName Condition="'$(ModEnglishName)' == ''">Cells Together</ModEnglishName>
-    <ModDisplayVersion Condition="'$(ModDisplayVersion)' == ''">Alpha 6.4</ModDisplayVersion>
-    <ModPackageTag Condition="'$(ModPackageTag)' == ''">Alpha6.4</ModPackageTag>
-    <ModSemVer Condition="'$(ModSemVer)' == ''">1.0.11</ModSemVer>
-    <ModInformationalVersion Condition="'$(ModInformationalVersion)' == ''">1.0.11-alpha6.4</ModInformationalVersion>
-    <ModProtocolVersion Condition="'$(ModProtocolVersion)' == ''">35011</ModProtocolVersion>
+    <!-- Use the same identity in the menu, assembly metadata and both transports. -->
     <Version>$(ModSemVer)</Version>
     <AssemblyVersion>$(ModSemVer)</AssemblyVersion>
     <FileVersion>$(ModSemVer)</FileVersion>
@@ -43,9 +28,19 @@
     <SteamApi64HintPath Condition="'$(SteamApi64HintPath)' == '' and '$(DCCM_MDK_ROOT)' != ''">$(DCCM_MDK_ROOT)\..\native\win-x64\steam_api64.dll</SteamApi64HintPath>
   </PropertyGroup>
   
+  <!-- Publish independent of the player's drive, installation path or checkout. -->
+  <PropertyGroup Condition="'$(Configuration)' == 'Release'">
+    <Deterministic>true</Deterministic>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+    <EnableSourceLink>false</EnableSourceLink>
+    <EmbedUntrackedSources>false</EmbedUntrackedSources>
+    <EnableSourceControlManagerQueries>false</EnableSourceControlManagerQueries>
+    <PathMap Condition="'$(PathMap)' == ''">$(MSBuildProjectDirectory)=/_/HybridHero2-Relay/src</PathMap>
+  </PropertyGroup>
+
   <ItemGroup>
     <PackageReference Include="DeadCellsCoreModding.MDK" Version="1.0.1" />
-    <PackageReference Include="MonoMod.RuntimeDetour" Version="25.3.3" />
+    <!-- The 35.17.4 MDK references the same MonoMod assemblies as its .NET 11 host. -->
     <Reference Include="Steamworks.NET">
       <HintPath Condition="Exists('$(SteamworksNetHintPath)')">$(SteamworksNetHintPath)</HintPath>
     </Reference>
@@ -92,22 +87,6 @@
     <Optimize>true</Optimize>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Remove="ProtocolReplay.Tests\**" />
-    <Compile Include="../Alpha6Probe.cs" Condition="'$(TogetherProbe)' == 'yes'" />
-    <Compile Include="../Alpha644Probe.cs" Condition="'$(TogetherProbe)' == 'yes'" />
-    <Compile Include="../Alpha645Probe.cs" Condition="'$(TogetherProbe)' == 'yes'" />
-    <Compile Include="../Alpha646Probe.cs" Condition="'$(TogetherProbe)' == 'yes'" />
-    <Compile Include="../Alpha647Probe.cs" Condition="'$(TogetherProbe)' == 'yes'" />
-    <Compile Include="../Alpha648Probe.cs" Condition="'$(TogetherProbe)' == 'yes'" />
-    <Compile Include="../Alpha649Probe.cs" Condition="'$(TogetherProbe)' == 'yes'" />
-    <Compile Include="../Alpha6410Probe.cs" Condition="'$(TogetherProbe)' == 'yes'" />
-    <Compile Include="../Alpha6411Probe.cs" Condition="'$(TogetherProbe)' == 'yes'" />
-    <Compile Include="../Alpha6412Probe.cs" Condition="'$(TogetherProbe)' == 'yes'" />
-    <Compile Include="../Alpha6413Probe.cs" Condition="'$(TogetherProbe)' == 'yes'" />
-    <Compile Include="../Alpha651Probe.cs" Condition="'$(TogetherProbe)' == 'yes'" />
-    <Compile Include="../Alpha652Probe.cs" Condition="'$(TogetherProbe)' == 'yes'" />
-    <Compile Include="../Alpha653Probe.cs" Condition="'$(TogetherProbe)' == 'yes'" />
-    <Compile Include="../Alpha654Probe.cs" Condition="'$(TogetherProbe)' == 'yes'" />
     <Compile Remove="API\**" />
     <None Remove="API\**" />
     <PackAssets Include="Resourcefile\**\*" RootInPak="DeadCellsMultiplayerModLang" />

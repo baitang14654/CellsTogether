@@ -31,6 +31,7 @@ public partial class ModEntry
         replayDoor=true;
         try
         {
+            me.stopClimbing();
             me.setPosCase(z.cx,z.cy,null,null);
             if(z.canBeActivated(me)) z.onActivate(me,false);
             else origin.game.activateSubLevel(z.destMap,z.linkId,Ref<bool>.Null,Ref<bool>.Null);

@@ -6,183 +6,188 @@ namespace DeadCellsMultiplayerMod;
 
 public partial class ModEntry
 {
-    private sealed record HostScrollRound(string Scope,string Spot,int Number,HashSet<int> Members,HashSet<int> Voted,
-        ChoiceRound Ballot,NativeWorldWitness World,long Until)
-    {
-        internal long Next;
-        internal bool Dynamic;
-        internal readonly long[] Leases=new long[5];
-    }
-
     private static bool SameScrollSite(string a,string b)=>
         ParseSpot(a,out _,out int ax,out int ay) && ParseSpot(b,out _,out int bx,out int by) && ax==bx && ay==by;
 
     private bool TakenScroll(string scope,string spot)=>ParseSpot(spot,out _,out int x,out int y) &&
-        worldPickups.Get(scope,"scroll",x,y)!=null;
+        worldPickups.Scroll(scope,x,y)!=null;
 
     private bool requestedDynamicScroll;
+    private long nextTakeAttempt,scrollTakeId;
+    private readonly ScrollTakeWindow[] scrollTakes=[new(),new(),new(),new(),new()];
     private bool TryStartLocalScroll(Entity source)
     {
         var kind=Kind(ScrollItem(source));
         if(_net is not {IsAlive:true,id:>0} n || !LobbySession._inActualRun ||
            !TogetherRules.Scroll(kind) || IsPersonalScrollEntity(source) || source._level!=me?._level)return false;
-        if(!MayMergeNativeWorld(n) || IsRemoteKingTransitionActive || _localFakeDead)return true;
-        QueueLocalScroll(n,ScrollLedger.RewardKey(Area,kind,source.cx,source.cy),source is dc.en.inter.ItemDrop);
+        if(IsRemoteKingTransitionActive || _localFakeDead || localScrollRequest!=null ||
+           TradeSealed || ChoosingPerk || UsingCollector || following!=0)return true;
+        if(!MayMergeNativeWorld(n) || IsJoinPlacementPending(n))
+        {
+            ReportPickupWait(n,"world");
+            return true;
+        }
+        if(AlreadyCollected(source))return true;
+        int dropId=source is dc.en.inter.ItemDrop item && Area!="Challenge"?BoundScrollId(n,item):0;
+        // An unbound first scroll may use the scatter path. A second object
+        // at the same tile waits for its own authoritative mapping instead.
+        bool track=!n.IsHost && dropId==0 && Area!="Challenge" && n.LocalSeat is {Delegated:false};
+        QueueLocalScroll(n,ScrollLedger.RewardKey(Area,kind,source.cx,source.cy),source is dc.en.inter.ItemDrop,dropId);
+        if(track && localScrollRequest!=null && source is dc.en.inter.ItemDrop candidate)
+            requestedHandle=(ScrollRef(candidate),StackNeedsBinding(candidate));
         return true;
     }
 
-    private void QueueLocalScroll(NetNode n,string spot,bool dynamic=false)
+    private void ReportPickupWait(NetNode n,string reason)
     {
-        if(!SyncPersonalRoom(n) || actorEpoch<=0 || CurrentWorldScope is not {Length:>0} scope || TakenScroll(scope,spot))return;
+        long now=Environment.TickCount64;
+        if(now<retryScrollHint)return;
+        retryScrollHint=now+3300;
+        Logger.Information("[Together][Scroll] Hold interaction peer={Peer} reason={Reason} area={Area}",n.id,reason,Area);
+        MultiplayerModUI.lifeUI.MultiplayerUI.PushSystemMessage("正在同步房间，卷轴仍在原地。请稍后再拾取。",4,1);
+    }
+
+    private void QueueLocalScroll(NetNode n,string spot,bool dynamic=false,int dropId=0)
+    {
+        if(!SyncPersonalRoom(n) || actorEpoch<=0 || CurrentWorldScope is not {Length:>0} scope)
+        {ReportPickupWait(n,"profile");return;}
+        if((!dynamic || Area=="Challenge") && TakenScroll(scope,spot))return;
         if(n.IsHost)
         {
-            if(me is {} h) StartAuthoritativeScroll(n,1,scope,spot,CurrentNativeWorld(h._level),h.cx,h.cy);
+            if(me is {} h)StartAuthoritativeScroll(n,1,scope,spot,CurrentNativeWorld(h._level),h.cx,h.cy,dynamic,dropId:dropId);
         }
         else if(localScrollRequest==null || !SameScrollSite(localScrollRequest.Value.Spot,spot))
         {
-            requestedDynamicScroll=dynamic;
-            localScrollRequest=(scope,spot,Environment.TickCount64+7500);nextSend=0;
+            requestedDynamicScroll=dynamic;requestedDrop=dropId;requestedHandle=null;
+            scrollTakeId=NextPersonalSerial();
+            localScrollRequest=(scope,spot,Environment.TickCount64+7500);nextTakeAttempt=0;
             NotifyScrollBusy(n,true);
         }
     }
 
-    private void StartAuthoritativeScroll(NetNode n,int source,string scope,string spot,NativeWorldWitness world,int px,int py,bool dynamic=false)
+    private void StartAuthoritativeScroll(NetNode n,int source,string scope,string spot,NativeWorldWitness world,int px,int py,bool dynamic=false,long press=0,int dropId=0)
     {
         if(!n.IsHost || !world.IsValid || scope!=FingerprintScope(world) ||
-           !ParseSpot(spot,out var kind,out int x,out int y) || !TogetherRules.Scroll(kind))return;
-        if(worldPickups.Get(scope,"scroll",x,y) is {} spent){if(source>1)SendSpent(n,spent,source);return;}
-        if(authorityScrolls.ContainsKey(scope) || authorityScrolls.Count>=4)return;
-        if(ResolvePickup(scope,"scroll",kind,x,y,world,px,py,dynamic) is not {} native ||
-           !TogetherRules.Scroll(native.Kind))return;
+           !ParseSpot(spot,out var kind,out int x,out int y) || !TogetherRules.Scroll(kind) ||
+           dropId<0 || dropId>0 && (!dynamic || x<0 || world.Map=="Challenge"))return;
+        if(source>1 && !scrollTakes[source].Begin(n.CombatPlayerLease(source),press,scope,spot,dynamic,out var replay,dropId))
+        {
+            if(replay!=null)
+            {
+#if TOGETHER_QA
+                if(Environment.GetEnvironmentVariable("QA_MAPS")=="coopScatter")
+                    Logger.Information("[ScatterQA] repeat p={Id} press={Press} spot={Spot} ticket={Ticket} source={Serial} at={At}",
+                        source,press,spot,replay.Ticket,replay.DropId,Environment.TickCount64);
+#endif
+                SendSpent(n,replay,source);
+            }
+            return;
+        }
+        bool nativeDrop=dynamic && x>=0 && world.Map!="Challenge";
+        // A pre-binding, retransmitted request must never consume the next
+        // stacked drop. Only a positive live host ID opens a spent tile again.
+        var prior=nativeDrop && dropId==0
+            ? worldPickups.InScope(scope).FirstOrDefault(r=>r.Type=="scroll" && r.X==x && r.Y==y)
+            : worldPickups.Scroll(scope,x,y,dropId);
+        if(prior is {} spent)
+        {
+            if(source>1)
+            {
+                scrollTakes[source].Confirm(n.CombatPlayerLease(source),press,spent);
+                SendSpent(n,spent,source);
+            }
+            return;
+        }
+        var native=nativeDrop?FindScrollDrop(world,scope,kind,x,y,px,py,dropId):
+            ResolvePickup(scope,"scroll",kind,x,y,world,px,py,dynamic);
+        if(native==null || !TogetherRules.Scroll(native.Kind) ||
+           !dynamic && (native.Native is dc.en.inter.ItemDrop || native.Moving))return;
+        if(nativeDrop && native.Native is dc.en.inter.ItemDrop d)dropId=NativeScrollId(d);
         if(x>=0){x=native.X;y=native.Y;}
         var members=new HashSet<int>();
-        if(!_localFakeDead && CurrentWorldScope==scope)members.Add(1);
+        if(CurrentWorldScope==scope)members.Add(1);
+        // A downed hero or someone in a menu is still part of the fight.
+        // Save their point for later. They cannot initiate or spend while down.
         for(int id=2;id<=4;id++)
-            if(TryGetAuthorityPeer(n,id,out var w,out _,out _,false) && w.SameGrid(world))members.Add(id);
+        {
+            if(n.CombatPlayerLease(id)==0)continue;
+            if(assignments[id] is {} group && group.World.SameGrid(world))
+            {
+                if(!ConfirmedSeatMember(n,group,id))return;
+                members.Add(id);
+            }
+            else if(TryGetAuthorityPeer(n,id,out var w,out _,out _,false) && w.SameGrid(world))
+                members.Add(id);
+        }
         if(!members.Contains(source))return;
         int number=NextPickupTicket();
-        authorityScrolls[scope]=new(scope,$"{native.Kind}:{x}:{y}",number,members,[],new(number,members),world,Environment.TickCount64+26000){Dynamic=native.Native is dc.en.inter.ItemDrop && x>=0};
-        foreach(int id in members)authorityScrolls[scope].Leases[id]=n.CombatPlayerLease(id);
-        Logger.Information("[Together][Pickup] Scroll authoritative open scope={Scope} kind={Kind} ticket={Ticket}",scope,native.Kind,number);
+        bool moving=(native.Moving || native.Native is dc.en.inter.ItemDrop) && x>=0;
+        var receipt=new WorldPickups.Receipt(scope,"scroll",x,y,native.Kind,number,moving,dropId);
+        if(DeferredScrollBook.Valid(receipt))SaveScrollForParty(n,source,members,receipt,press);
     }
 
-    private bool ObserveScrollReceipt(WorldPickups.Receipt receipt)
+    private bool ObserveScrollReceipt(WorldPickups.Receipt receipt,bool offer=false)
     {
+        bool fresh=worldPickups.Lookup(receipt)==null;
         if(!worldPickups.Observe(receipt))return false;
-        RemovePickup(receipt);
-        if(localScrollRequest is {} request && request.Scope==receipt.Scope &&
-           SameScrollSite(request.Spot,$"{receipt.Kind}:{receipt.X}:{receipt.Y}"))localScrollRequest=null;
+        bool ours=MatchesScrollRequest(receipt);
+        // An offer is live even if the ledger update arrived first. RetireScroll
+        // deduplicates by ticket and only considers unused objects for a new match.
+        RemovePickup(receipt,offer || fresh && ours && requestedHandle is not {Wait:true});
+        // A scatter request may be in flight before any host ID exists. Match the
+        // object actually removed, not another stack entry or a nearby teammate's.
+        if(ours && receipt.DropId>0 && requestedHandle is {} target)
+            ours=retiredScrolls.Contains((receipt.Scope,target.Item.Ptr,target.Item.Uid));
+        if(ours)
+        {
+            localScrollRequest=null;requestedHandle=null;
+            if(!offer && !AwaitingScroll)NotifyScrollBusy(_net,false);
+        }
         return true;
     }
 
     private bool ReceiveAuthoritativeScroll(NetNode n,int sender,string[] p)
     {
-        if(p[0] is not ("scrollAskV2" or "scrollVoteV2" or "scrollOpenV2" or "scrollEndV2" or "scrollCancelV2"))return false;
-        if((p.Length is <4 or >5) || !SyncPersonalRoom(n) || actorEpoch<=0 ||
-           !long.TryParse(p[1],out long epoch) || epoch!=actorEpoch)return true;
-        var scope=p[2];
-        if(n.IsHost)
-        {
-            if(!TryGetAuthorityPeer(n,sender,out var world,out int px,out int py,false) || FingerprintScope(world)!=scope)return true;
-            if(p[0]=="scrollAskV2" && p.Length is 4 or 5)
-            {StartAuthoritativeScroll(n,sender,scope,p[3],world,px,py,p.Length==5 && p[4]=="drop");return true;}
-            if(p[0]=="scrollVoteV2" && p.Length==5 && int.TryParse(p[3],out int num) &&
-                authorityScrolls.GetValueOrDefault(scope) is {} live && live.Spot==p[4] &&
-                live.Leases[sender]==n.CombatPlayerLease(sender) && live.World.SameGrid(world) && live.Ballot.Vote(sender,num))live.Voted.Add(sender);
-            return true;
-        }
-        if(sender!=1 || p.Length!=5 || scope!=CurrentWorldScope || !int.TryParse(p[3],out int number) || number<=0 ||
-           !ParseSpot(p[4],out string kind,out int x,out int y) || !TogetherRules.Scroll(kind))return true;
-        if(p[0]=="scrollOpenV2" && !TakenScroll(scope,p[4]) && scrolls.Open(number,p[4]))
-        {
-            liveRoundUntil=Environment.TickCount64+3500;
-            if(localScrollRequest is {} pending && (SameScrollSite(pending.Spot,p[4]) || requestedDynamicScroll && ParseSpot(pending.Spot,out var k,out int sx,out int sy) && k==kind && DynamicDrop.InRange(x,y,sx,sy)))localScrollRequest=null;
-        }
-        else if(p[0]=="scrollEndV2")
-        {
-            if(ObserveScrollReceipt(new(scope,"scroll",x,y,kind,number)) && FinishRound(number,p[4],true))
-                TickRoomPersonal(n,force:true);
-        }
-        else if(p[0]=="scrollCancelV2" && ticket==number)CancelLocalScroll();
+        if(p[0]!="scrollTake")return false;
+        if(!n.IsHost || sender is <2 or >4 || p.Length is not (5 or 6 or 7) || !SyncPersonalRoom(n) ||
+           !PickupWire.Current(p,actorEpoch) ||
+           !TryGetAuthorityPeer(n,sender,out var world,out int px,out int py,false) ||
+           !PickupWire.ReadTake(p,FingerprintScope(world),out long press,out int dropId))return true;
+        StartAuthoritativeScroll(n,sender,p[2],p[3],world,px,py,p.Length>=6,press,dropId);
         return true;
     }
 
     private void CancelLocalScroll()
     {
         var previous=choice;choice=null;choiceSpot="";voted=false;localScrollRequest=null;
-        liveRoundUntil=0;scrolls.CancelActive();remoteScrollBusy.Clear();
-        if(previous!=null)DiscardTier(previous);
+        holdTicket=0;picking=null;liveRoundUntil=0;scrolls.CancelActive();
+        if(previous!=null)DiscardTier(previous,owned:true);
         NotifyScrollBusy(_net,false);
-    }
-
-    private bool StillInScroll(NetNode n,HostScrollRound live,int id)=>id==1?
-        !_localFakeDead && CurrentWorldScope==live.Scope:
-        live.Leases[id]==n.CombatPlayerLease(id) && TryGetAuthorityPeer(n,id,out var w,out _,out _,false) && w.SameGrid(live.World);
-
-    private void TickHostScrolls(NetNode n,long now)
-    {
-        foreach(var (scope,live) in authorityScrolls.ToArray())
-        {
-            live.Members.RemoveWhere(id=>!StillInScroll(n,live,id));
-            live.Ballot.Prune(live.Members);
-            if(!live.Members.Contains(1) && ticket==live.Number)CancelLocalScroll();
-            if(live.Members.Contains(1))
-            {
-                if(scrolls.Open(live.Number,live.Spot))liveRoundUntil=now+3500;
-                if(voted && choiceSpot==live.Spot && live.Ballot.Vote(1,live.Number))live.Voted.Add(1);
-            }
-            bool finish=live.Ballot.Complete && now<live.Until;
-            if(finish || now>=live.Until || live.Members.Count==0)
-            {
-                authorityScrolls.Remove(scope);
-                bool committed=finish && ParseSpot(live.Spot,out var kind,out int x,out int y) &&
-                    CommitPickup(scope,"scroll",x,y,kind,live.Number,dynamic:live.Dynamic);
-                foreach(int id in live.Members)
-                {
-                    bool grant=committed && live.Voted.Contains(id);
-                    if(id>1)n.SendTogetherTo(id,$"{(grant?"scrollEndV2":"scrollCancelV2")}|{actorEpoch}|{scope}|{live.Number}|{live.Spot}");
-                    else if(grant)FinishRound(live.Number,live.Spot,true);
-                    else if(ticket==live.Number)CancelLocalScroll();
-                }
-                if(committed && ParseSpot(live.Spot,out _,out int cx,out int cy) &&
-                   worldPickups.Get(scope,"scroll",cx,cy) is {} receipt)
-                {
-                    if(ExactPickup(scope,"scroll",cx,cy,live.World,false) is {Native:{destroyed:false} e})
-                        checkScrolls.Add(e);
-                    SendSpent(n,receipt);RemovePickup(receipt);
-                    Logger.Information("[Together][Pickup] Scroll committed scope={Scope} kind={Kind} ticket={Ticket}",scope,receipt.Kind,receipt.Ticket);
-                }
-            }
-            else if(now>=live.Next)
-            {
-                live.Next=now+600;
-                foreach(int id in live.Members)
-                    if(id>1)n.SendTogetherTo(id,$"scrollOpenV2|{actorEpoch}|{scope}|{live.Number}|{live.Spot}");
-            }
-        }
     }
 
     private void TickChoice(NetNode n)
     {
         long now=Environment.TickCount64;
-        if(n.IsHost && actorEpoch>0)TickHostScrolls(n,now);
-        if(ticket>0 && liveRoundUntil>0 && now>=liveRoundUntil)CancelLocalScroll();
+        if(picking!=null)TickSavedChoice(n,now);
+        else if(ticket>0 && liveRoundUntil>0 && now>=liveRoundUntil)CancelLocalScroll();
         if(localScrollRequest is {} expired && now>=expired.Until)
         {
             localScrollRequest=null;
-            if(ticket==0)CancelLocalScroll();
+            if(ticket==0)
+            {
+                CancelLocalScroll();
+                MultiplayerModUI.lifeUI.MultiplayerUI.PushSystemMessage("卷轴尚未确认。若仍在原地，请重新拾取。",4.5);
+            }
         }
-        if(now<nextDialogAt)return;
-        if(ticket>0 && (choice==null || choiceSpot!=activeSpot))OpenRemote(activeSpot);
-        else if(ticket==0 && choice==null && pendingChoices.Count>0)
+        if(n.IsHost || actorEpoch<=0 || now<nextTakeAttempt || localScrollRequest==null)return;
+        if(localScrollRequest is {} req && req.Scope==CurrentWorldScope && !AwaitScrollBinding(req.Scope))
         {
-            var paused=pendingChoices[0];OpenRemote(paused.Spot);QueueLocalScroll(n,paused.Spot);
+            string wire=PickupWire.Take(actorEpoch,req.Scope,req.Spot,scrollTakeId,requestedDynamicScroll,requestedDrop);
+#if TOGETHER_QA
+            if(Environment.GetEnvironmentVariable("QA_MAPS")=="coopScatter")firstDropWire??=wire;
+#endif
+            n.SendTogether(wire);
         }
-        if(n.IsHost || actorEpoch<=0 || now<nextSend)return;
-        if(ticket>0 && voted && choiceSpot==activeSpot)
-            n.SendTogether($"scrollVoteV2|{actorEpoch}|{CurrentWorldScope}|{ticket}|{choiceSpot}");
-        else if(localScrollRequest is {} req && req.Scope==CurrentWorldScope)
-            n.SendTogether($"scrollAskV2|{actorEpoch}|{req.Scope}|{req.Spot}"+(requestedDynamicScroll?"|drop":""));
-        nextSend=now+460;
+        nextTakeAttempt=now+460;
     }
 }

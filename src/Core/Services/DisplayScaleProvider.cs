@@ -1,67 +1,28 @@
 using DeadCellsMultiplayerMod.Core.Abstractions;
-using DeadCellsMultiplayerMod.Core.Constants;
 
 namespace DeadCellsMultiplayerMod.Core.Services;
 
-/// <summary>
-/// Provides cached display scaling based on window display mode.
-/// </summary>
+/// <summary>Captions are in world coordinates, so camera zoom already
+/// follows the screen. Give narrow windows a small readability boost.</summary>
 public sealed class DisplayScaleProvider : IDisplayScaleProvider
 {
-    private int _cachedDisplayMode = int.MinValue;
-    private int _cachedFullScreenMode = int.MinValue;
-    private double _cachedNicknameScale = GameConstants.NicknameScaleWindowed;
+    private DisplayStamp display;
+    private double scale=1;
 
     public double GetNicknameScale()
     {
         try
         {
-            var win = dc.hxd.Window.Class.getInstance();
-            if (win == null)
-                return _cachedNicknameScale;
-
-            var displayMode = int.MinValue;
-            var sdlWin = win.window;
-            if (sdlWin != null)
-                displayMode = sdlWin.displayMode;
-
-            var mode = win.fullScreenMode;
-            if (_cachedDisplayMode == displayMode && _cachedFullScreenMode == mode)
-                return _cachedNicknameScale;
-
-            _cachedDisplayMode = displayMode;
-            _cachedFullScreenMode = mode;
-            _cachedNicknameScale = ResolveNicknameScale(displayMode, mode);
-            return _cachedNicknameScale;
+            var live=DisplayStamp.Read(null);
+            if(live.Valid && live!=display)
+            {
+                display=live;
+                scale=live.View.CaptionScale;
+            }
         }
-        catch
-        {
-            return _cachedNicknameScale;
-        }
+        catch { /* Keep the previous reading while the driver is switching. */ }
+        return scale;
     }
 
-    public void InvalidateCache()
-    {
-        _cachedDisplayMode = int.MinValue;
-        _cachedFullScreenMode = int.MinValue;
-    }
-
-    private static double ResolveNicknameScale(int displayMode, int fullScreenMode)
-    {
-        if (displayMode == GameConstants.FullscreenDisplayMode ||
-            displayMode == GameConstants.BorderlessDisplayMode)
-            return GameConstants.NicknameScaleFullscreen;
-
-        if (displayMode == GameConstants.WindowedDisplayMode)
-            return GameConstants.NicknameScaleWindowed;
-
-        if (fullScreenMode == GameConstants.FullscreenDisplayMode ||
-            fullScreenMode == GameConstants.BorderlessDisplayMode)
-            return GameConstants.NicknameScaleFullscreen;
-
-        if (fullScreenMode == GameConstants.WindowedDisplayMode)
-            return GameConstants.NicknameScaleWindowed;
-
-        return GameConstants.NicknameScaleWindowed;
-    }
+    public void InvalidateCache()=>display=default;
 }

@@ -21,9 +21,9 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
         private static int s_hostMobRegistryResendsRemaining;
         private sealed class ShrineOrigin(int x,int y){internal readonly int X=x,Y=y;}
         private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Mob,ShrineOrigin> hostShrineOrigin=new();
-        private sealed record ShrineAnnounce(Mob Mob,long Next,int Remaining);
-        private static readonly Dictionary<int,ShrineAnnounce> hostShrineAnnouncements=new();
-        private static readonly List<NetNode.MobRegistryEntry> hostShrineBurst=new();
+        private sealed record SpawnAnnounce(Mob Mob,long Next,int Remaining);
+        private static readonly Dictionary<int,SpawnAnnounce> hostSpawnAnnouncements=new();
+        private static readonly List<NetNode.MobRegistryEntry> spawnBurst=new();
         private static readonly Dictionary<int,(int X,int Y)> clientShrineOrigins=new();
 
         internal static void RememberHostShrineReplica(Mob mob,int x,int y)
@@ -32,12 +32,21 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             if(Environment.GetEnvironmentVariable("QA6410_LEGACY_SHRINE")=="1") return;
 #endif
             if(!IsHostAuthorityForNetIds() || mob.destroyed || x is <0 or >50000 || y is <0 or >50000)return;
-            hostShrineOrigin.Remove(mob);
-            hostShrineOrigin.Add(mob,new(x,y));
+            var origin=new ShrineOrigin(x,y);
+            hostShrineOrigin.AddOrUpdate(mob,origin);
+            var key=ResidentKey(mob);
+            if(key.Item1!=0 && GetResidentScope(mob._level,LobbySession.NetRef,GetNativeGenerationToken(mob._level)) is {} scope)
+            {
+                var shrines=scope.Shrines??=[];
+                if(shrines.Count<128 || shrines.ContainsKey(key))shrines[key]=origin;
+#if TOGETHER_QA
+                Serilog.Log.Information("[QA655] Captured shrine at={X},{Y} generation={Gen} uid={Uid}",x,y,scope.Token,key.Item2);
+#endif
+            }
             if(!SameNativeMobLevel(mob._level,currentLevel))return;
             if(TryGetMobSyncId(mob,out int id) && id>0)
             {
-                hostShrineAnnouncements[id]=new(mob,0,4);
+                AnnounceRuntimeMob(id,mob,4);
 #if TOGETHER_QA
                 if(Environment.GetEnvironmentVariable("TOGETHER_SCENARIO") is "roof6410" or "rune6410")
                     Serilog.Log.Information("[QA6410][SHRINE] original host shrine {X},{Y} assigned live id={Id} type={Type}",x,y,id,mob.GetType().Name);
@@ -70,27 +79,60 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             return new(s.Index,s.Generation,s.Type,s.X,s.Y);
         }
 
-        private static void FlushHostShrineRegistry(NetNode net,int gen)
+        // A skill, targeting hook or health calculation can request an id
+        // before Level.registerEntity is drained. At that point EnsureMobTracked
+        // will later find the mob already tracked. Queue its birth with the id
+        // allocation itself so the first attack has a matching native actor.
+        private static void AnnounceRuntimeMob(int id,Mob mob,int repeats=RuntimeSpawnRegistryResendCount)
         {
-            if(hostShrineAnnouncements.Count==0)return;
-            long now=Environment.TickCount64;
-            hostShrineBurst.Clear();
-            foreach(var (id,row) in hostShrineAnnouncements.ToArray())
+            if(id<=0)return;
+            if(hostSpawnAnnouncements.Count>=256 && !hostSpawnAnnouncements.ContainsKey(id))
             {
-                if(row.Mob.destroyed || row.Mob.life<=0 || row.Mob._level!=currentLevel ||
-                    !TryGetMobSyncId(row.Mob,out var currentId) || currentId!=id)
-                {hostShrineAnnouncements.Remove(id);continue;}
-                if(now<row.Next || hostShrineBurst.Count>=12)continue;
-                hostShrineBurst.Add(BuildRegistryEntry(row.Mob,id,gen,BuildMobStateTypeSignature(row.Mob),GetWorldX(row.Mob),GetWorldY(row.Mob)));
-                if(row.Remaining<=1)hostShrineAnnouncements.Remove(id);
-                else hostShrineAnnouncements[id]=row with{Next=now+360,Remaining=row.Remaining-1};
+                QueueHostMobRegistryAfterRebuild();
+                return;
             }
-            if(hostShrineBurst.Count>0)net.SendMobRegistry(gen,hostShrineBurst);
-            hostShrineBurst.Clear();
+            if(hostSpawnAnnouncements.TryGetValue(id,out var prior))
+                repeats=Math.Max(prior.Remaining,repeats);
+            hostSpawnAnnouncements[id]=new(mob,0,repeats);
+        }
+
+        private static void FlushRuntimeRegistry(NetNode net,int gen)
+        {
+            if(hostSpawnAnnouncements.Count==0)return;
+            long now=Environment.TickCount64;
+            spawnBurst.Clear();
+            lock(Sync)
+            {
+                foreach(var (id,row) in hostSpawnAnnouncements.ToArray())
+                {
+                    if(now<row.Next)continue;
+                    if(!IdToMob.TryGetValue(id,out var mob) || !IsSameNativeEntity(row.Mob,mob) ||
+                       mob.destroyed || !SameNativeMobLevel(mob._level,currentLevel) || IsFinalDeath(gen,id))
+                    {hostSpawnAnnouncements.Remove(id);continue;}
+                    if(spawnBurst.Count>=24)break;
+                    // Wait through constructor registration, bounded by retries.
+                    bool alive=mob.life>0;
+                    if(alive)
+                    {
+                        spawnBurst.Add(BuildRegistryEntry(mob,id,gen,BuildMobStateTypeSignature(mob),GetWorldX(mob),GetWorldY(mob)));
+                        if(row.Next==0)
+                            EnqueueHostMobDirtyLocked(id,HostMobDirtyFlags.State|HostMobDirtyFlags.ForceState);
+                    }
+                    if(row.Remaining<=1)hostSpawnAnnouncements.Remove(id);
+                    else hostSpawnAnnouncements[id]=row with{Next=now+(row.Next==0?145:360),Remaining=row.Remaining-1};
+                }
+            }
+            if(spawnBurst.Count==0)return;
+            net.SendMobRegistry(gen,spawnBurst);
+#if TOGETHER_QA
+            Serilog.Log.Information("[RelayQA] Runtime births gen={Gen} ids={Ids}",gen,
+                string.Join(',',spawnBurst.Select(r=>r.NetId)));
+#endif
+            spawnBurst.Clear();
         }
 
         private static bool IsHostAuthorityForNetIds() =>
-            LobbySession.NetRef?.IsHost == true;
+            LobbySession.NetRef?.DrivesCombat == true;
 
         /// <summary>
         /// Host assigns NetIds in walk order (assignment order only). Clients track unbound mobs
@@ -156,36 +198,14 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             }
         }
 
-        /// <summary>
-        /// Re-arms the MOBREG broadcast after a runtime mob registration, without disturbing a
-        /// bootstrap burst that is still in flight.
-        /// </summary>
-        /// <remarks>
-        /// A single resend is not enough: a client that is mid-level-load (generation not ready yet)
-        /// or that loses the packet ends up with a host-only mob forever — states for its NetId fail
-        /// resolution and, being non-boss, are dropped without replica creation. MOBREG is
-        /// idempotent on the client, so a short burst is cheap insurance.
-        /// </remarks>
-        private static void MarkHostMobRegistryDirtyForRuntimeSpawn()
-        {
-            if (!IsHostAuthorityForNetIds())
-                return;
-
-            lock (Sync)
-            {
-                if (s_hostMobRegistryResendsRemaining < RuntimeSpawnRegistryResendCount)
-                    s_hostMobRegistryResendsRemaining = RuntimeSpawnRegistryResendCount;
-            }
-        }
-
-        private static void FlushHostMobRegistry(NetNode net)
+        private static void FlushHostMobRegistry(NetNode net,bool beforeRestore=false)
         {
             if (!IsHost(net) || IsSyncQuiescedForTransition())
                 return;
             if (!TryGetCurrentLevelIdentityToken(out var identityToken))
                 return;
 
-            FlushHostShrineRegistry(net,identityToken);
+            FlushRuntimeRegistry(net,identityToken);
             var frame = GetCurrentFrame(null);
             lock (Sync)
             {
@@ -196,14 +216,12 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                     s_lastHostMobRegistrySendFrame = -99999.0;
                 }
 
-                if (s_hostMobRegistryResendsRemaining <= 0)
-                    return;
-
-                if (frame - s_lastHostMobRegistrySendFrame < HostAuthoritativeBootstrapResyncIntervalFrames)
+                if (!beforeRestore && (s_hostMobRegistryResendsRemaining <= 0 ||
+                    frame - s_lastHostMobRegistrySendFrame < HostAuthoritativeBootstrapResyncIntervalFrames))
                     return;
 
                 s_lastHostMobRegistrySendFrame = frame;
-                s_hostMobRegistryResendsRemaining--;
+                if(s_hostMobRegistryResendsRemaining>0)s_hostMobRegistryResendsRemaining--;
                 BuildHostMobRegistryEntriesLocked(identityToken, s_mobRegistryScratch);
             }
 
@@ -250,7 +268,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             if (!net.TryConsumeMobRegistry(out var entries) || entries == null || entries.Count == 0)
                 return;
 
-            try { ApplyRegistry(entries); }
+            try { ApplyRegistry(entries, wireRegistry:true); }
             finally { NetNode.ReleaseConsumedList(entries); }
         }
 
@@ -265,10 +283,59 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             public int BoundAfter { get; init; }
         }
 
+        private static int BindRejoiningNativesLocked(List<NetNode.MobRegistryEntry> entries)
+        {
+            if(GetResidentScope(currentLevel,LobbySession.NetRef,s_levelIdentityToken) is not
+               {Rejoining:true,Starts:{Count:>0} starts} scope)return 0;
+            var batch=new FloorRebind<Mob>(s_levelIdentityToken);
+            foreach(var e in entries)
+                batch.Claim(e.Generation,e.NetId,e.Type,e.X,e.Y,e.HasShrineOrigin);
+            int remaining=0;
+            foreach(var mob in trackedMobs)
+            {
+                if(mob.destroyed || MobToId.TryGetValue(mob,out _) ||
+                   !starts.TryGetValue(ResidentKey(mob),out var placement) ||
+                   !IsStateRebindCandidateLocked(mob) || !Transferable(mob) ||
+                   !DoesMobMatchStateType(mob,placement.Site.Type+"|"+placement.Site.Class))continue;
+                remaining++;
+                batch.Candidate(placement,mob);
+            }
+            int count=0;
+#if TOGETHER_QA
+            var accepted=new List<int>();
+#endif
+            foreach(var (id,mob) in batch.Matches())
+            {
+                if(IdToMob.ContainsKey(id) || s_registryBindReservedScratch.Contains(mob) ||
+                   !TryRebindTrackedMobSyncIdLocked(mob,id))continue;
+                s_registryBindReservedScratch.Add(mob);
+                count++;
+#if TOGETHER_QA
+                accepted.Add(id);
+                var birth=starts[ResidentKey(mob)].Site;
+                if(Math.Abs(mob.cx-birth.X)>8 || Math.Abs(mob.cy-birth.Y)>8)
+                    Serilog.Log.Information("[FloorBindQA] moved uid={Uid} id={Id} spawn={X},{Y} live={A},{B}",
+                        mob.__uid,id,birth.X,birth.Y,mob.cx,mob.cy);
+#endif
+            }
+            // Runtime announcements may reach us before the complete roster.
+            // Keep birth matching until all eligible residents are bound or
+            // the authoritative recovery checkpoint closes this handover.
+            if(count>0 && count==remaining)scope.Rejoining=false;
+#if TOGETHER_QA
+            Serilog.Log.Information("[FloorBindQA] births={Births} claims={Claims} matched={Count} gen={Gen}",
+                starts.Count,entries.Count,count,s_levelIdentityToken);
+            Serilog.Log.Information("[FloorDirectQA] {Row:l}",System.Text.Json.JsonSerializer.Serialize(
+                new {gen=s_levelIdentityToken,accepted,offers=entries.Select(e=>new {id=e.NetId,type=e.Type,x=e.X,y=e.Y})}));
+#endif
+            return count;
+        }
+
         private static RegistryApplySummary ApplyRegistry(
             IReadOnlyList<NetNode.MobRegistryEntry> entries,
             bool isFullAuthoritativeRepair = false,
-            int authoritativeDeathCount = 0)
+            int authoritativeDeathCount = 0,
+            bool wireRegistry = false)
         {
             var rejectedCount = 0;
             var rejectedGeneration = 0;
@@ -303,7 +370,28 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                         continue;
                     if (!ShouldAcceptPacketGenerationLocked(entry.Generation, ref rejectedCount, ref rejectedGeneration))
                         continue;
-                    if(entry.HasShrineOrigin)clientShrineOrigins[entry.NetId]=(entry.ShrineX,entry.ShrineY);
+                    // A registry repair may omit the original shrine anchor.
+                    // Keep it for this floor, even if native attachment failed.
+                    if (clientShrineOrigins.TryGetValue(entry.NetId, out var origin))
+                    {
+                        if (entry.HasShrineOrigin && origin != (entry.ShrineX, entry.ShrineY))
+                            continue;
+                        if (!entry.HasShrineOrigin)
+                            entry = new(entry.NetId, entry.Generation, entry.Type, entry.X, entry.Y, origin.X, origin.Y);
+                    }
+                    else if (entry.HasShrineOrigin)
+                    {
+                        clientShrineOrigins[entry.NetId] = (entry.ShrineX, entry.ShrineY);
+                        // A plain sample can reach the guest before the elite's
+                        // registry row. Vacate a provisional spatial binding,
+                        // leaving the native mob for its own later registration.
+                        if (IdToMob.TryGetValue(entry.NetId, out var guessed) &&
+                            guessed is { destroyed:false, elite:false } && DoesMobMatchStateType(guessed, entry.Type))
+                        {
+                            InvalidateTrackedSyncCacheLocked(entry.NetId, "shrine_origin");
+                            ClearPerSyncIdCachesLocked(entry.NetId);
+                        }
+                    }
                     if (!dedupedByNetId.ContainsKey(entry.NetId))
                         dedupedOrder.Add(entry.NetId);
                     dedupedByNetId[entry.NetId] = entry;
@@ -328,6 +416,12 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
 
                     validEntries.Add(entry);
                 }
+
+                // A prior simulator can have patrolled far outside the spatial
+                // radius. Reserve unambiguous native starts before proximity can
+                // consume a different member of the same species.
+                if(wireRegistry && validEntries.Count>0)
+                    boundExisting+=BindRejoiningNativesLocked(validEntries);
 
                 // Pass 1: tight spatial bind within ClientRegistryBindMaxDistancePx (8 tiles).
                 for (var i = 0; i < validEntries.Count; i++)
@@ -422,6 +516,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                         continue;
                     }
 
+                    if(WaitForNativeSummonLocked(entry))continue;
                     entriesToSpawn ??= new List<NetNode.MobRegistryEntry>();
                     entriesToSpawn.Add(entry);
                 }
@@ -474,7 +569,10 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                             continue;
                         }
 
-                        s_registryBindReservedScratch.Add(spawned);
+    #if TOGETHER_QA
+                    QaBeastBinding(spawned, entry.NetId, "registry-spawn");
+#endif
+                    s_registryBindReservedScratch.Add(spawned);
                         spawnedReplicas++;
 
                         MobSyncTrace.LogBindSyncId(
@@ -691,6 +789,9 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                 if (!double.IsFinite(dx) || !double.IsFinite(dy))
                     continue;
 
+#if TOGETHER_QA
+                dx = QaEyeBirthDistance(mob, netId, dx);
+#endif
                 var distanceSq = dx * dx + dy * dy;
                 if (distanceSq > maxDistanceSq)
                     continue;

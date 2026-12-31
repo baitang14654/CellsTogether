@@ -116,7 +116,7 @@ public sealed partial class NetNode
                     hasAnim,
                     state.Username,
                     headAnim,
-                    hasHeadAnim));
+                    hasHeadAnim) { PositionReceivedMs = state.PositionReceivedMs });
 
                 if (hasAnim)
                     state.HasAnim = false;
@@ -239,12 +239,6 @@ public sealed partial class NetNode
     public bool TryConsumeExitTransitionCommits(out List<ExitTransitionCommit> commits)
         => TryConsumePending(_pendingExitTransitionCommits, out commits);
 
-    public bool TryConsumeBossCineLevelIds(out List<string> levelIds)
-        => TryConsumePending(_pendingBossCineLevelIds, out levelIds);
-
-    public bool TryConsumeBossHeroTeleportEvents(out List<BossHeroTeleportEvent> events)
-        => TryConsumePending(_pendingBossHeroTeleports, out events);
-
     public bool TryConsumePlayerDownStates(out List<PlayerDownState> states)
         => TryConsumePending(_pendingPlayerDownStates, out states);
 
@@ -281,6 +275,18 @@ public sealed partial class NetNode
     public bool TryConsumeInterPortalEvents(out List<InterPortalEvent> events)
         => TryConsumePending(_pendingInterPortalEvents, out events);
 
+    // Remote hero proxies need a positive engine health to stay targetable.
+    // Use the player's advertised HP rather than the proxy for weapon procs.
+    internal double? RemoteLifeRatio(int id)
+    {
+        lock(_sync)
+        {
+            if(_remotes.TryGetValue(id,out var state) && state.HasRemote &&
+               state.Life>0 && state.MaxLife>0)return state.Life/(double)state.MaxLife;
+            return null;
+        }
+    }
+
     public bool TryGetRemoteHpSnapshots(out List<RemoteHpSnapshot> snapshot)
     {
         lock (_sync)
@@ -291,16 +297,24 @@ public sealed partial class NetNode
                 return false;
             }
 
+            // Hosts remove a departed connection immediately. Other guests only see
+            // the relayed health heartbeat (2 s), so keep their plates for the same
+            // grace period as the party list. Fresh health revives the plate in place.
+            long now = Environment.TickCount64;
             snapshot = RentConsumedList<RemoteHpSnapshot>(_remotes.Count);
             foreach (var state in _remotes.Values)
             {
-                if (!state.HasRemote)
+                if (!state.HasRemote || state.MaxLife <= 0 ||
+                    (!IsHost && now - state.HealthReceivedMs >= DeadCellsMultiplayerMod.TeammateTravelPolicy.MaxVisualRosterAgeMs))
                     continue;
 
                 snapshot.Add(new RemoteHpSnapshot(state.Id, state.Life, state.MaxLife, state.Lif, state.BonusLife, state.Recover, state.Username));
             }
 
-            return snapshot.Count > 0;
+            if (snapshot.Count > 0) return true;
+            ReleaseConsumedList(snapshot);
+            snapshot = EmptyListCache<RemoteHpSnapshot>.Instance;
+            return false;
         }
     }
 
@@ -401,6 +415,21 @@ public sealed partial class NetNode
             queueAnim = null;
             g = null;
             return false;
+        }
+    }
+
+    private readonly DeadCellsMultiplayerMod.PartyNames partyNames=new();
+
+    internal string PartyLabel(int userId,string fallback,bool showSeat=false)
+    {
+        // Keep the lobby lock outside the transport lock. The names below
+        // always come from the current roster, never another UI label.
+        var own=DeadCellsMultiplayerMod.LobbySession.Username;
+        lock (_sync)
+        {
+            string? Name(int peer)=>peer==id ? own :
+                _remotes.TryGetValue(peer,out var state) && state.HasRemote ? state.Username : null;
+            return partyNames.Label(userId,fallback,Name(1),Name(2),Name(3),Name(4),showSeat);
         }
     }
 

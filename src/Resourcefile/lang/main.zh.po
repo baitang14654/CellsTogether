@@ -519,3 +519,99 @@ msgstr "关卡未能与主机同步。请返回菜单并重新加入。"
 
 msgid "Local profile"
 msgstr "本机有个人资料"
+
+msgid "Custom Mode"
+msgstr "自定义模式"
+
+msgid "Normal Mode"
+msgstr "普通模式"
+
+msgid "Continue ({0})"
+msgstr "继续游戏（{0}）"
+
+msgid "Ready: On"
+msgstr "已准备"
+
+msgid "Ready: Off"
+msgstr "未准备"
+
+msgid "Toggle your ready state"
+msgstr "切换准备状态"
+
+msgid "Not all players ready"
+msgstr "等待全员准备"
+
+msgid "Configure and launch multiplayer custom mode"
+msgstr "设置并开始自定义联机"
+
+msgid "Continue the selected multiplayer save"
+msgstr "载入选中的联机存档"
+
+msgid "Back to join options"
+msgstr "返回加入方式"
+
+msgid "Co-op version mismatch"
+msgstr "联机版本不一致"
+
+msgid "Connecting to Steam lobby..."
+msgstr "正在连接 Steam 房间…"
+
+msgid "Disconnect and return to join options"
+msgstr "断开连接并返回"
+
+msgid "Enter the host IP and port, then Join."
+msgstr "输入房主的 IP 地址和端口，然后加入。"
+
+msgid "Friends hosting right now appear below."
+msgstr "以下好友已创建房间"
+
+msgid "Friends-only stays private. Public creates a shareable lobby code."
+msgstr "仅好友可见，或公开房间并分享房间码。"
+
+msgid "Host a session or join a friend over LAN or Steam."
+msgstr "通过局域网或 Steam 创建或加入房间"
+
+msgid "Host cancelled the co-op run launch."
+msgstr "房主取消了开局。"
+
+msgid "Host options"
+msgstr "创建房间"
+
+msgid "Install the exact same DeadCellsMultiplayerMod build on both computers."
+msgstr "请全员使用同一版联机模组。"
+
+msgid "Join a session"
+msgstr "加入房间"
+
+msgid "LAN host setup"
+msgstr "局域网房间设置"
+
+msgid "LAN join setup"
+msgstr "加入局域网房间"
+
+msgid "LAN uses IP/port. Steam uses friends or a lobby code."
+msgstr "局域网使用 IP 和端口，Steam 可邀请好友或分享房间码。"
+
+msgid "Share your IP and port with players on the same network."
+msgstr "向同一网络的队友提供 IP 和端口。"
+
+msgid "Steam lobby visibility"
+msgstr "Steam 房间可见范围"
+
+msgid "Transport: LAN"
+msgstr "局域网连接"
+
+msgid "Transport: Steam"
+msgstr "Steam 连接"
+
+msgid "Steam lobby — invite friends, then launch when everyone is Ready."
+msgstr "Steam 房间 · 邀请好友，等全员准备后开局"
+
+msgid "LAN lobby — waiting for players. Launch unlocks when everyone is Ready."
+msgstr "局域网房间 · 全员准备后即可开局"
+
+msgid "Connected — ready up and wait for the host to launch."
+msgstr "已连接 · 准备后等待房主开局"
+
+msgid "No friends currently hosting — list refreshes automatically."
+msgstr "暂无好友开房，列表会自动刷新。"

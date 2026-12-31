@@ -848,7 +848,7 @@ namespace DeadCellsMultiplayerMod
             _cineSuppressed = true;
         }
 
-        private static void TryKeepHudVisibleWhenAllowed()
+        internal static void TryKeepHudVisibleWhenAllowed()
         {
             try
             {
@@ -865,7 +865,7 @@ namespace DeadCellsMultiplayerMod
                 {
                 }
 
-                if (ShouldRespectMenuHiddenHud(game))
+                if (ModEntry.Instance?.LocalMenuOpen==true || ShouldRespectMenuHiddenHud(game))
                     return;
 
                 try
@@ -1023,12 +1023,18 @@ namespace DeadCellsMultiplayerMod
 
             try
             {
-                var viewport = _hero._level?.viewport;
+                var level = _hero._level;
+                if (ModEntry.NativeSceneOwnsCamera(level?.game)) return;
+                var viewport = level?.viewport;
                 if (viewport == null)
                     return;
 
-                if (!ReferenceEquals(viewport.tracked, _hero))
-                    viewport.track(_hero, immediate);
+                // During update the automatic spectator already selected a
+                // live teammate. Don't pull the view back to the hidden Hero
+                // every frame. Creation and disposal still snap to local.
+                var focus = immediate ? _hero : ModEntry.ResolvePreferredCameraTarget(_hero) ?? _hero;
+                if (!ModEntry.SameNativeProxy(viewport.tracked, focus))
+                    viewport.track(focus, immediate);
             }
             catch
             {

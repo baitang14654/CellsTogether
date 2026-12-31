@@ -48,6 +48,11 @@ public static class BossStateSync
         // authoritative boss after a native phase/proxy rebuild without guessing from coordinates
         // or requiring the client's (potentially stale) HP to match the host first.
         parts.Add(BossMarker);
+        // Absence of a numeric affect is ambiguous on a partial snapshot.
+        // Explicitly attest that the native hit gate is open on this frame.
+        if (LobbySession.NetRef is { IsAlive:true, DrivesCombat:true } && !mob.destroyed &&
+            mob.life > 1 && mob.initDone && mob._level?.game?.curCine is not { destroyed:false } && mob.canBeHit())
+            parts.Add("bhit:1");
 
         if (bossEntityId > 0)
             parts.Add(EntityIdPrefix + bossEntityId.ToString(CultureInfo.InvariantCulture));
@@ -236,6 +241,23 @@ public static class BossStateSync
         return 0;
     }
 
+    private static bool TryPhaseToken(ReadOnlySpan<char> token,out int phase)
+    {
+        phase=0;
+        return token.StartsWith(PhasePrefix,StringComparison.OrdinalIgnoreCase) &&
+            int.TryParse(token[PhasePrefix.Length..].Trim(),NumberStyles.Integer,CultureInfo.InvariantCulture,out phase);
+    }
+
+    // The last valid phase wins, as in ApplyBossStateFromPayload. Only
+    // consult this extra view while a multi-step replica action is live.
+    internal static int? IncomingPhase(ReadOnlySpan<char> payload)
+    {
+        int? result=null;
+        foreach(var part in payload.Split('.'))
+            if(TryPhaseToken(payload[part].Trim(),out int value))result=value;
+        return result;
+    }
+
     public static void ApplyBossStateFromPayload(Mob mob, string? payload)
     {
         // While a boss-intro or phase-transition cinematic runs locally, the cine owns the
@@ -253,6 +275,8 @@ public static class BossStateSync
         bool? sideVal = null;
         bool? vulnerableVal = null;
         bool? platformsVal = null;
+        bool? hiddenVal = null;
+        TentacleWave wave = default;
 
         var parts = payload.Split('.', StringSplitOptions.RemoveEmptyEntries);
         foreach (var token in parts)
@@ -266,6 +290,13 @@ public static class BossStateSync
                 var s = t[BeholderArenaSync.VulnerablePrefix.Length..].Trim();
                 if (int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out var v))
                     vulnerableVal = v != 0;
+            }
+            else if (t.StartsWith(BeholderArenaSync.WavePrefix, StringComparison.OrdinalIgnoreCase))
+                wave = TentacleWave.Read(t[BeholderArenaSync.WavePrefix.Length..]);
+            else if (t.StartsWith(BeholderArenaSync.HiddenPrefix, StringComparison.OrdinalIgnoreCase))
+            {
+                var s = t[BeholderArenaSync.HiddenPrefix.Length..].Trim();
+                if (s is "0" or "1") hiddenVal = s == "1";
             }
             else if (t.StartsWith(BeholderArenaSync.PlatformsPrefix, StringComparison.OrdinalIgnoreCase))
             {
@@ -285,12 +316,8 @@ public static class BossStateSync
                 if (int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out var sd))
                     sideVal = sd != 0;
             }
-            else if (t.StartsWith(PhasePrefix, StringComparison.OrdinalIgnoreCase))
-            {
-                var s = t[PhasePrefix.Length..].Trim();
-                if (int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out var p))
-                    phaseVal = p;
-            }
+            else if (TryPhaseToken(t,out int value))
+                phaseVal = value;
             else if (t.StartsWith(ActionPrefix, StringComparison.OrdinalIgnoreCase))
             {
                 var s = t[ActionPrefix.Length..].Trim();
@@ -318,7 +345,7 @@ public static class BossStateSync
                     var currentActionIndex = TryGetBossActionIndex(currentAction);
                     if (!currentActionIndex.HasValue || currentActionIndex.Value != actionVal.GetValueOrDefault())
                     {
-                        BossAction? newAction = CreateBossActionByIndex(actionVal.Value);
+                        BossAction? newAction = NativeBossActions.Garden(gardener,actionVal.Value);
                         if (newAction is not null)
                             gardener.action = newAction;
                     }
@@ -358,7 +385,12 @@ public static class BossStateSync
                     var isFirstObservation = !TryGetLastAppliedBossPhase(mob, out var before);
                     if (isFirstObservation || before != phaseVal.Value)
                     {
-                        SetBossPhase(mob, phaseVal.Value);
+                        // The local Dracula must rebuild its native skill table
+                        // on ascent. A late duplicate snapshot after the ordered
+                        // event never interrupts the follow-up that already began.
+                        bool nativeStage=mob is Dooku d &&
+                            MobsSynchronization.MobsSynchronization.ApplyDookuLevel(d,phaseVal.Value);
+                        if(!nativeStage)SetBossPhase(mob, phaseVal.Value);
                         SetLastAppliedBossPhase(mob, phaseVal.Value);
 
                         // A phase CHANGE means the host's boss switched behaviour (e.g.
@@ -372,7 +404,7 @@ public static class BossStateSync
                         bool aliveForInterrupt;
                         try { aliveForInterrupt = !mob.destroyed && mob.life > 0; }
                         catch { aliveForInterrupt = false; }
-                        if (!isFirstObservation && aliveForInterrupt)
+                        if (!nativeStage && !isFirstObservation && aliveForInterrupt)
                             BossReflection.TryInterruptMobSkills(mob);
                         BossSyncDiag.Trace("generic boss phase applied phase={Phase} type={Type}", phaseVal.Value, mob.GetType().Name);
                     }
@@ -421,11 +453,44 @@ public static class BossStateSync
 
         // Conjunctivius vulnerability / arena platforms. Applied for every boss type branch above,
         // because it is keyed on the concrete Beholder type and is a no-op for anything else.
-        BeholderArenaSync.ApplyState(mob, vulnerableVal, platformsVal);
+        BeholderArenaSync.ApplyState(mob, vulnerableVal, platformsVal, hiddenVal, wave);
+        ReleaseStalePhaseProtection(mob, payload);
+    }
 
-        // Boss-owned entities (tentacles, projectiles, arena parts) are intentionally not applied
-        // here — see the note on the payload prefixes above: they are synchronized as ordinary
-        // authoritative registry mobs, not as fields of the boss payload.
+    // Some phase callbacks grant an effectively permanent shield. Replaying the
+    // entire native exit would eject arrows and run gameplay hooks twice (#7542).
+    // A late callback can re-add the shield after the first matching snapshot.
+    internal static void ReleaseStalePhaseProtection(Mob mob, string payload)
+    {
+        if (!payload.Contains("bhit:1", StringComparison.Ordinal) ||
+            LobbySession.NetRef is not { IsAlive:true, DrivesCombat:false } ||
+            ModEntry.IsLocalBossIntroCineActive() || mob.destroyed || mob.life <= 1 || !mob.initDone || !BossSyncHelpers.IsBossMob(mob) ||
+            mob._level?.game?.curCine is { destroyed:false } || !mob.hasAffect(5) ||
+            !(mob.getHighestAffectDurationS(5) >= 60)) return;
+        bool marked = false, open = false, visible = false, vulnerable = false;
+        foreach (var range in payload.AsSpan().Split('.'))
+        {
+            var token = payload.AsSpan(range);
+            if (token is "5" || token.StartsWith("5:")) return;
+            if (token is BossMarker) marked = true;
+            if (token.StartsWith("bhit:"))
+            {
+                if (open || token is not "bhit:1") return;
+                open = true;
+            }
+            if (token.StartsWith(BeholderArenaSync.HiddenPrefix))
+            {
+                if (visible || token is not "bhide:0") return;
+                visible = true;
+            }
+            if (token.StartsWith(BeholderArenaSync.VulnerablePrefix))
+            {
+                if (vulnerable || token is not "bvul:1") return;
+                vulnerable = true;
+            }
+        }
+        if (!marked || !open || mob is Beholder eye && (eye.isDying || eye.bHidden || !visible || !vulnerable)) return;
+        mob.removeAllAffects(5);
     }
 
     private static int? TryGetBossActionIndex(BossAction? action)
@@ -443,37 +508,6 @@ public static class BossStateSync
         }
     }
 
-    private static BossAction? CreateBossActionByIndex(int index)
-    {
-        return index switch
-        {
-            (int)BossAction.Indexes.Idle => new BossAction.Idle(),
-            (int)BossAction.Indexes.Run => new BossAction.Run(),
-            (int)BossAction.Indexes.Walk => new BossAction.Walk(),
-            (int)BossAction.Indexes.Fall => new BossAction.Fall(),
-            (int)BossAction.Indexes.Attack => new BossAction.Attack(),
-            (int)BossAction.Indexes.Hoe => new BossAction.Hoe(),
-            (int)BossAction.Indexes.PitchFork => new BossAction.PitchFork(),
-            (int)BossAction.Indexes.Sickles => new BossAction.Sickles(),
-            (int)BossAction.Indexes.SicklesStun => new BossAction.SicklesStun(),
-            (int)BossAction.Indexes.Shovel => new BossAction.Shovel(),
-            (int)BossAction.Indexes.ShovelAtk => new BossAction.ShovelAtk(),
-            (int)BossAction.Indexes.ShovelUp => new BossAction.ShovelUp(),
-            (int)BossAction.Indexes.ShovelAppear => new BossAction.ShovelAppear(),
-            (int)BossAction.Indexes.ShovelDisappear => new BossAction.ShovelDisappear(),
-            (int)BossAction.Indexes.Vine => new BossAction.Vine(),
-            (int)BossAction.Indexes.Spore => new BossAction.Spore(),
-            (int)BossAction.Indexes.JumpLoad => new BossAction.JumpLoad(),
-            (int)BossAction.Indexes.Jump => new BossAction.Jump(),
-            (int)BossAction.Indexes.Land => new BossAction.Land(),
-            (int)BossAction.Indexes.Dashing => new BossAction.Dashing(),
-            (int)BossAction.Indexes.DigUp => new BossAction.DigUp(),
-            (int)BossAction.Indexes.DigDown => new BossAction.DigDown(),
-            (int)BossAction.Indexes.Stun => new BossAction.Stun(),
-            _ => null
-        };
-    }
-    
     // Helper methods for entity access
     private static double GetWorldX(Mob mob)
     {
@@ -536,7 +570,7 @@ public static class BossStateSync
         LastAppliedBossPhase.Add(mob, new StrongBox<int>(phase));
     }
 
-    private static int? GetBossPhase(Mob mob)
+    internal static int? GetBossPhase(Mob mob)
     {
         if (mob == null)
             return null;

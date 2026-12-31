@@ -58,7 +58,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
 
         private static readonly Dictionary<Mob, ClientMobState> clientMobTargets = new(ReferenceEqualityComparer.Instance);
         private static readonly Dictionary<Mob, Entity?> clientCachedAttackTargetByMob = new(ReferenceEqualityComparer.Instance);
-        private static readonly Dictionary<Mob, int> hostLastSentContactTargetUserIdByMob = new(ReferenceEqualityComparer.Instance);
+        private static readonly Dictionary<Mob, ContactNotice> contactNotices = new(ReferenceEqualityComparer.Instance);
         private static readonly Dictionary<Mob, string> clientQueuedOldSkillMarkers = new(ReferenceEqualityComparer.Instance);
         private static readonly Dictionary<Mob, int> clientLastReportedMobLife = new(ReferenceEqualityComparer.Instance);
         private static readonly Dictionary<int, string> clientLastSentAffectPayloadBySyncId = new();
@@ -80,7 +80,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
         private static readonly Dictionary<Mob, double> clientNetworkAttackStartFrame = new(ReferenceEqualityComparer.Instance);
         private static readonly Dictionary<string, ParsedAnimPayload> parsedAnimPayloadCache = new(StringComparer.Ordinal);
         private static readonly Dictionary<int, string> hostMobTypeBySyncId = new();
-        private static readonly Dictionary<int, HashSet<int>> hostClientInterestUsersBySyncId = new();
+        private static readonly Dictionary<int, MobAudience> hostClientInterestUsersBySyncId = new();
         private static readonly Dictionary<int, HostMobSentState> hostLastSentMobStatesBySyncId = new();
         // Latest host simulation frame accepted for each client mob position. Steam move packets are
         // intentionally unreliable and may arrive out of order; older coordinates must never rewind
@@ -312,7 +312,8 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             var curRevealInvuln = HasMobCooldownKey(mob, MobRevealInvulnCdKey);
 
             ParseMobMetaStateCore(previousStatePayload, out var prevElite, out var prevHidden, out var prevRevealInvuln);
-            return curElite != prevElite || curHidden != prevHidden || curRevealInvuln != prevRevealInvuln;
+            return curElite != prevElite || curHidden != prevHidden || curRevealInvuln != prevRevealInvuln ||
+                   TowerPoseChanged(mob,previousStatePayload);
         }
 
         // Ghost-mob despawn echo (host only). Tracks repeated missing_sync_id hits per syncId —
@@ -413,7 +414,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
         // Direct boss skill callbacks are allowed only while an attack packet or an accepted host
         // boss animation has opened this presentation lease. Guarded by Sync.
         private static readonly HashSet<Mob> clientBossSkillCallbackLeaseMobs = new(ReferenceEqualityComparer.Instance);
-        private static readonly HashSet<Mob> clientAiLockedMobs = new(ReferenceEqualityComparer.Instance);
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Mob,object> clientAiLockedMobs = new();
         private static readonly HashSet<Mob> clientPendingSuppressedBossDies = new(ReferenceEqualityComparer.Instance);
         // Prevent repeated typed tombstones from running a native
         // final boss onDie twice and duplicating rewards/cinematics. Guarded by Sync.
@@ -520,6 +521,13 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             public readonly bool ForcePositionSnap;
             public readonly bool ForceVerticalPositionSnap;
             public readonly bool HasAuthoritativeStatePayload;
+            public readonly int Strides;
+
+            // A full snapshot can change effects after a newer movement sample.
+            // Retain the movement clock, including its local age and gait history.
+            public ClientMobState WithStatus(int life, int maxLife, string effects) =>
+                new(X, Y, Dir, life, maxLife, AnimPayload, effects, Time, Dx, Dy, ReceivedFrame,
+                    ForcePositionSnap, ForceVerticalPositionSnap, true, Strides);
 
             public ClientMobState(
                 double x,
@@ -535,7 +543,8 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                 double receivedFrame = 0.0,
                 bool forcePositionSnap = false,
                 bool forceVerticalPositionSnap = false,
-                bool hasAuthoritativeStatePayload = false)
+                bool hasAuthoritativeStatePayload = false,
+                int strides = 0)
             {
                 X = x;
                 Y = y;
@@ -551,6 +560,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                 ForcePositionSnap = forcePositionSnap;
                 ForceVerticalPositionSnap = forceVerticalPositionSnap;
                 HasAuthoritativeStatePayload = hasAuthoritativeStatePayload;
+                Strides = strides;
             }
         }
 
@@ -628,8 +638,9 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             public readonly bool ReplaySpecialHit;
             public readonly double DamageHint;
             public readonly int HitSerial,Generation;
+            public readonly string? QueenTag;
 
-            public PendingMobHitApply(Mob mob, int sourceUserId, int previousLife, int targetLife, int targetMaxLife, bool forceDie, int syncId, bool isBoss, bool replaySpecialHit, double damageHint,int hitSerial=0,int generation=0)
+            public PendingMobHitApply(Mob mob, int sourceUserId, int previousLife, int targetLife, int targetMaxLife, bool forceDie, int syncId, bool isBoss, bool replaySpecialHit, double damageHint,int hitSerial=0,int generation=0,string? queenTag=null)
             {
                 Mob = mob;
                 SourceUserId = sourceUserId;
@@ -642,6 +653,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                 ReplaySpecialHit = replaySpecialHit;
                 HitSerial=hitSerial;
                 Generation=generation;
+                QueenTag=queenTag;
                 DamageHint = double.IsFinite(damageHint) && damageHint > 0.0 ? damageHint : 0.0;
             }
         }
@@ -719,14 +731,12 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             Hook_Level.onDispose += Hook_Level_onDispose;
 
             Hook_Mob.setAttackTarget += Hook_Mob_setAttackTarget;
+            InstallArenaHold();
             Hook_Mob.preUpdate += Hook_Mob_preUpdate;
             Hook_Entity.beforeRender += BeforeRenderAuthority;
             Hook_Entity._isOutOfGame += (orig,e)=>orig(e) && !KeepRemoteSimulation(e);
-            Hook_Boot.render += (orig,boot,engine) =>
-            {
-                try { orig(boot,engine); }
-                finally { RestoreTemporaryMobDraws(); }
-            };
+            // Together.Visuals owns the sole frame wrapper and restores
+            // temporary actor visibility after the native render returns.
             Hook_Mob.fixedUpdate += Hook_Mob_fixedupdate;
             Hook_Mob.postUpdate += Hook_Mob_postUpdate;
             Hook_Mob.onDamage += Hook_Mob_onDamage;
@@ -740,13 +750,19 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             InstallShieldParry();
             InstallHybridHeroProbeSafetyGuards();
             InstallNativeSurvivorCombat();
+            InstallEarlyBossCues();
+            InstallEarlyArenaCues();
             InstallNonBossRemoteMobHooks();
             InstallBossTargetingHooks();
             Hook_Mob.onDie += Hook_Mob_onDie;
             dc.en.mob.boss.Hook_Behemoth.tryToPreventDeath += (orig, self, a, by) => HandleClientBossTryToPreventDeath(() => orig(self, a, by), self);
             dc.en.mob.boss.Hook_TimeKeeper.tryToPreventDeath += (orig, self, a, by) => HandleClientBossTryToPreventDeath(() => orig(self, a, by), self);
             dc.en.mob.boss.Hook_KingsHand.tryToPreventDeath += (orig, self, a, by) => HandleClientBossTryToPreventDeath(() => orig(self, a, by), self);
-            dc.en.mob.boss.Hook_DookuBeast.tryToPreventDeath += (orig, self, a, by) => HandleClientBossTryToPreventDeath(() => orig(self, a, by), self);
+            dc.en.mob.boss.Hook_DookuBeast.tryToPreventDeath += (orig, self, a, by) => PreventBeastDeath(self, () => orig(self, a, by));
+            InstallBeastInterruption();
+            InstallDefeat();
+            InstallDookuBats();
+            InstallDookuPillars();
             dc.en.mob.boss.Hook_MamaTick.tryToPreventDeath += (orig, self, a, by) => HandleClientBossTryToPreventDeath(() => orig(self, a, by), self);
             dc.en.mob.boss.Hook_GardenerBoss.tryToPreventDeath += (orig, self, a, by) => HandleClientBossTryToPreventDeath(() => orig(self, a, by), self);
             dc.en.mob.boss.death.Hook_Death.tryToPreventDeath += (orig, self, a, by) => HandleClientBossTryToPreventDeath(() => orig(self, a, by), self);
@@ -762,7 +778,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             {
                 orig(self, s);
                 if (IsHost(LobbySession.NetRef))
-                    BossHpScaling.RestoreUnserialized(self, ModEntry.GetPriorPartyForHpScaling());
+                    BossHpScaling.RestoreUnserialized(self, ModEntry.PriorHealth());
             };
             Hook_Mob.initLife += (orig, self, baseLife, maxLife) =>
             {
@@ -828,7 +844,18 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                 orig(m, e);
             };
             dc.en.mob.Hook_Scorpio.reveal += (orig,m) =>
-            {orig(m);if(IsHost(LobbySession.NetRef))TryMarkMobAffectDirty(m);else NotifyReplicaNativeWake(m);};
+            {
+#if TOGETHER_QA
+                bool hidden=m.hidden;
+#endif
+                orig(m);
+                if(IsHost(LobbySession.NetRef))TryMarkMobAffectDirty(m);else NotifyReplicaNativeWake(m);
+#if TOGETHER_QA
+                if(ModEntry.QaBurrowEnabled)
+                    Log.Information("[BurrowQA] reveal role={Role} uid={Uid} id={Id} before={Before} after={After} at={At} applyingSync={Sync}",
+                        Environment.GetEnvironmentVariable("TOGETHER_QA"),m.__uid,ApiTryGetSyncId(m),hidden,m.hidden,Environment.TickCount64,applyingNativeConcealment>0);
+#endif
+            };
             dc.en.mob.Hook_WormZombie.reveal += (orig,m) =>
             {orig(m);if(IsHost(LobbySession.NetRef))TryMarkMobAffectDirty(m);else NotifyReplicaNativeWake(m);};
             dc.en.mob.Hook_Tick.reveal += (orig,m) =>
@@ -863,9 +890,11 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                     return;
                 orig(self, attack);
             };
-            // Remote player hit replays already carry the remote attacker's resolved rawFinalDmg.
-            // Keep host HeroAttackSource perks, Combo damage multipliers, and on-hit side effects
-            // completely neutral during remote hit replay so each player's mutations stay independent.
+            // Preserve Relay 3 damage in this preview. v35 #36019 pc 252-256 ADDS
+            // computeBonusMul but multiplies computeExtraBonusMul. The existing
+            // 1.0 on the first hook is a bonus, not a neutral factor. Keep host
+            // perk callbacks isolated. See batch.predicted vs batch.damage before
+            // making any future balance change.
             dc.tool.atk.atkSources.Hook_HeroAttackSource.computeBonusMul += (orig, self, atk, target) =>
                 IsReplayingRemotePlayerHit ? 1.0 : orig(self, atk, target);
             dc.tool.atk.atkSources.Hook_HeroAttackSource.computeExtraBonusMul += (orig, self, atk, target) =>
@@ -894,6 +923,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                 if (IsReplayingRemotePlayerHit) return;
                 orig(self, atk, target);
             };
+            InstallParkedKillGuards();
             Hook_Mob.notifyHeroOfDeath += HookClientMobKillNotification;
             Hook_Hero.reduceCurse += (orig,hero,amount) =>
             {
@@ -908,6 +938,10 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             Hook_Hero.onMobDeath += (orig,hero,mob) =>
             {
                 if(!IsOtherPlayersKill()) orig(hero,mob);
+            };
+            Hook_Entity.heal += (orig,entity,value)=>
+            {
+                if(tickingReplicaDrain==null || !IsSameNativeEntity(entity,tickingReplicaDrain))orig(entity,value);
             };
             Hook_Mob.contactAttack += Hook_Mob_contactAttack;
             Hook_Mob.onTouch += Hook_Mob_onTouch;
@@ -1018,9 +1052,9 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
 
                 var flushStart = RuntimeHitchWatch.Start();
                 RescaleHostPartyOnRosterChange(net);
+                FlushHostMobRegistry(net);
                 FlushHostDirtyMobQueue(net);
                 ScanHostBossPartDespawns(net);
-                FlushHostMobRegistry(net);
                 FlushHostPriorityResync(net);
                 FlushHostDeathTombstoneResends(net);
                 var flushMs = RuntimeHitchWatch.GetElapsedMilliseconds(flushStart);
@@ -1034,6 +1068,9 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
 
             if (IsClient(net))
             {
+                // A guest can lead movement for two explorers while the host
+                // keeps the HP ledger on their dormant native parent.
+                if(net.LeadsResidentMotion)RunHostRemotePlayerActivationPass(net);
                 var consumeStart = RuntimeHitchWatch.Start();
                 RunClientIncomingFrameConsume(net);
                 FlushRecovery(net);
@@ -1052,8 +1089,8 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             }
         }
 
-        private static bool IsHost(NetNode? net) => net != null && net.IsAlive && net.IsHost;
-        private static bool IsClient(NetNode? net) => net != null && net.IsAlive && !net.IsHost;
+        private static bool IsHost(NetNode? net) => net != null && net.IsAlive && net.DrivesCombat;
+        private static bool IsClient(NetNode? net) => net != null && net.IsAlive && !net.DrivesCombat;
 
         private static string GetLevelTraceIdSafe(Level? level)
         {
@@ -1434,6 +1471,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             // Prebuilt native ZDoor rooms share the biome id but are not the active
             // native Level. Their constructor must never replace the active registry.
             if (!MobIdentity.AcceptPostCreate(self.isSubLevel, SameNativeMobLevel(self.game?.curLevel,self))) return;
+            IndexFloorSpawns(self,net);
             if (TryIgnoreCommittedIdentityEntitiesPostCreate(self))
                 return;
 
@@ -1486,7 +1524,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             {
                 if (!IsSyncMob(mob) || !SameNativeMobLevel(mob._level, target) ||
                     !SameNativeMobLevel(target, currentLevel)) continue;
-                if (net.IsHost) BossHpScaling.EnsureScaled(mob);
+                if (net.DrivesCombat) BossHpScaling.EnsureScaled(mob);
                 EnsureMobTracked(mob);
             }
         }
@@ -1571,6 +1609,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
 
         private void Hook_Mob_preUpdate(Hook_Mob.orig_preUpdate orig, Mob self)
         {
+            if (ModEntry.Instance?.HoldArenaMob(self)==true) return;
             if (self == null)
                 return;
             try
@@ -1607,6 +1646,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
 
             if (isHost && isSyncMob)
             {
+                TryUnlockClientMobAiAuthority(self);
                 BossHpScaling.EnsureScaled(self);
                 TryMaintainHostBossSurvivorTarget(self);
                 WakeNearbyNativeEliteForSurvivor(self);
@@ -1615,7 +1655,9 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             if (isHost && isSyncMob)
                 TryApplyHostClientVisibilityInterest(self);
 
-            if(isHost && isSyncMob)RunNativeHostDecision(self,()=>orig(self)); else orig(self);
+            if(isSyncMob && MayPublishAttack(net,self))RunNativeHostDecision(self,()=>orig(self));
+            else if(isClient && self is dc.en.mob.boss.MamaTick swamp)TickWakeUpdate(swamp,net,orig);
+            else orig(self);
 
             // Vanilla gets the first chance to update its behavior tree. Only afterward fill a
             // genuinely missing immediate target; never unlock/wake/rewrite elite state here.
@@ -1629,6 +1671,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
 
         private void Hook_Mob_fixedupdate(Hook_Mob.orig_fixedUpdate orig, Mob self)
         {
+            if (ModEntry.Instance?.HoldArenaMob(self)==true) return;
             var net = LobbySession.NetRef;
             if (IsClient(net) && IsSyncMob(self))
             {
@@ -1642,7 +1685,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                 {
                 }
 
-                orig(self);
+                if(MayPublishAttack(net,self))RunNativeHostDecision(self,()=>orig(self)); else orig(self);
                 ApplyInterpolatedState(self);
                 return;
             }
@@ -1662,12 +1705,13 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
 
         private void Hook_Mob_postUpdate(Hook_Mob.orig_postUpdate orig, Mob self)
         {
+            if (ModEntry.Instance?.HoldArenaMob(self)==true) return;
             var net = LobbySession.NetRef;
             var isHost = IsHost(net);
             
             if (!isHost)
             {
-                orig(self);
+                if(MayPublishAttack(net,self))RunNativeHostDecision(self,()=>orig(self)); else orig(self);
                 if (IsClient(net) && IsSyncMob(self))
                 {
                     if (TryRunPendingCulledMobDeath(self))
@@ -1729,7 +1773,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
         }
 
         private static string MobSyncNetRoleForTrace(NetNode? net) =>
-            net == null || !net.IsAlive ? "none" : (net.IsHost ? "host" : "client");
+            net == null || !net.IsAlive ? "none" : (net.DrivesCombat ? "host" : "client");
 
         private static double ReadAttackIntentDamage(AttackData? attack)
         {
@@ -1824,6 +1868,13 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             try
             {
                 var source = attack.source;
+                // #8753 and AttackUtils.createFromHeroGrenade keep the
+                // device as source. No weapon or carrier is required.
+                // Only the direct native child on its owner's live level
+                // qualifies. A remote visual, a foreign turret, or
+                // an arbitrary chain of parents cannot become a Hero.
+                if (ModEntry.IsOwnAttackDevice(source))
+                    return true;
                 if (IsLocalPlayerDamageSource(source, localHero, gameHero))
                     return true;
             }
@@ -1999,7 +2050,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                         maxLife,
                         destroyed,
                         boss = Bosses.BossSyncHelpers.IsBossMob(mob),
-                        aiLocked = clientAiLockedMobs.Contains(mob),
+                        aiLocked = clientAiLockedMobs.TryGetValue(mob,out _),
                         attacking = clientActiveNetworkAttackMobs.Contains(mob),
                     });
                 }
@@ -2007,7 +2058,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                 return new
                 {
                     ok = true,
-                    role = net.IsHost ? "host" : "client",
+                    role = net.DrivesCombat ? "host" : "client",
                     generation = s_levelIdentityToken,
                     trackedCount = trackedMobs.Count,
                     nextSyncId = nextRuntimeSyncId,

@@ -19,12 +19,14 @@ public partial class ModEntry
     }
 
     private PendingJoinLanding? pendingJoinLanding;
-    internal void ArmHostRoomCatchup(NetNode net,string world,int run)
+    internal Action ArmHostRoomCatchup(NetNode net,string world,int run)
     {
         var end=Environment.TickCount64+55000;
-        pendingJoinLanding=new(net,world,run,end);
+        var landing=new PendingJoinLanding(net,world,run,end);
+        pendingJoinLanding=landing;
         _continueCatchupUntilMs=end; // lets a legacy save build only a provisional entrance
         Logger.Information("[JoinLanding] Awaiting verified host world and own actor record for run={Run}",run);
+        return () => ClearJoinLanding(landing);
     }
 
     private bool IsJoinPlacementPending(NetNode net)=>pendingJoinLanding is {} j && j.Net==net;
@@ -96,6 +98,17 @@ public partial class ModEntry
         if(same && (!MayMergeNativeWorld(n) || following!=0))return;
         var known=personalNet==n && personalRoomWorld==j.Room && personalRoomSeed==j.Run && personalLookupFinished;
         var old=known?personalResumePoint:null;
+        if(known && same && FreeArena(level))
+        {
+            if(n.LocalSeat is not {} seat || !seat.World.SameGrid(local) || now-lastSeatAt>3200)return;
+            if(seat.Arena>0)
+            {
+                // Keep the native arrival. Only the explicit arena path may
+                // take the hero inside a live field, even for a stored cell.
+                ClearJoinLanding(j);
+                return;
+            }
+        }
         var action=JoinLandingPolicy.Decide(false,local,j.Initial,live.World,true,true,known,old,
             same && old!=null && old.World.SameGrid(live.World) && SafeJoinDestination(level,old.X,old.Y),
             same && live.Cell is {} c && SafeJoinDestination(level,c.X,c.Y));
@@ -125,6 +138,7 @@ public partial class ModEntry
                 ClearJoinLanding(j);
                 if(me.cx!=point.Item1 || me.cy!=point.Item2)
                 {
+                    me.stopClimbing();
                     me.cancelVelocities();
                     me.setPosCase(point.Item1,point.Item2,null,null);
                     MarkDiveNetGuardAfterSpawnOrRoomChange();

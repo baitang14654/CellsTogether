@@ -16,26 +16,30 @@ internal sealed class ProgressPages
     }
 
     // The caller verifies scope, tier or layout before handing us the full
-    // envelope. All five formats end in version | index | count | data.
-    internal string? Read(string[] p,string expected="book")
+    // envelope. These formats end in version | index | count | data.
+    internal string? Read(string[] p,string expected="book",string? digest=null)
     {
         int length=expected switch
         {
             "book" or "wpage"=>5,
-            "roster" or "restore" or "mobBranch"=>7,
+            "roster" or "restore" or "mobBranch" or "floorPage"=>7,
             _=>0
         };
         if (length==0 || p.Length!=length || p[0]!=expected ||
             !long.TryParse(p[^4],out long v) || v<=complete || v<version ||
             !int.TryParse(p[^3],out int i) || !int.TryParse(p[^2],out int count) || count is <1 or >300 ||
             i<0 || i>=count || p[^1].Length is 0 or >400) return null;
-        if (v!=version) { parts=new string?[count]; version=v; missing=count; }
+        // A digest-bound transfer may restart a damaged batch at the same version.
+        if (v!=version || digest!=null && parts.Length!=count)
+        { parts=new string?[count]; version=v; missing=count; }
         if (count!=parts.Length || parts[i]!=null) return null;
         parts[i]=p[^1];
         if (--missing!=0) return null;
-        complete=v;
         var data=string.Concat(parts);
         parts=[];
+        if (digest!=null && !string.Equals(NativeWorldRecipe.Digest(data),digest,StringComparison.OrdinalIgnoreCase))
+            return null;
+        complete=v;
         return data;
     }
 }

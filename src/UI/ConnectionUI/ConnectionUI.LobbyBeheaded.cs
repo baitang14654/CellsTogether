@@ -87,7 +87,6 @@ namespace DeadCellsMultiplayerMod.MultiplayerModUI.Connection
             List<_ConnectionUI.LobbyPlayerSlot> slots,
             double panelW,
             double uiScale,
-            double textUi,
             double screenPad)
         {
             ClearLobbyBeheadedSprites();
@@ -132,11 +131,11 @@ namespace DeadCellsMultiplayerMod.MultiplayerModUI.Connection
             double rowW = step * slotCount - gapBetweenBeheaded * uiScale;
             this._lobbyBeheadedRoot.x = this._layoutW - System.Math.Max(panelW, rowW) - screenPad + rootXNudge;
 
+            // The origin is the sprite anchor. Position the visible plate,
+            // including its negative offset, below the entire room code.
             double belowCode = this._lobbyPanelHeight > 0
-                ? this._lobbyPanelHeight + 12.0 * uiScale
-                : 72.0 * uiScale;
-            // Near the top, but not flush against the window edge.
-            this._lobbyBeheadedRoot.y = screenPad * 0.85 + belowCode;
+                ? this._lobbyPanelHeight + 18.0 * uiScale : 0;
+            this._lobbyBeheadedRoot.y = screenPad + belowCode - plateDY;
 
             for (int i = 0; i < slotCount; i++)
             {
@@ -214,21 +213,8 @@ namespace DeadCellsMultiplayerMod.MultiplayerModUI.Connection
                     Tools.MultiColor.ColorFromHex(slot.IsConnecting ? "#9098a8" : "#e8eef7"),
                     false,
                     this._lobbyBeheadedRoot);
-                double nickScale = 0.42 * textUi;
-                nickText.customScale = nickScale;
-                nickText.onResize();
                 nickText.textColor = slot.IsConnecting ? HelpColor : (slot.IsYou ? 0xE8EEF7 : TextColor);
-                try
-                {
-                    double textW = nickText.textWidth;
-                    nickText.x = plateX + (slotW - textW) * 0.5;
-                }
-                catch
-                {
-                    nickText.x = plateX + 4.0 * uiScale;
-                }
-                // Nick follows the box, not the geometric slot.
-                nickText.y = plateY + slotH + nickGap * uiScale;
+                HudLayout.CenterLine(nickText,plateX,plateY+slotH+nickGap*uiScale,slotW,31*uiScale,28*uiScale,2*uiScale);
                 this.connectionLabels.Add(nickText);
                 BringLobbyHeadsToFront();
             }

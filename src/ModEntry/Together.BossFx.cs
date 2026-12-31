@@ -103,33 +103,31 @@ public partial class ModEntry
             orig(fx,x,y,r);
             AnnounceBossFx(fx,boss,BossFxKind.Nova,x,y,r,0,0,0);
         };
-        Hook_Fx.queenCutLine+=(orig,fx,line)=>
-        {
-            var owner=fx.level?.boss as Queen;
-            if(SuppressReplicaBossArt(fx,owner))return;
-            orig(fx,line);
-            if(line!=null)
-                AnnounceBossFx(fx,owner,BossFxKind.QueenCut,line.centerX,line.centerY,line.angle,0,0,line.isActive?1:0);
-        };
+        InstallQueenCuts();
+        InstallThroneStomp();
     }
+
+    internal bool CombatSourceOnThisFloor() =>
+        _net is {IsAlive:true,DrivesCombat:false} n &&
+        (n.LocalSeat is {Delegated:true} ? OnDetachedFloor(n) : IsHostConfirmedInSameLevelAndBranch());
 
     private bool SuppressReplicaBossArt(Fx fx,Entity? e) =>
         !playingAuthoritativeBossArt && e is Mob boss && Bosses.IsBossMob(boss) &&
-        _net is {IsAlive:true,IsHost:false} && LobbySession._inActualRun &&
-        fx.level==me?._level && IsHostConfirmedInSameLevelAndBranch();
+        _net is {IsAlive:true,DrivesCombat:false} && LobbySession._inActualRun &&
+        fx.level==me?._level && CombatSourceOnThisFloor();
 
     private void ResetBossFxScope(NetNode n,string scope,int gen)
     {
         if(bossFxNet==n && bossFxScope==scope && bossFxGeneration==gen)return;
         bossFxNet=n;bossFxScope=scope;bossFxGeneration=gen;
         bossFxSent.Clear();bossFxGuest.Clear();
+        ResetQueenCuts();
     }
 
     private static bool BossFxUsesPosition(BossFxKind k)=>k is not (BossFxKind.Blaze or BossFxKind.Shield or BossFxKind.Aura);
-    private static bool BossFxRepeats(BossFxKind k)=>k is BossFxKind.Blaze or BossFxKind.Shield or BossFxKind.Aura or BossFxKind.Wall or BossFxKind.Ground or BossFxKind.QueenCut;
+    private static bool BossFxRepeats(BossFxKind k)=>k is BossFxKind.Blaze or BossFxKind.Shield or BossFxKind.Aura or BossFxKind.Wall or BossFxKind.Ground;
     private static (int,BossFxKind,int) BossFxKey(BossFxPulse p)=>(p.Id,p.Kind,p.Kind switch
     {
-        BossFxKind.QueenCut=>HashCode.Combine((int)(p.X/8),(int)(p.Y/8),(int)(p.A*70)),
         // Ordinary black bridge emits the native orange ground strike tile by tile.
         // A single per-boss key discarded nearby tiles before they could be drawn.
         BossFxKind.Strike=>CoopCombatScopeRules.NativeFxCell(p.X,p.Y),
@@ -139,7 +137,7 @@ public partial class ModEntry
 
     private void AnnounceBossFx(Fx fx,Entity? entity,BossFxKind kind,double x,double y,double a,double b,int c,int flags)
     {
-        if(playingAuthoritativeBossArt || _net is not {IsAlive:true,IsHost:true,HasRemote:true} n ||
+        if(playingAuthoritativeBossArt || _net is not {IsAlive:true,DrivesCombat:true,HasRemote:true} n || n.CombatPartySize<2 ||
            !LobbySession._inActualRun || entity is not Mob {destroyed:false,life:>0} boss ||
            fx.level==null || fx.level!=me?._level || boss._level!=fx.level || !Bosses.IsBossMob(boss) ||
            !MayMergeNativeWorld(n))return;
@@ -159,13 +157,19 @@ public partial class ModEntry
         if(bossFxSent.TryGetValue(key,out var last) && last.Until>now && last.Flags==flags)return;
         bossFxSent[key]=(now+(BossFxRepeats(kind)?74:400),flags);
         n.SendTogether(FormattableString.Invariant($"fxBoss|{scope}|{w.Generation}|{id}|{(int)kind}|{x:R}|{y:R}|{a:R}|{b:R}|{c}|{flags}"));
+#if TOGETHER_QA
+        if(qaCirMap=="Bridge")QaBridgePulse(n,pulse,"offer",-1,-1);
+#endif
     }
 
     private bool ReceiveBossFx(NetNode n,int sender,string[] p)
     {
         if(p[0]!="fxBoss")return false;
-        if(n.IsHost || sender!=1 || p.Length!=11 || !LobbySession._inActualRun || !MayMergeNativeWorld(n) ||
-           me?._level is not {} l || !IsHostConfirmedInSameLevelAndBranch() ||
+        // Each v35 stomp callback is an independent native hit, including
+        // equal centres in the same frame. Never coalesce these by tile.
+        if(p.Length==11 && p[4]=="14"){ReceiveThroneStomp(n,sender,p);return true;}
+        if(n.DrivesCombat || sender!=1 || p.Length!=11 || !LobbySession._inActualRun || !MayMergeNativeWorld(n) ||
+           me?._level is not {} l || !CombatSourceOnThisFloor() ||
            !CoopWorldScope.Matches(CurrentWorldScope,p[1]) ||
            !int.TryParse(p[2],out int gen) || gen<=0 || CurrentNativeWorld(l).Generation!=gen ||
            !int.TryParse(p[3],out int id) || id<=0 || !int.TryParse(p[4],out int k) || k is <1 or >13 ||
@@ -174,9 +178,11 @@ public partial class ModEntry
            !int.TryParse(p[9],out int c) || !int.TryParse(p[10],out int flags) || flags is < -1 or >7)return true;
         if((BossFxKind)k==BossFxKind.Scream && (a<0 || a>5) ||
            (BossFxKind)k==BossFxKind.Strike && (a<0 || a>5) ||
-           (BossFxKind)k==BossFxKind.QueenCut && (Math.Abs(a)>64 || flags is <0 or >1))return true;
+           (BossFxKind)k==BossFxKind.QueenCut && (Math.Abs(a)>64 || flags is <0 or >2 ||
+               c<=0 || b!=Math.Truncate(b) || b is <0 or >64))return true;
         ResetBossFxScope(n,CurrentWorldScope,gen);
         var pulse=new BossFxPulse(id,(BossFxKind)k,x,y,a,b,c,flags);
+        if(pulse.Kind==BossFxKind.QueenCut){QueueQueenCut(pulse);return true;}
         var key=BossFxKey(pulse);
         if(bossFxGuest.Count<96 || bossFxGuest.ContainsKey(key))
             bossFxGuest[key]=(pulse,Environment.TickCount64+(BossFxRepeats(pulse.Kind)?210:500));
@@ -188,10 +194,20 @@ public partial class ModEntry
     private static bool FxNumber(string s,double max,out double v)=>
         double.TryParse(s,NumberStyles.Float,CultureInfo.InvariantCulture,out v) && double.IsFinite(v) && Math.Abs(v)<=max;
 
+#if TOGETHER_QA
+    // ParticlePool.alloc (#2230:72–80) increments nalloc when a real
+    // particle leaves the free list. Pool reuse alone is inconclusive.
+    private void QaBridgePulse(NetNode n,BossFxPulse p,string action,int before,int after) =>
+        Logger.Information("[BridgeFxQA] {Row:l}",System.Text.Json.JsonSerializer.Serialize(new {
+            at=Environment.TickCount64,actor=n.id,action,generation=bossFxGeneration,scope=bossFxScope,
+            p.Id,kind=p.Kind.ToString(),p.X,p.Y,p.A,p.B,p.Color,p.Flags,before,after}));
+#endif
+
     private void TickGuestBossFx(NetNode n,long now)
     {
-        if(n.IsHost || bossFxGuest.Count==0)return;
-        if(n!=bossFxNet || !CoopWorldScope.Matches(CurrentWorldScope,bossFxScope) || !IsHostConfirmedInSameLevelAndBranch() ||
+        TickQueenCuts(n,now);
+        if(n.DrivesCombat || bossFxGuest.Count==0)return;
+        if(n!=bossFxNet || !CoopWorldScope.Matches(CurrentWorldScope,bossFxScope) || !CombatSourceOnThisFloor() ||
            !MayMergeNativeWorld(n) || me?._level is not {destroyed:false,fx:{} fx} l)
         { bossFxGuest.Clear();return; }
         foreach(var (key,row) in bossFxGuest.ToArray())
@@ -201,6 +217,9 @@ public partial class ModEntry
             if(MobSync.ApiTryGetMobBySyncId(p.Id) is not {destroyed:false,life:>0} boss || boss._level!=l ||
                !Bosses.IsBossMob(boss))continue;
             if(!BossFxUsesPosition(p.Kind) && !boss._isOnScreen())continue;
+#if TOGETHER_QA
+            int qaBefore=qaCirMap=="Bridge" ? fx.pool?.nalloc??-1 : -1;
+#endif
             playingAuthoritativeBossArt=true;
             try
             {
@@ -236,10 +255,6 @@ public partial class ModEntry
                         fx.shockwaveGroundSmoke(p.X,p.Y,p.Flags);break;
                     case BossFxKind.Nova:
                         fx.fireNova(p.X,p.Y,p.A);break;
-                    case BossFxKind.QueenCut when boss is Queen:
-                        fx.queenCutLine(new Hashlink.Virtuals.virtual_angle_centerX_centerY_isActive_
-                            {angle=p.A,centerX=p.X,centerY=p.Y,isActive=p.Flags==1});
-                        break;
                 }
             }
             finally {playingAuthoritativeBossArt=false;}
@@ -247,6 +262,9 @@ public partial class ModEntry
             // every render frame creates much brighter, longer-lived effects.
             // A real continuing effect emits subsequent pulses at source cadence.
             bossFxGuest.Remove(key);
+#if TOGETHER_QA
+            if(qaBefore>=0)QaBridgePulse(n,p,"replay",qaBefore,fx.pool?.nalloc??-1);
+#endif
         }
     }
 }

@@ -20,10 +20,10 @@ internal static partial class LobbySession
     {
         internal readonly Dictionary<string,ItemProgress> Rows=new(StringComparer.Ordinal);
         internal RoomResources? Progress,Carried;
+        internal nint Carrier;
     }
 
-    internal static bool IsRoomResourceId(string? id) =>
-        id is {Length:>0 and <=128} && id.All(c=>char.IsAsciiLetterOrDigit(c) || c is '_' or '-' or '.');
+    internal static bool IsRoomResourceId(string? id) => PersonalProfile.Resource(id);
 
     private static RoomResources? AdvertisedRoomResources(string world) =>
         _role==NetRole.Host && hostResources is {} p && p.World==world?p:null;
@@ -116,17 +116,24 @@ internal static partial class LobbySession
                 var projects=ArrayUtils.CreateDyn();
                 var permanent=ArrayUtils.CreateDyn();
                 var forge=new IntMap();
+                var updates=new List<(ItemProgress Row,RoomProject Data)>(res.Projects.Length);
                 foreach(var p in res.Projects.DistinctBy(r=>r.Id))
                 {
                     if(!view.Rows.TryGetValue(p.Id,out var row))
                         view.Rows[p.Id]=row=new ItemProgress(p.Id.AsHaxeString());
-                    row.investedCells=p.Cells;
-                    row.unlocked=p.Unlocked;
-                    row.isNew=p.New;
+                    updates.Add((row,p));
                     projects.array.pushDyn(row);
                 }
                 foreach(var id in res.Permanent.Distinct()) permanent.array.pushDyn(id.AsHaxeString());
                 foreach(var (tier,cells) in res.Forge) forge.set(tier,cells);
+                // Shared rows may still be bound to the open Collector panel.
+                // Finish constructing the entire revision before editing them.
+                foreach(var (row,p) in updates)
+                {
+                    row.investedCells=p.Cells;
+                    row.unlocked=p.Unlocked;
+                    row.isNew=p.New;
+                }
                 meta.itemProgress=(ArrayObj)projects.array;
                 meta.permanentItems=(ArrayObj)permanent.array;
                 meta.forgeInvestedCells=forge;
@@ -137,12 +144,14 @@ internal static partial class LobbySession
                 if(first) _log?.Information("[Together][RoomSave] Host projection seed={Seed} projects={Count} permanent={Runes}",
                     seed,res.Projects.Length,res.Permanent.Length);
             }
-            if(hero!=null && view.Carried!=res)
+            // A room User can survive a native Hero replacement during travel.
+            if(hero!=null && (view.Carried!=res || view.Carrier!=hero.HashlinkPointer))
             {
                 var blueprints=ArrayUtils.CreateDyn();
                 foreach(var id in res.Blueprints.Distinct()) blueprints.array.pushDyn(id.AsHaxeString());
                 hero.blueprints=(ArrayObj)blueprints.array;
                 if(user.mainGameData is {} game) game.blueprints=(ArrayObj)blueprints.array;
+                view.Carrier=hero.HashlinkPointer;
                 view.Carried=res;
                 changed=true;
             }

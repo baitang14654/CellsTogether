@@ -83,11 +83,6 @@ namespace DeadCellsMultiplayerMod
         private static NetNode? _lastHeroHeadSkinSyncNet;
         private static string? _lastHeroHeadSkinSyncPayload;
 
-        private static double? _remoteMobsHpMult;
-        private static double? _remoteBossesHpMult;
-        private static bool _origHpMultipliersSaved;
-        private static double _origMobsHpMult;
-        private static double _origBossesHpMult;
         private static bool _origBossRuneCaptured;
         private static User? _origBossRuneUser;
         private static int _origBossRuneSlot=-1;
@@ -109,10 +104,12 @@ namespace DeadCellsMultiplayerMod
         {
             public double Seed { get; init; }
             public long Seq { get; init; }
+            public long ReceiveOrder { get; init; }
         }
 
         private static readonly Dictionary<string, RemoteLevelSeedSync> _remoteLevelSeedsByLevelId = new(StringComparer.Ordinal);
-        private static readonly Dictionary<string, long> _lastReceivedLevelSeedSequenceByLevelId = new(StringComparer.Ordinal);
+        private static long _seedReceiveOrder;
+        private static readonly Dictionary<string, (long Seq, double Seed)> _lastReceivedLevelSeedSequenceByLevelId = new(StringComparer.Ordinal);
         private static readonly Dictionary<string, long> _lastAppliedLevelSeedSequenceByLevelId = new(StringComparer.Ordinal);
         private const int MaxRemoteLevelSeeds = 16;
         private static readonly object _serializerSyncLock = new();
@@ -166,6 +163,20 @@ namespace DeadCellsMultiplayerMod
         bool mode,
         LaunchMode gdata)
         {
+#if TOGETHER_QA
+            // The single-process reference needs only a fixed RNG input.
+            // Skip the mod's new-run coordination and call native newGame.
+            if (Environment.GetEnvironmentVariable("TOGETHER_SCENARIO")=="native-reference")
+            {
+                if (LobbySession.NetRef!=null || Environment.GetEnvironmentVariable("TOGETHER_QA")!="single" ||
+                    !int.TryParse(Environment.GetEnvironmentVariable("QA_SEED"),out int referenceSeed) ||
+                    referenceSeed!=(Environment.GetEnvironmentVariable("QA_MAPS")=="scroll"?434891:116568))
+                    throw new InvalidOperationException("invalid no-room reference");
+                orig(self, referenceSeed, isTwitch, isCustom, mode, gdata);
+                _log?.Information("[NativeRef] original User.newGame seed={Seed} net=None",referenceSeed);
+                return;
+            }
+#endif
             var sameRunRestart = TryPeekSameRunRestartSeed(out var restartSeed);
 
             // User.newGame is also used by a few vanilla in-run paths.  Two cases must never be
@@ -270,8 +281,27 @@ namespace DeadCellsMultiplayerMod
                 }
             }
 
-            var effectiveStreamEnabled = isCustom;
-            var effectiveCustomMode = mode;
+            try
+            {
+                // Seed selection, native item setup and the launch share one ticket.
+                // A failed setup must not leave it for the next room to consume.
+                StartSeededGame(orig,self,lvl,isTwitch,isCustom,mode,gdata,sameRunRestart,restartSeed);
+            }
+            finally
+            {
+                LobbySession.ClearAuthoritativePendingNewGameLaunch();
+                if (sameRunRestart)
+                    ClearSameRunRestart();
+            }
+
+        }
+
+        private static void StartSeededGame(Hook_User.orig_newGame orig, User self, int lvl,
+            Hashlink.Virtuals.virtual_baseLootLevel_biome_bonusTripleScrollAfterBC_cellBonus_dlc_doubleUps_eliteRoomChance_eliteWanderChance_flagsProps_group_icon_id_index_loreDescriptions_mapDepth_minGold_mobDensity_mobs_name_nextLevels_parallax_props_quarterUpsBC3_quarterUpsBC4_specificLoots_specificSubBiome_transitionTo_tripleUps_worldDepth_ level,
+            bool stream, bool custom, LaunchMode gdata, bool sameRunRestart, int restartSeed)
+        {
+            var effectiveStreamEnabled = stream;
+            var effectiveCustomMode = custom;
             var effectiveLaunch = gdata;
             if (gdata is LaunchMode.NewGame newGame)
             {
@@ -296,8 +326,8 @@ namespace DeadCellsMultiplayerMod
                 }
             }
 
-            isCustom = effectiveStreamEnabled;
-            mode = effectiveCustomMode;
+            stream = effectiveStreamEnabled;
+            custom = effectiveCustomMode;
             gdata = effectiveLaunch;
             System.Threading.Volatile.Write(ref s_inRunNewGameSeedCycle, 0);
 
@@ -512,15 +542,15 @@ namespace DeadCellsMultiplayerMod
                 int.TryParse(Environment.GetEnvironmentVariable("QA_SEED"),out int testSeed) && testSeed>0) Seed=testSeed;
 #endif
             lvl = Seed;
-            _isTwitch = isTwitch;
-            _isCustom = isCustom;
-            _mode = mode;
+            _isTwitch = level;
+            _isCustom = stream;
+            _mode = custom;
             _launch = gdata;
             if (net is {IsAlive:true,IsHost:false}) LobbySession.ApplyRoomResources(self,lvl);
             self.pickDeathItem();
             SendHeroSkin(self, net);
             SendHeroHeadSkin(self, net);
-            if (mode)
+            if (custom)
             {
                 // Custom Mode GameData ctor calls CustomGameData.checkIntegrity(user) which
                 // immediately touches user.itemMeta. Main.getGame loads User via Save.tryLoad,
@@ -533,23 +563,17 @@ namespace DeadCellsMultiplayerMod
                 }
             }
 
-            try
+            orig(self, lvl, level, stream, custom, gdata);
+#if TOGETHER_QA
+            _log?.Information("[HookQA] newGame seed={Seed} live={Live} host={Host}",
+                lvl,self.mainGameData?.gameSeed,net?.IsHost);
+#endif
+            if (net != null && !net.IsHost)
             {
-                orig(self, lvl, isTwitch, isCustom, mode, gdata);
-                if (net != null && !net.IsHost)
-                {
-                    LobbySession.ApplyRoomResources(self,lvl);
-                    ApplySavedGuestCosmetics(self);
-                    SendCurrentHeroCosmetics(self, net, force: false);
-                }
+                LobbySession.ApplyRoomResources(self,lvl);
+                ApplySavedGuestCosmetics(self);
+                SendCurrentHeroCosmetics(self, net, force: false);
             }
-            finally
-            {
-                LobbySession.ClearAuthoritativePendingNewGameLaunch();
-                if (sameRunRestart)
-                    ClearSameRunRestart();
-            }
-
         }
 
         private static bool ShouldGenerateFreshHostSeed(LaunchMode? launch)
@@ -648,7 +672,9 @@ namespace DeadCellsMultiplayerMod
             {
             }
 
-            return _isCustom;
+            // User.newGame #245 receives the stream flag before custom mode.
+            // Use the launch descriptor while both Game and Main are transitioning.
+            return _launch is LaunchMode.NewGame prior ? prior.Param0 : _mode;
         }
 
         internal static bool ResolveCurrentRunStreamEnabled()
@@ -773,11 +799,13 @@ namespace DeadCellsMultiplayerMod
                 ApplyRemoteBossRune(user, bossRune);
         }
 
-        public static void TriggerRemoteDeath()
+        internal static void TriggerRemoteDeath(NetNode session)
         {
             MainThreadPump.EnqueueCriticalMainThreadCoalesced("game:remote-death", () =>
             {
-                if (ModEntry.IsLocalPlayerDowned())
+                // A deferred action must not follow the player into the next room.
+                if (!ReferenceEquals(LobbySession.NetRef, session) || !ReferenceEquals(ModEntry._net, session) ||
+                    session.IsHost || !session.IsAlive || !LobbySession._inActualRun || ModEntry.IsLocalPlayerDowned())
                     return;
 
                 _suppressDeathBroadcast = true;
@@ -811,26 +839,21 @@ namespace DeadCellsMultiplayerMod
                 return;
 
             var parts = payload.Split('|');
-            if (parts.Length < 2)
+            if (parts.Length is not (2 or 3))
                 return;
 
             var levelId = parts[0];
-            if (string.IsNullOrWhiteSpace(levelId) || levelId.Length > 128)
+            if (string.IsNullOrWhiteSpace(levelId) || levelId.Length > 128 || levelId.Any(char.IsControl))
                 return;
 
             long sequence = 0;
-            string seedText;
-            if (parts.Length >= 3 &&
-                long.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedSequence))
-            {
-                sequence = parsedSequence;
-                seedText = parts[2];
-            }
-            else
-            {
-                // Legacy shape: levelId|seed. Protocol 19 peers always send a sequence.
-                seedText = parts[1];
-            }
+            // Legacy level|seed is only valid before a sequenced receipt.
+            // Never interpret a corrupt sequence field as the seed.
+            if (parts.Length == 3 &&
+                (!long.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out sequence) ||
+                 sequence <= 0))
+                return;
+            var seedText = parts[^1];
 
             if (!double.TryParse(seedText, NumberStyles.Float, CultureInfo.InvariantCulture, out var seed) ||
                 double.IsNaN(seed) || double.IsInfinity(seed))
@@ -842,25 +865,21 @@ namespace DeadCellsMultiplayerMod
                 {
                     if (_lastAppliedLevelSeedSequenceByLevelId.TryGetValue(levelId, out var appliedSeq) && sequence <= appliedSeq)
                         return;
-                    if (_lastReceivedLevelSeedSequenceByLevelId.TryGetValue(levelId, out var receivedSeq) && sequence <= receivedSeq)
+                    if (_lastReceivedLevelSeedSequenceByLevelId.TryGetValue(levelId, out var last) &&
+                        (sequence < last.Seq || sequence == last.Seq &&
+                          (last.Seed != seed || _remoteLevelSeedsByLevelId.ContainsKey(levelId))))
                         return;
-                    _lastReceivedLevelSeedSequenceByLevelId[levelId] = sequence;
+                    _lastReceivedLevelSeedSequenceByLevelId[levelId] = (sequence, seed);
                 }
 
-                _remoteLevelSeedsByLevelId[levelId] = new RemoteLevelSeedSync { Seed = seed, Seq = sequence };
+                else if (_lastReceivedLevelSeedSequenceByLevelId.ContainsKey(levelId) ||
+                         _lastAppliedLevelSeedSequenceByLevelId.ContainsKey(levelId))
+                    return;
+
+                _remoteLevelSeedsByLevelId[levelId] = new RemoteLevelSeedSync
+                    { Seed = seed, Seq = sequence, ReceiveOrder = ++_seedReceiveOrder };
                 while (_remoteLevelSeedsByLevelId.Count > MaxRemoteLevelSeeds)
-                {
-                    var oldest = default(string);
-                    foreach (var key in _remoteLevelSeedsByLevelId.Keys)
-                    {
-                        oldest = key;
-                        break;
-                    }
-
-                    if (oldest == null)
-                        break;
-                    _remoteLevelSeedsByLevelId.Remove(oldest);
-                }
+                    _remoteLevelSeedsByLevelId.Remove(_remoteLevelSeedsByLevelId.MinBy(pair => pair.Value.ReceiveOrder).Key);
 
                 Monitor.PulseAll(_levelSeedLock);
             }
@@ -1385,47 +1404,6 @@ namespace DeadCellsMultiplayerMod
             SendHeroHeadSkin(user, net);
         }
 
-        public static void SaveOrigHpMultipliers()
-        {
-            if (_origHpMultipliersSaved)
-                return;
-            _origMobsHpMult = MultiplayerSettingsStorage.MobsHpMultiplier;
-            _origBossesHpMult = MultiplayerSettingsStorage.BossesHpMultiplier;
-            _origHpMultipliersSaved = true;
-        }
-
-        public static void RestoreOrigHpMultipliers()
-        {
-            if (!_origHpMultipliersSaved)
-                return;
-            MultiplayerSettingsStorage.MobsHpMultiplier = _origMobsHpMult;
-            MultiplayerSettingsStorage.BossesHpMultiplier = _origBossesHpMult;
-            _remoteMobsHpMult = null;
-            _remoteBossesHpMult = null;
-            _origHpMultipliersSaved = false;
-        }
-
-        public static void ReceiveHpMultipliers(string payload)
-        {
-            if (string.IsNullOrWhiteSpace(payload))
-                return;
-
-            var parts = payload.Split('|');
-            if (parts.Length < 2)
-                return;
-
-            if (!double.TryParse(parts[0], NumberStyles.Float, CultureInfo.InvariantCulture, out var mobsMult))
-                return;
-            if (!double.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out var bossesMult))
-                return;
-
-            SaveOrigHpMultipliers();
-            _remoteMobsHpMult = mobsMult;
-            _remoteBossesHpMult = bossesMult;
-            MultiplayerSettingsStorage.MobsHpMultiplier = mobsMult;
-            MultiplayerSettingsStorage.BossesHpMultiplier = bossesMult;
-        }
-
         public static void ReceiveHeroSkin(string skin)
         {
             
@@ -1672,11 +1650,10 @@ namespace DeadCellsMultiplayerMod
             if (hud == null)
                 return;
 
-            // Re-showing is harmless and makes the vanilla HUD re-evaluate visibility after the
-            // boss-cell selector closes. The reflection pass below only touches members whose names
-            // explicitly identify the boss-rune/cell display, avoiding a full HUD teardown/rebuild.
-            try { dc.pr.Game.Class.ME?.hud?.show(null); } catch { }
-
+            // A guest can enter pause or dialogue during the three-second
+            // boss-cell refresh. HUD.show cancels the game's hide tween and
+            // restores the entire combat HUD over the pause menu. Only update
+            // the rune display here. Its owning screen restores visibility.
             var visited = new HashSet<object>(ReferenceEqualityComparer.Instance);
             RefreshBossRuneHudObject(hud, bossRune, depth: 0, visited);
         }

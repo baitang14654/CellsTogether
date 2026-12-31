@@ -331,6 +331,7 @@ namespace DeadCellsMultiplayerMod
 
             try
             {
+                if (!SideDoorPlan.TryBuild(sync.Nodes, sync.ZLinkId, out var doors, out reason))return false;
                 var localNodesByUid = CaptureExistingRoomNodesByUid(target);
 
                 target.nodes = new StringMap();
@@ -338,8 +339,6 @@ namespace DeadCellsMultiplayerMod
                 target.zLinkId = sync.ZLinkId;
 
                 var byUid = new Dictionary<string, RoomNode>(StringComparer.Ordinal);
-                var syncByUid = new Dictionary<string, LevelGraphNodeSync>(StringComparer.Ordinal);
-                var orderedNodes = new List<RoomNode>(sync.Nodes.Count);
 
                 for (int i = 0; i < sync.Nodes.Count; i++)
                 {
@@ -360,7 +359,6 @@ namespace DeadCellsMultiplayerMod
                     node.childPriority = src.ChildPriority;
                     node.x = src.X;
                     node.y = src.Y;
-                    node.spawnDistance = src.SpawnDistance;
                     node.fillerWeight = src.FillerWeight;
                     node.exitLevel = string.IsNullOrWhiteSpace(src.ExitLevel) ? null : src.ExitLevel.AsHaxeString();
                     node.exitName = string.IsNullOrWhiteSpace(src.ExitName) ? null : src.ExitName.AsHaxeString();
@@ -418,9 +416,7 @@ namespace DeadCellsMultiplayerMod
                         }
                     }
 
-                    orderedNodes.Add(node);
                     byUid[src.Uid] = node;
-                    syncByUid[src.Uid] = src;
                 }
 
                 var earlyAll = ArrayUtils.CreateDyn();
@@ -455,51 +451,20 @@ namespace DeadCellsMultiplayerMod
                         node.set_parent(null);
                 }
 
-                for (int i = 0; i < sync.Nodes.Count; i++)
+                // Parent pointers are already installed. addZChild would allocate fresh ids
+                // and miss the second entrance to a passage (PurpleGarden and Castle).
+                foreach (var edge in doors.Edges)
                 {
-                    var src = sync.Nodes[i];
-                    if (src == null || string.IsNullOrWhiteSpace(src.Uid))
-                        continue;
-
-                    if (!byUid.TryGetValue(src.Uid, out var node))
-                        continue;
-
-                    if (!src.IsZRoot || string.IsNullOrWhiteSpace(src.ParentUid))
-                        continue;
-                    if (!byUid.TryGetValue(src.ParentUid, out var parent))
-                        continue;
-
-                    ZDoorContentClue? clue = null;
-                    string? parentDoorId = null;
-                    string? childDoorId = null;
-                    if (syncByUid.TryGetValue(src.ParentUid, out var parentSrc))
+                    var link = new virtual_contentClue_dest_doorId_id_
                     {
-                        if (TryFindZLinkSync(parentSrc.ZLinks, src.Uid, out var parentToChild))
-                        {
-                            parentDoorId = parentToChild.DoorId;
-                            if (parentToChild.ContentClue.HasValue)
-                                clue = CreateZDoorContentClueFromIndex(parentToChild.ContentClue.Value);
-                        }
-                    }
-                    if (TryFindZLinkSync(src.ZLinks, src.ParentUid, out var childToParent))
-                        childDoorId = childToParent.DoorId;
-
-                    try
-                    {
-                        parent.addZChild(node, clue);
-                    }
-                    catch
-                    {
-                        // If native rebuild fails, leave local z-links and continue; reason will surface later in apply/debug logs.
-                    }
-
-                    if (parentDoorId != null)
-                        TrySetZLinkDoorId(parent, node, parentDoorId);
-                    if (childDoorId != null)
-                        TrySetZLinkDoorId(node, parent, childDoorId);
+                        id = edge.Id,
+                        dest = byUid[edge.To],
+                        doorId = edge.DoorId?.AsHaxeString(),
+                        contentClue = edge.Clue is int clue ? CreateZDoorContentClueFromIndex(clue) : null
+                    };
+                    byUid[edge.From].zLinks.pushDyn(link);
                 }
-
-                target.zLinkId = sync.ZLinkId;
+                target.zLinkId = doors.NextId;
 
                 // Rebuild child arrays in host order. Parent pointers are already set above.
                 for (int i = 0; i < sync.Nodes.Count; i++)
@@ -510,6 +475,9 @@ namespace DeadCellsMultiplayerMod
                     if (!byUid.TryGetValue(src.Uid, out var node))
                         continue;
 
+                    // set_parent (#31706 PC40–46) rewrites spawnDistance.
+                    // Side doors and optional rooms can carry explicit offsets.
+                    node.spawnDistance = src.SpawnDistance;
                     node.children = BuildRoomNodeArrayByUid(src.ChildrenUids, byUid);
                     node.zChildren = BuildRoomNodeArrayByUid(src.ZChildrenUids, byUid);
                 }
@@ -703,53 +671,6 @@ namespace DeadCellsMultiplayerMod
             catch
             {
                 return null;
-            }
-        }
-
-        private static bool TryFindZLinkSync(List<LevelGraphZLinkSync>? zLinks, string? destUid, out LevelGraphZLinkSync result)
-        {
-            result = null!;
-            if (zLinks == null || string.IsNullOrWhiteSpace(destUid))
-                return false;
-
-            for (int i = 0; i < zLinks.Count; i++)
-            {
-                var item = zLinks[i];
-                if (item == null || string.IsNullOrWhiteSpace(item.DestUid))
-                    continue;
-                if (!string.Equals(item.DestUid, destUid, StringComparison.Ordinal))
-                    continue;
-                result = item;
-                return true;
-            }
-
-            return false;
-        }
-
-        private static void TrySetZLinkDoorId(RoomNode from, RoomNode dest, string doorId)
-        {
-            if (from == null || dest == null)
-                return;
-
-            try
-            {
-                var zLinks = from.zLinks;
-                if (zLinks == null)
-                    return;
-
-                for (int i = 0; i < zLinks.length; i++)
-                {
-                    var link = zLinks.getDyn(i) as virtual_contentClue_dest_doorId_id_;
-                    if (link == null)
-                        continue;
-                    if (!ReferenceEquals(link.dest, dest))
-                        continue;
-                    link.doorId = doorId.AsHaxeString();
-                    return;
-                }
-            }
-            catch
-            {
             }
         }
 

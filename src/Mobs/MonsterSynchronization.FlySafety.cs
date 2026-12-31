@@ -21,7 +21,7 @@ public partial class MobsSynchronization
         // not been set up. Keep every existing cooldown and reconstruct only its
         // native index, or use the same native class when no instance exists.
         if(self.cd==null)self.cd=new Cooldown(level.game?.hero?.cd?.baseFps??60,null);
-        if(self.cd.cdList==null)self.cd.cdList=new dc.hl.types.ArrayObj();
+        if(self.cd.cdList==null)self.cd.cdList=(dc.hl.types.ArrayObj)ModCore.Utilities.ArrayUtils.CreateDyn().array;
         if(self.cd.fastCheck==null)
         {
             var index=new IntMap();
@@ -37,7 +37,7 @@ public partial class MobsSynchronization
     {
         // Entity.applyAttackResult itself can read cooldowns, before Fly.onDamage.
         if(FlyCoopSafetyActive() && self is Fly fly && !EnsureNativeFlyCooldown(fly))return;
-        orig(self,attack);
+        SampleMobAttack(orig,self,attack);
     }
 
     private static void Hook_Fly_onDamage(Hook_Fly.orig_onDamage orig,Fly self,AttackData attack)

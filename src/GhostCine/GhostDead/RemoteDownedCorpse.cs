@@ -34,7 +34,29 @@ namespace DeadCellsMultiplayerMod
         private string? _headAnimTarget;
         private string? _interactionLabelText;
         private LightTip? _interactionLightTip;
+        private bool HasVisibleInteraction =>
+            _corpse is { destroyed: false } && _interactionLightTip is { destroyed: false, visible: true } &&
+            ModEntry.SameNativeProxy(_corpse.lightTip, _interactionLightTip);
+
+        internal bool DisplaysInteraction(string label) =>
+            HasVisibleInteraction && string.Equals(label,_interactionLabelText,StringComparison.Ordinal);
+#if TOGETHER_QA
+        internal string? QaInteraction => HasVisibleInteraction ? _interactionLabelText : null;
+        internal bool QaFallbackPointer => _corpsePointer is { destroyed:false };
+        internal LightTip? QaRescueLight => _interactionLightTip;
+        internal HeroDeadCorpse? QaLandedCorpse => _groundedPoseApplied ? _corpse : null;
+        internal bool QaHiddenGhost => !_ghost.visible && !_ghost._targetable;
+#endif
         private Pointer? _corpsePointer;
+        private bool _rescuePlateVisible;
+
+        internal void SetRescuePlateVisible(bool shown)
+        {
+            if (_rescuePlateVisible == shown) return;
+            _rescuePlateVisible = shown;
+            // Keep the native pointer as fallback when the verified plate goes away.
+            if (shown) ClearCorpsePointer();
+        }
         private const int CorpseMarkerColor = 0xED6a1F;
         private const int PointerFxSuppressionKey = 188743680;
         private const double CorpseInitialDropPx = 48.0;
@@ -97,12 +119,17 @@ namespace DeadCellsMultiplayerMod
             ApplyTargetToHomunculus();
         }
 
-        public void SetInteractionLabel(string? text)
+        internal RescueBinding InteractionBinding { get; private set; }
+
+        public void SetInteractionLabel(string? text)=>SetInteractionLabel(text,default);
+
+        internal void SetInteractionLabel(string? text,RescueBinding binding)
         {
             var normalized = string.IsNullOrWhiteSpace(text) ? null : text.Trim();
-            if (string.Equals(_interactionLabelText, normalized, StringComparison.Ordinal))
+            if (InteractionBinding == binding && string.Equals(_interactionLabelText, normalized, StringComparison.Ordinal) &&
+                (normalized == null || HasVisibleInteraction))
                 return;
-
+            InteractionBinding=binding;
             _interactionLabelText = normalized;
             ApplyInteractionLabel();
         }
@@ -616,7 +643,7 @@ namespace DeadCellsMultiplayerMod
             {
             }
 
-            try { dc.pr.Game.Class.ME?.hud?.show(null); } catch { }
+            DeadBase.TryKeepHudVisibleWhenAllowed();
             _cineSuppressed = true;
         }
 
@@ -628,10 +655,9 @@ namespace DeadCellsMultiplayerMod
 
             try
             {
-                if (_previousCine != null && !_previousCine.destroyed)
-                    game.curCine = _previousCine;
-                else if (ReferenceEquals(game.curCine, this))
-                    game.curCine = null;
+                // As in GameCinematic.onDispose (#4382), a later owner wins.
+                if (ReferenceEquals(game.curCine, this))
+                    game.curCine = _previousCine is { destroyed: false } ? _previousCine : null;
             }
             catch
             {
@@ -647,7 +673,8 @@ namespace DeadCellsMultiplayerMod
         private void EnsureCorpsePointer()
         {
             var corpse = _corpse;
-            if (corpse == null || corpse.destroyed)
+            if (corpse == null || corpse.destroyed || _rescuePlateVisible || _interactionLightTip != null ||
+                ModEntry.IsLocalPlayerDowned() && ModEntry.IsSpectatingRemoteCamera())
             {
                 ClearCorpsePointer();
                 return;
@@ -720,8 +747,13 @@ namespace DeadCellsMultiplayerMod
                 if (tip == null)
                     return;
 
-                tip.addActivate(_interactionLabelText.AsHaxeString(), null, null);
+                // addActivate always renders action 6, including a remapped key or gamepad icon.
+                // #925/926 hide and reuse the corpse's own LightTip. clear()
+                // retains its distance, whose native default is zero (#4553).
+                tip.distance = InteractionBinding.Focus.HasValue ? 28 : 0;
+                tip.addText(InteractionBinding.Label(_interactionLabelText).AsHaxeString(),null);
                 _interactionLightTip = tip;
+                ClearCorpsePointer();
             }
             catch
             {
@@ -748,12 +780,18 @@ namespace DeadCellsMultiplayerMod
 
             try
             {
-                var viewport = hero._level?.viewport;
+                var level = hero._level;
+                if (ModEntry.NativeSceneOwnsCamera(level?.game)) return;
+                var viewport = level?.viewport;
                 if (viewport == null)
                     return;
 
-                if (!ReferenceEquals(viewport.tracked, hero))
-                    viewport.track(hero, immediate);
+                // A teammate's corpse can outlive the local player's
+                // camera switch or even their own fall. Keep the selected
+                // living target through creation, updates and disposal.
+                var focus = ModEntry.ResolvePreferredCameraTarget(hero) ?? hero;
+                if (!ModEntry.SameNativeProxy(viewport.tracked, focus))
+                    viewport.track(focus, immediate);
             }
             catch
             {
@@ -772,7 +810,9 @@ namespace DeadCellsMultiplayerMod
 
         private void CaptureTemplateHeroVisibility()
         {
-            if (_hadTemplateHeroVisibleState || _templateHero == null)
+            // A later death can arrive while our own hero is hidden. Never
+            // save that temporary state and apply it after both revives.
+            if (_hadTemplateHeroVisibleState || _templateHero == null || ModEntry.IsLocalPlayerDowned())
                 return;
 
             try { _templateHeroWasVisible = _templateHero.visible; }
@@ -800,6 +840,11 @@ namespace DeadCellsMultiplayerMod
             if (ModEntry.IsLocalPlayerDowned())
                 return;
 
+            if (!_hadTemplateHeroVisibleState)
+            {
+                if (!_templateHero.visible) return;
+                CaptureTemplateHeroVisibility();
+            }
             try { _templateHero.visible = true; } catch { }
             SetTemplateHeroHeadVisible(true);
         }

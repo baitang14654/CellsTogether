@@ -14,6 +14,33 @@ public sealed partial class NetNode
     internal long NativeWorldRecipeHighWater=>Interlocked.Read(ref _nextNativeWorldRecipeSerial);
     internal long NextNativeWorldRecipeSerial()=>Interlocked.Increment(ref _nextNativeWorldRecipeSerial);
 
+    // An identity-only token. A pending main-thread restart must not retain
+    // its entire connection after the room closes.
+    internal sealed class RestartAttempt(int seed,long floor)
+    {
+        internal int Seed {get;} = seed;
+        internal long Floor {get;} = floor;
+    }
+
+    private readonly object restartGate=new();
+    private volatile RestartAttempt? restart;
+    internal bool OwnsRestart(RestartAttempt attempt)=>ReferenceEquals(restart,attempt);
+
+    internal RestartAttempt? PrepareRestart(int seed,long floor)
+    {
+        if(IsHost || seed<=0 || floor<=0)return null;
+        lock(restartGate)
+        {
+            if(!IsCurrentNetworkSession())return null;
+            if(restart is {} active && floor<=active.Floor)
+                return floor==active.Floor && seed==active.Seed ? active : null;
+            var pending=new RestartAttempt(seed,floor);
+            restart=pending;
+            GameDataSync.ResetRestartPackets(this);
+            return pending;
+        }
+    }
+
     internal NativeWorldRecipe? GetNativeWorldRecipe(string room,int run,string map,long after=0)
     {
         lock(_nativeWorldRecipeGate)
@@ -111,14 +138,27 @@ public sealed partial class NetNode
         try
         {
             using var doc=JsonDocument.Parse(json);
-            if(!doc.RootElement.TryGetProperty("Seq",out var expected) || !expected.TryGetInt64(out graph) || graph<=0)return false;
-            graphDigest=NativeWorldRecipe.Digest(json);
+            var root=doc.RootElement;
+            if(root.ValueKind!=JsonValueKind.Object ||
+               !root.TryGetProperty("LevelId",out var id) || id.ValueKind!=JsonValueKind.String ||
+               !id.ValueEquals(map) || !root.TryGetProperty("Seq",out var expected) ||
+               expected.ValueKind!=JsonValueKind.Number || !expected.TryGetInt64(out long seq) || seq<=0)
+                return false;
             lock(_nativeWorldRecipeGate)
             {
-                if(_nativeRecipeGraphHistory.Count>=30 && !_nativeRecipeGraphHistory.ContainsKey((map,graph)))
-                    _nativeRecipeGraphHistory.Remove(_nativeRecipeGraphHistory.Keys.MinBy(k=>k.Graph));
-                _nativeRecipeGraphHistory[(map,graph)]=json;
+                if(_nativeRecipeGraphHistory.TryGetValue((map,seq),out var known))
+                {
+                    if(!string.Equals(json,known,StringComparison.Ordinal))return false;
+                }
+                else
+                {
+                    if(_nativeRecipeGraphHistory.Count>=30)
+                        _nativeRecipeGraphHistory.Remove(_nativeRecipeGraphHistory.Keys.MinBy(k=>k.Graph));
+                    _nativeRecipeGraphHistory[(map,seq)]=json;
+                }
             }
+            graph=seq;
+            graphDigest=NativeWorldRecipe.Digest(json);
             return true;
         }
         catch(JsonException){return false;}
@@ -139,19 +179,6 @@ public sealed partial class NetNode
         var idx=seed.LastIndexOf('|');
         if(idx<0 || !double.TryParse(seed.AsSpan(idx+1),NumberStyles.Float,CultureInfo.InvariantCulture,out preGraphRand) ||
             !double.IsFinite(preGraphRand)) return false;
-        try
-        {
-            using var doc=JsonDocument.Parse(json);
-            if(!doc.RootElement.TryGetProperty("Seq",out var expected) || !expected.TryGetInt64(out graph) || graph<=0)return false;
-            graphDigest=NativeWorldRecipe.Digest(json);
-            lock(_nativeWorldRecipeGate)
-            {
-                if(_nativeRecipeGraphHistory.Count>=30 && !_nativeRecipeGraphHistory.ContainsKey((map,graph)))
-                    _nativeRecipeGraphHistory.Remove(_nativeRecipeGraphHistory.Keys.MinBy(k=>k.Graph));
-                _nativeRecipeGraphHistory[(map,graph)]=json;
-            }
-            return true;
-        }
-        catch(JsonException){return false;}
+        return RegisterRestoredRecipeGraph(map,json,out graph,out graphDigest);
     }
 }

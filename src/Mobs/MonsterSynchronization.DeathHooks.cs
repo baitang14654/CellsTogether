@@ -31,6 +31,8 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
     {
         private static bool HandleClientBossTryToPreventDeath(Func<bool> orig, Mob? self)
         {
+            if (self != null && replayingDefeat is {} allowed && IsSameNativeEntity(allowed,self))
+                return orig();
             if (self != null && IsClient(LobbySession.NetRef) && IsSyncMob(self))
             {
                 var isAuthoritative = System.Threading.Volatile.Read(ref authoritativeClientMobDieDepth) > 0 ||
@@ -54,7 +56,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                 }
             }
 
-            return orig();
+            return ReportNativeDefeat(self,orig);
         }
 
         private static void Hook_Mob_onDie(Hook_Mob.orig_onDie orig, Mob self)
@@ -62,9 +64,10 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             var lifecycleGeneration = 0;
             var lifecycleNetId = -1;
             var authoritativeClientDeath = false;
-            if (self != null && IsClient(LobbySession.NetRef) &&
+            var subject = self == null ? null : ClientDeathSubject(self);
+            if (subject != null && IsClient(LobbySession.NetRef) &&
                 System.Threading.Volatile.Read(ref authoritativeClientMobDieDepth) > 0 &&
-                TryGetMobSyncId(self, out lifecycleNetId) &&
+                TryGetMobSyncId(subject, out lifecycleNetId) &&
                 TryGetCurrentLevelIdentityToken(out lifecycleGeneration))
             {
                 lock (Sync)
@@ -119,7 +122,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
 
                 if (dieNet != null &&
                     dieNet.IsAlive &&
-                    dieNet.IsHost &&
+                    dieNet.DrivesCombat &&
                     TryGetMobSyncId(self, out dieSyncId))
                 {
                     shouldSendDie = true;
@@ -130,13 +133,19 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             }
 
             var curseOwner = residentDeathOwner>0 ? residentDeathOwner :
-                shouldSendDie && dieNet!=null && IsMobHostileToPlayers(self) ? remoteHitter.GetValueOrDefault(dieSyncId,1) : 0;
+                shouldSendDie && dieNet!=null && IsMobHostileToPlayers(self) ? remoteHitter.GetValueOrDefault(dieSyncId,dieNet.id) : 0;
             #if TOGETHER_QA
             Log.Information("[QA6] death id={Id} owner={Owner} send={Send}",dieSyncId,curseOwner,shouldSendDie);
 #endif
+            var origin=shouldSendDie && !isBossDeathCandidate ? FloorOrigin(self,dieNet) : null;
             var priorDeath = deathOwner;
             deathOwner = isClient || authoritativeClientDeath
-                ? (self!=null && clientDeathKiller.TryGetValue(self,out var mine) && mine.Value>0?mine.Value:-1) : curseOwner;
+                ? (subject!=null && clientDeathKiller.TryGetValue(subject,out var mine) && mine.Value>0?mine.Value:-1) : curseOwner;
+#if TOGETHER_QA
+            if (authoritativeClientDeath && !ReferenceEquals(subject, self))
+                Log.Information("[HookQA] death alias mob={Mob} owner={Owner} at={At}",
+                    lifecycleNetId, deathOwner, Environment.TickCount64);
+#endif
             var previousNotificationMob=clientKillNotificationMob;
             var previouslyNotified=clientKillNotified;
             if(authoritativeClientDeath)
@@ -144,6 +153,10 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                 clientKillNotificationMob=self;
                 clientKillNotified=false;
             }
+            // Some native onDie handlers detach the actor before returning.
+            var defeatLevel=isBossDeathCandidate ? self?._level : null;
+            var gates=self is {elite:true} && (shouldSendDie || authoritativeClientDeath || residentDeathOwner>0)
+                ? ModEntry.Instance?.CaptureEliteGates(self) : null;
             // Keep the native death/kill callback chain intact. Do not explicitly call
             // notifyHeroOfDeath as well: onDie already drives the normal player credit.
             try { orig(self); }
@@ -152,12 +165,13 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                 deathOwner = priorDeath;
                 clientKillNotificationMob=previousNotificationMob;
                 clientKillNotified=previouslyNotified;
-                if(authoritativeClientDeath && self!=null)clientDeathKiller.Remove(self);
+                if(authoritativeClientDeath && subject!=null)clientDeathKiller.Remove(subject);
             }
 
             if (self == null)
                 return;
 
+            if(gates is {} witness && (self.destroyed || self.life<=0))ModEntry.Instance?.ConfirmEliteGates(witness);
             ClearSuppressedClientBossDie(self);
 
             if (authoritativeClientDeath)
@@ -167,7 +181,17 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                 if (!stillAlive)
                 {
                     lock (Sync)
+                    {
                         s_clientMobLifecycle.MarkDead(lifecycleGeneration, lifecycleNetId);
+                        // Normal alias cleanup deliberately leaves a live canonical
+                        // binding alone. Only retire this exact confirmed recipient,
+                        // never a replacement installed during the native callback.
+                        if (subject != null && !ReferenceEquals(subject, self) &&
+                            lifecycleGeneration == s_levelIdentityToken &&
+                            IdToMob.TryGetValue(lifecycleNetId, out var mapped) && ReferenceEquals(mapped, subject) &&
+                            MobToId.TryGetValue(subject, out var reverse) && reverse == lifecycleNetId)
+                            RemoveTrackedMobLocked(subject, "on_die");
+                    }
                 }
             }
 
@@ -206,6 +230,8 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                     }
 
                     // Authoritative death: one reliable MOBDIE path (no dual MOBEVENT|die).
+                    if(origin is {} site && (self.destroyed || self.life<=0))
+                        ModEntry.Instance?.RecordFloorHealth(dieNet,ModEntry.CurrentNativeWorld(currentLevel),site,0);
                     dieNet.SendMobDie(dieSyncId, dieX, dieY, identityToken, dieType,curseOwner);
                     remoteHitter.Remove(dieSyncId);
                     Tools.GameTrace.Event("mob", "host sent MOBDIE syncId={SyncId} x={X:F0} y={Y:F0} gen={Gen} type={Type}", dieSyncId, dieX, dieY, identityToken, dieType);
@@ -215,6 +241,16 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             lock (Sync)
             {
                 RemoveTrackedMobLocked(self, "on_die");
+#if TOGETHER_QA
+                if(shouldSendDie || authoritativeClientDeath)
+                {
+                    int retired=authoritativeClientDeath?lifecycleNetId:dieSyncId;
+                    Log.Information("[HookQA] retire mob={Mob} client={Client} detached={Detached} fence={Fence} at={At}",
+                        retired,authoritativeClientDeath,!IdToMob.ContainsKey(retired) && !MobToId.ContainsKey(self),
+                        authoritativeClientDeath && s_clientMobLifecycle.IsDead(lifecycleGeneration,retired),
+                        Environment.TickCount64);
+                }
+#endif
             }
 
             if (isBossDeathCandidate)
@@ -222,7 +258,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                 var destroyedOrDead = false;
                 try { destroyedOrDead = self.destroyed || self.life <= 0; } catch { destroyedOrDead = true; }
                 if (destroyedOrDead)
-                    ModEntry.Instance?.OnBossDefeatedPostCleanup(self, isClient || authoritativeClientDeath);
+                    ModEntry.Instance?.OnBossDefeatedPostCleanup(self, isClient || authoritativeClientDeath, defeatLevel, authoritativeClientDeath);
             }
         }
 

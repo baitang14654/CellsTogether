@@ -21,8 +21,15 @@ namespace DeadCellsMultiplayerMod
         /// Shared label renderer for all ghost entities. Labels are keyed by entity,
         /// so one instance serves every GhostHero.
         /// </summary>
-        private static readonly IGhostRenderer _labelManager =
+        private static readonly GhostLabelManager _labelManager =
             new GhostLabelManager(new DisplayScaleProvider());
+
+        internal static ReadOnlySpan<PlayerLabelBounds> LabelBounds => _labelManager.Occupied;
+        internal static void ClearLabels()=>_labelManager.Clear();
+
+#if TOGETHER_QA
+        internal static dc.ui.Text? QaName(dc.Entity actor) => _labelManager.QaName(actor);
+#endif
 
         private readonly Hero _me;
         private static ILogger? _log;
@@ -48,10 +55,12 @@ namespace DeadCellsMultiplayerMod
         }
 
 
-        public GhostKing CreateGhostKing(Level level, string? label = null)
-        {
+        public GhostKing CreateGhostKing(Level level, string? label = null) =>
+            CreateGhostKing(level,label,null);
 
-            king = new GhostKing(level, (int)-1000, (int)-1000);
+        internal GhostKing CreateGhostKing(Level level,string? label,string? body)
+        {
+            king = new GhostKing(level, -1000, -1000) { RemoteSkinId=body };
             king.init();
             king.set_level(level);
             king.set_team(level.teamHero);
@@ -71,11 +80,6 @@ namespace DeadCellsMultiplayerMod
             bool sics = false;
             king.enableAllPhysics(Ref<bool>.From(ref sics));
             king.visible = true;
-            var miniMap = ModEntry.miniMap;
-            if (miniMap != null && _me._level == king._level)
-            {
-                miniMap.track(king, 14888237, "minimapHero".AsHaxeString(), null, true, null, null, null);
-            }
             if (!string.IsNullOrWhiteSpace(label))
                 SetLabel(king, label);
             king.spr._animManager.play("idle".AsHaxeString(), null, null).loop(null);

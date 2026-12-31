@@ -17,13 +17,20 @@ internal sealed class PersonalAssembly
         pieces=[];
     }
 
+    // Size is a multiple of a Base64 quartet. Reject a malformed page
+    // before it can advance serial and evict an in-flight valid snapshot.
+    internal static bool ValidPage(int index,int count,string? data)
+    {
+        if(count is <1 or >Limit || index<0 || index>=count || data is not {Length:>0 and <=Size})return false;
+        if(data=="-")return count==1;
+        if(index<count-1 && (data.Length!=Size || data.Contains('=')))return false;
+        return !data.AsSpan().ContainsAny(" \t\r\n") && System.Buffers.Text.Base64.IsValid(data.AsSpan());
+    }
+
     internal bool Read(long attempt,long version,int index,int count,string data,out string all)
     {
         all="";
-        if(attempt<=0 || version<=0 || version<serial || count is <1 or >Limit ||
-           index<0 || index>=count || data.Length is <1 or >Size ||
-           (index<count-1 && data.Length!=Size) ||
-           !data.All(c=>char.IsAsciiLetterOrDigit(c) || c is '+' or '/' or '=' || c=='-' && count==1 && data.Length==1))
+        if(attempt<=0 || version<=0 || version<serial || !ValidPage(index,count,data))
             return false;
         if(version!=serial)
         {

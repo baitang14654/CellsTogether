@@ -22,12 +22,15 @@ public partial class InteractionSync
     {
         var door = self.door;
         bool wasLocked = door is { destroyed:false, locked:true };
-        var key=wasLocked && !_applyingRemoteDoorEvents && hero==ModEntry.me &&
+        var key=wasLocked && !_applyingRemoteDoorEvents && ModEntry.SameNativeProxy(hero,ModEntry.me) &&
             LobbySession.NetRef is {IsAlive:true,IsHost:false} ? door?.keyKind : null;
         int before=key==null ? -1 : hero.inventory?.countItemKind(key) ?? -1;
         orig(self, hero, flag);
+#if TOGETHER_QA
+        ModEntry.Instance?.ObserveKeyButton(door,hero,wasLocked,before);
+#endif
         if (wasLocked && door is { destroyed:false, locked:false, _closed:false } &&
-            hero == ModEntry.me && door._level == hero._level)
+            ModEntry.SameNativeProxy(hero,ModEntry.me) && ModEntry.SameNativeProxy(door._level,hero._level))
         {
             // The original button removes exactly one Inventory item only on success.
             // Announce that native debit before the player can leave the interaction.
@@ -167,7 +170,8 @@ public partial class InteractionSync
     {
         // Triggered doors are host-scripted; their exact native state is synchronized separately
         // with map scope and marker identity rather than inferred from a local swing/lock flag.
-        if (_applyingRemoteDoorEvents)
+        // Timed doors consult the local run clock at activation (#25223).
+        if (_applyingRemoteDoorEvents || self is dc.en.inter.door.TimedDoor)
             return;
         var net = LobbySession.NetRef;
         if (!IsNetReadyForSend(net))
@@ -175,9 +179,13 @@ public partial class InteractionSync
         // Keep a host's terminal break event even when the native entity was
         // destroyed before the next host-room door snapshot could enumerate it.
         if(self is dc.en.inter.door.TriggeredDoor &&
-           (net?.IsHost!=true || action!="die" && !(action=="damage" && IsDoorBroken(self)))) return;
+           (net?.DrivesCombat!=true || action!="die" && !(action=="damage" && IsDoorBroken(self)))) return;
         try
         {
+            // Deferred close/kick callbacks may finish after the local hero has
+            // moved. Never label an old door with the new level's world scope.
+            if (ModEntry.me?._level is {} current && !ModEntry.SameNativeProxy(self._level,current))
+                return;
             var (x, y) = GetDoorStableAnchor(self);
             var broken = action == "die" || SafeRead(() => self.broken, false);
             net!.SendInterDoor(net.id, x, y, action, broken, GetCurrentInteractionLevelId());
@@ -295,7 +303,7 @@ public partial class InteractionSync
     private void BroadcastAuthoritativeDoorStates(NetNode net)
     {
         var level = ModEntry.me?._level;
-        if (level == null || !net.IsHost || !IsNetReadyForSend(net))
+        if (level == null || !net.DrivesCombat || !IsNetReadyForSend(net))
             return;
 
         var now = System.Environment.TickCount64;
@@ -313,7 +321,8 @@ public partial class InteractionSync
         for (var i = 0; i < cache.Doors.Count; i++)
         {
             var door = cache.Doors[i];
-            if (door == null || door is dc.en.inter.door.TriggeredDoor && !IsDoorBroken(door))
+            if (door == null || door is dc.en.inter.door.TimedDoor || !ModEntry.SameNativeProxy(door._level,level) ||
+                door is dc.en.inter.door.TriggeredDoor && !IsDoorBroken(door))
                 continue;
 
             var state = GetAuthoritativeDoorState(door);
@@ -369,7 +378,7 @@ public partial class InteractionSync
         if (isBankDebtDoor && localBankDebt > 0)
             return true;
 
-        // All other world doors (LockedDoor/Key doors, CardLockedDoor, MariaDoor, MoneyDoor, TimedDoor, TriggeredDoor,
+        // All other world doors (LockedDoor/Key doors, CardLockedDoor, MariaDoor, MoneyDoor, TriggeredDoor,
         // ATDoor, BasicDoor) MUST unlock and open when a teammate unlocks/opens them.
         return false;
     }
@@ -413,7 +422,7 @@ public partial class InteractionSync
                     for (int i = 0; i < entities.length; i++)
                     {
                         if (entities.getDyn(i) is dc.en.inter.door.LockedDoorButton btn &&
-                            !btn.destroyed && btn.door == lockedDoor)
+                            !btn.destroyed && ModEntry.SameNativeProxy(btn.door,lockedDoor))
                         {
                             try { btn.set_targetable(false); } catch { }
                             try { minimap?.stopTracking(btn); } catch { }
@@ -497,8 +506,8 @@ public partial class InteractionSync
                         continue;
 
                     var door = FindDoorByPos(level, ev.X, ev.Y);
-                    if (door == null || door is dc.en.inter.door.TriggeredDoor &&
-                        (ev.UserId!=1 || ev.Action is not ("die" or "state_broken") && !(ev.Action=="damage" && ev.Broken)))
+                    if (door == null || door is dc.en.inter.door.TimedDoor || door is dc.en.inter.door.TriggeredDoor &&
+                        (ev.UserId!=(LobbySession.NetRef?.LocalSeat?.Owner??1) || ev.Action is not ("die" or "state_broken") && !(ev.Action=="damage" && ev.Broken)))
                         continue;
 
                     try
@@ -568,68 +577,10 @@ public partial class InteractionSync
         }
     }
 
-    private Door? FindDoorByPos(Level level, double x, double y)
-    {
-        var byAnchor = FindDoorByStableAnchor(level, x, y);
-        if (byAnchor != null)
-            return byAnchor;
-
-        // Doors can be attached or proxy-wrapped after the early level cache is created. Refresh
-        // once on a miss so elevator cache changes cannot leave button doors permanently invisible
-        // to the interaction synchronizer.
-        RebuildInteractionCache(level);
-        byAnchor = FindDoorByStableAnchor(level, x, y);
-        if (byAnchor != null)
-            return byAnchor;
-
-        var byPos = FindInteractByPos<Door>(level, x, y, DoorPosTolerance);
-        if (byPos != null)
-            return byPos;
-        return FindNearestDoor(level, x, y);
-    }
-
-    private Door? FindDoorByStableAnchor(Level level, double x, double y)
-    {
-        var candidates = GetInteractionCandidates<Door>(level);
-        if (candidates == null || candidates.Count == 0)
-            return null;
-
-        Door? nearest = null;
-        var nearestSq = DoorPosTolerance * DoorPosTolerance * 4.0;
-        for (var i = 0; i < candidates.Count; i++)
-        {
-            var door = candidates[i];
-            if (door == null)
-                continue;
-
-            try
-            {
-                if (door._level != level || SafeRead(() => door.destroyed, true))
-                    continue;
-                var anchor = GetDoorStableAnchor(door);
-                var dx = anchor.X - x;
-                var dy = anchor.Y - y;
-                var distanceSq = dx * dx + dy * dy;
-                if (distanceSq < nearestSq)
-                {
-                    nearestSq = distanceSq;
-                    nearest = door;
-                }
-            }
-            catch
-            {
-                // Keep searching other doors.
-            }
-        }
-
-        return nearest;
-    }
-
-    private static Door? FindNearestDoor(Level level, double x, double y) =>
-        FindNearestByPos<Door>(level, x, y, DoorPosTolerance * DoorPosTolerance * 4);
-
-
-
+    private Door? FindDoorByPos(Level level, double x, double y) =>
+        FindClosestInteraction<Door>(level, x, y, DoorPosTolerance * 2,
+            refreshOnMiss: true, anchor: GetDoorStableAnchor) ??
+        FindClosestInteraction<Door>(level, x, y, DoorPosTolerance * 2);
 
     private void CheckAndCloseDoorsWhenNoOneNearby()
     {

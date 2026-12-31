@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
-using System.Text;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
@@ -178,8 +177,7 @@ public sealed partial class NetNode
                     string? cachedHeroHeadSkin;
                     string? cachedCoopId;
                     bool cachedHasContinueSave;
-                    double? cachedMobsHpMult;
-                    double? cachedBossesHpMult;
+                    RoomHealth? cachedRules;
                     lock (_hostCacheSync)
                     {
                         cachedBossRune = _cachedHostBossRune;
@@ -204,8 +202,7 @@ public sealed partial class NetNode
                         cachedHeroHeadSkin = _cachedHostHeroHeadSkin;
                         cachedCoopId = _cachedHostCoopId;
                         cachedHasContinueSave = _cachedHostHasContinueSave;
-                        cachedMobsHpMult = _cachedHostMobsHpMult;
-                        cachedBossesHpMult = _cachedHostBossesHpMult;
+                        cachedRules = _cachedHostRules;
                     }
 
                     if (cachedSerializerSeq.HasValue && cachedSerializerUid.HasValue)
@@ -259,8 +256,8 @@ public sealed partial class NetNode
                     if (!string.IsNullOrWhiteSpace(cachedHeroHeadSkin))
                         await SendLineToClientSafe(connection, BuildTaggedLine("HEAD", 1, cachedHeroHeadSkin)).ConfigureAwait(false);
 
-                    if (cachedMobsHpMult.HasValue && cachedBossesHpMult.HasValue)
-                        await SendLineToClientSafe(connection, $"HPMULT|{cachedMobsHpMult.Value.ToString(CultureInfo.InvariantCulture)}|{cachedBossesHpMult.Value.ToString(CultureInfo.InvariantCulture)}\n").ConfigureAwait(false);
+                    if (cachedRules is {} rules)
+                        await SendLineToClientSafe(connection, $"HPMULT|{rules.Payload}\n").ConfigureAwait(false);
 
                     if (!string.IsNullOrWhiteSpace(cachedRunReadyPayload))
                         await SendLineToClientSafe(connection, $"{RunLaunchWireCodec.ReadyTag}|{cachedRunReadyPayload}\n").ConfigureAwait(false);
@@ -283,7 +280,7 @@ public sealed partial class NetNode
 
     private async Task RecvLoop(NetworkStream stream, CancellationToken ct, int? senderId, ClientConnection? sender)
     {
-        using var recvCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        using var recvCts = CancellationTokenSource.CreateLinkedTokenSource(ct, sender?.Lifetime ?? default);
         var recvCt = recvCts.Token;
         var incomingLines = Channel.CreateBounded<string>(new BoundedChannelOptions(PendingNetworkLineLimit)
         {
@@ -296,11 +293,18 @@ public sealed partial class NetNode
         try
         {
             var readTask = ReadIncomingLinesLoop(stream, incomingLines.Writer, senderId, recvCt);
-            var processTask = ProcessIncomingLinesLoop(incomingLines.Reader, senderId, sender, recvCts, recvCt);
+            var processTask = ProcessIncomingLinesLoop(incomingLines.Reader, stream, senderId, sender, recvCts, recvCt);
             var handshakeTask = sender == null
                 ? Task.CompletedTask
                 : EnforceTcpHandshakeTimeoutAsync(sender, recvCts, recvCt);
-            await Task.WhenAll(readTask, processTask, handshakeTask).ConfigureAwait(false);
+            // EOF before HELLO must free the slot immediately, even with a
+            // stalled game thread. Cancel the handshake watchdog on EOF.
+            try { await Task.WhenAll(readTask, processTask).ConfigureAwait(false); }
+            finally
+            {
+                recvCts.Cancel();
+                await handshakeTask.ConfigureAwait(false);
+            }
         }
         catch (OperationCanceledException) when (recvCt.IsCancellationRequested) { }
         catch (ObjectDisposedException) { }
@@ -325,32 +329,60 @@ public sealed partial class NetNode
     private async Task ReadIncomingLinesLoop(NetworkStream stream, ChannelWriter<string> writer, int? senderId, CancellationToken ct)
     {
         var buf = new byte[4096];
-        var sb = new StringBuilder();
+        var frames = new TcpLines(MaxProtocolLineChars);
+#if TOGETHER_QA
+        using var delayed=RelayLabDelay.Open(stream,ct);
+        int loss=int.TryParse(Environment.GetEnvironmentVariable("RELAY_QA_LOSS"),out var pct)?Math.Clamp(pct,0,85):0;
+        var lossRandom=new Random(40633+(senderId??0)*3461+(Environment.GetEnvironmentVariable("TOGETHER_QA_INSTANCE") switch
+            {"guest"=>2,"guest3"=>3,"guest4"=>4,_=>1}));
+        int realtime=0,dropped=0;
+        var traffic=new RelayTrafficSample(senderId??0);
+#endif
 
         try
         {
             while (!ct.IsCancellationRequested)
             {
-                int n = await stream.ReadAsync(buf.AsMemory(0, buf.Length), ct).ConfigureAwait(false);
+                int n;
+#if TOGETHER_QA
+                if(delayed!=null)n=await delayed.Read(buf,ct).ConfigureAwait(false);
+                else
+#endif
+                n = await stream.ReadAsync(buf.AsMemory(0, buf.Length), ct).ConfigureAwait(false);
                 if (n <= 0)
                     break;
 
-                sb.Append(Encoding.UTF8.GetString(buf, 0, n));
-                if (sb.Length > MaxProtocolLineChars)
-                    throw new InvalidDataException($"Incoming protocol line exceeded {MaxProtocolLineChars} characters.");
-
-                while (TryReadBufferedLine(sb, out var line))
+                int offset=0;
+                while (offset<n && frames.Read(buf.AsSpan(0,n),ref offset,out var line))
                 {
                     if (line.Length == 0)
                         continue;
 
+#if TOGETHER_QA
+                    traffic.Observe(line);
+                    // Fault injection ends at the test boundary. Select whole messages
+                    // exactly as the Steam sender would (including the final newline).
+                    if(loss>0 && ResolveSteamSendType(line+"\n")==Steamworks.EP2PSend.k_EP2PSendUnreliable)
+                    {
+                        realtime++;
+                        bool skip=lossRandom.Next(100)<loss;
+                        if(skip)dropped++;
+                        if(realtime==1 || realtime%500==0)
+                            _log.Information("[RelayQA] Realtime from={Source} loss={Pct}% dropped={Dropped}/{Total}",senderId,loss,dropped,realtime);
+                        if(skip)continue;
+                    }
+#endif
                     // Resolve fast-path lines here rather than after the ordered channel. Mob
                     // traffic needs no game thread, and a control line waiting on a full
                     // main-thread queue would otherwise head-of-line block every movement
                     // snapshot behind it — and then the socket read itself.
+#if TOGETHER_QA
+                    QaInspectHandoffTcp(stream,senderId,line);
+#endif
                     if (TryHandleFastPathLine(line, senderId))
                         continue;
 
+                    if(!ct.IsCancellationRequested)ObserveClosingDeath(senderId??0,line,stream,null);
                     await writer.WriteAsync(line, ct).ConfigureAwait(false);
                 }
             }
@@ -363,12 +395,17 @@ public sealed partial class NetNode
         }
         finally
         {
+#if TOGETHER_QA
+            if(loss>0 && realtime>0)
+                _log.Information("[RelayQA] Final realtime from={Source} loss={Pct}% dropped={Dropped}/{Total}",senderId,loss,dropped,realtime);
+#endif
             writer.TryComplete();
         }
     }
 
     private async Task ProcessIncomingLinesLoop(
         ChannelReader<string> reader,
+        NetworkStream stream,
         int? senderId,
         ClientConnection? sender,
         CancellationTokenSource recvCts,
@@ -384,8 +421,20 @@ public sealed partial class NetNode
 
                     await MainThreadPump.EnqueueNetworkMainThreadAsync(() =>
                     {
-                        if (!IsCurrentNetworkSession())
-                            return;
+                        // Enqueue completes before the frame executes. A new
+                        // player can already occupy this number in the same room.
+#if TOGETHER_QA
+                        if (ct.IsCancellationRequested && ReferenceEquals(lineCopy,QaHandoffTcp))
+                            Volatile.Write(ref qaHandoffCancelled,1);
+#endif
+                        if (ct.IsCancellationRequested || !IsCurrentNetworkSession()) return;
+                        if (sender != null)
+                        {
+                            lock (_clientsLock)
+                                if (!_clients.TryGetValue(sender.AssignedId, out var live) ||
+                                    !ReferenceEquals(live, sender) || sender.Lifetime.IsCancellationRequested) return;
+                        }
+                        else if (!ReferenceEquals(stream, _stream)) return;
 
                         try
                         {
@@ -403,6 +452,10 @@ public sealed partial class NetNode
                             _log.Warning("[NetNode] HandleLine(main-thread) failed: {msg}", ex.Message);
                         }
                     }, ct).ConfigureAwait(false);
+#if TOGETHER_QA
+                    if (ReferenceEquals(lineCopy,QaHandoffTcp))Volatile.Write(ref qaHandoffPosted,1);
+                    QaAidPostedToPump(senderId,lineCopy);
+#endif
                 }
             }
         }
@@ -434,33 +487,33 @@ public sealed partial class NetNode
 
     private void CleanupHostClient(ClientConnection sender)
     {
-        var wasConnected = sender.HandshakeComplete;
-        bool hasClients;
-        lock (_clientsLock)
+        bool wasConnected;
+        // TryTakeNextUnusedClientId takes this same gate. Once a vacancy
+        // is public, an immediate replacement must wait for the old receive
+        // queues instead of seeing a full room or inheriting the old state.
+        lock (_usedClientIds)
         {
-            // A delayed close callback must never evict the next occupant of this slot.
-            if (!_clients.TryGetValue(sender.AssignedId,out var live) || !ReferenceEquals(live,sender)) return;
-            EndCombatPlayerLease(sender.AssignedId);
-            _clients.Remove(sender.AssignedId);
-            _connectedClientCount = CountCompletedHostClientsLocked();
-            hasClients = _connectedClientCount > 0;
-        }
-
-        sender.Dispose();
-
-        lock (_sync)
-        {
-            RemovePendingPeerStateLocked(sender.AssignedId);
-            _hasRemote = hasClients;
-        }
-
-        if (sender.AssignedId >= 2)
-        {
-            lock (_usedClientIds)
+            lock (_clientsLock)
             {
-                _usedClientIds.Remove(sender.AssignedId);
+                // A delayed close callback must never evict the next occupant of this slot.
+                if (!_clients.TryGetValue(sender.AssignedId,out var live) || !ReferenceEquals(live,sender)) return;
+                wasConnected = sender.HandshakeComplete;
+                EndCombatPlayerLease(sender.AssignedId);
+                _clients.Remove(sender.AssignedId);
+                roomContent.Leave(sender.AssignedId);
+                _connectedClientCount = CountCompletedHostClientsLocked();
             }
+            // Keep the client registry and receive buffer locks disjoint.
+            lock (_sync)
+            {
+                RemovePendingPeerStateLocked(sender.AssignedId);
+                _hasRemote = Volatile.Read(ref _connectedClientCount) > 0;
+            }
+            _usedClientIds.Remove(sender.AssignedId);
         }
+
+        // The old stream and cancellation source belong to this object, not the id.
+        sender.Dispose();
 
         if (wasConnected)
         {
@@ -473,7 +526,7 @@ public sealed partial class NetNode
             {
                 MainThreadPump.EnqueueCriticalMainThreadCoalesced("net:remote-disconnected", () =>
                 {
-                    if (IsCurrentNetworkSession())
+                    if (IsCurrentNetworkSession() && Volatile.Read(ref _connectedClientCount) == 0)
                         LobbySession.NotifyRemoteDisconnected(_role);
                 });
             }
@@ -493,7 +546,7 @@ public sealed partial class NetNode
 
     private Task SendLineToClientSafe(ClientConnection client, string line)
     {
-        return SendLineToStreamSafe(client.Stream, client.SendLock, line);
+        return SendLineToStreamSafe(client.Stream, client.SendLock, line, client);
     }
 
     private async Task SendKnownUsersToClientSafe(ClientConnection connection)

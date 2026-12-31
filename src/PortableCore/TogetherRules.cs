@@ -44,8 +44,9 @@ internal static class TogetherRules
     public static int PersonalSeed(int itemId,int player) =>
         unchecked((itemId * 1664525 + player * 1013904223) & int.MaxValue);
 
-    public static bool Scroll(string kind) => kind is "AllUp" or "AnyUp" or "BTUp" or "BSUp" or "TSUp" or
-        "TwitchAnyUp" or "TwitchBTUp" or "TwitchBSUp" or "TwitchTSUp";
+    // Streamer variants invoke the native external vote rather than a
+    // TierSelect. Fragments, curses and Boss Rush have their own rules.
+    public static bool Scroll(string kind) => kind=="AllUp" || DeferredScrollBook.Eligible(kind);
 
     // First four bits match older room traversal cache files.
     internal static readonly string[] RoomRuneIds=["LadderKey","TeleportKey","WallJumpKey","BreakableGroundKey",
@@ -133,48 +134,12 @@ internal static class TogetherRules
         string.Equals(kind, "KingsSpear", StringComparison.OrdinalIgnoreCase) ||
         string.Equals(kind, "SymmetricalLance", StringComparison.OrdinalIgnoreCase);
 
-    /// <summary>
-    /// Computes the next client in-game timer value from the host's authoritative gameTimeS.
-    /// Large drifts or boundary events (level load, continue, teleport) snap directly; small
-    /// drifts converge smoothly without HUD jitter.
-    /// </summary>
-    public static bool ResolveSyncedGameTime(
-        double localTimeS,
-        double hostTimeS,
-        bool forceSnap,
-        out double nextTimeS,
-        out double deltaS)
+    // A paused menu must not suspend another player's active map. A stale
+    // or unknown roster always lets the simulation advance.
+    internal static bool PauseOnlyMap(bool menu,bool inScene,bool ready,int local,int members,int menus,int down)
     {
-        nextTimeS = localTimeS;
-        deltaS = 0.0;
-        if (!double.IsFinite(hostTimeS) || hostTimeS < 0.0)
-            return false;
-        if (!double.IsFinite(localTimeS) || localTimeS < 0.0)
-        {
-            nextTimeS = hostTimeS;
-            deltaS = 0.0;
-            return true;
-        }
-
-        var diff = hostTimeS - localTimeS;
-        var absDiff = Math.Abs(diff);
-        if (forceSnap || absDiff >= 0.75)
-        {
-            if (absDiff < 0.001)
-                return false;
-            nextTimeS = hostTimeS;
-            deltaS = nextTimeS - localTimeS;
-            return true;
-        }
-
-        if (absDiff >= 0.15)
-        {
-            nextTimeS = localTimeS + diff * 0.5;
-            deltaS = nextTimeS - localTimeS;
-            return true;
-        }
-
-        return false;
+        if(!menu || inScene || !ready || local is <1 or >4 || (members & (1<<local))==0)return false;
+        return (members & ~((1<<local)|menus|down))==0;
     }
 
     /// <summary>
@@ -244,35 +209,6 @@ internal static class TogetherRules
     public static double BossLandingY(double feetY) =>
         feetY >= 24 && Math.Abs(feetY - Math.Round(feetY / 24.0) * 24.0) < 0.051
             ? feetY - 6.0 : feetY;
-
-    /// <summary>
-    /// Decides whether a guest on a boss level should be pulled into the host's active boss arena.
-    /// </summary>
-    public static bool ShouldPullGuestIntoBossArena(
-        string? hostBossLevelId,
-        string? guestLevelId,
-        bool isBossLevel,
-        bool guestAlreadyEnteredArena,
-        double guestX,
-        double guestY,
-        double entryX,
-        double entryY)
-    {
-        if (!isBossLevel || guestAlreadyEnteredArena)
-            return false;
-        if (string.IsNullOrWhiteSpace(hostBossLevelId) || string.IsNullOrWhiteSpace(guestLevelId))
-            return false;
-        if (!string.Equals(hostBossLevelId.Trim(), guestLevelId.Trim(), StringComparison.OrdinalIgnoreCase))
-            return false;
-        if (!double.IsFinite(entryX) || !double.IsFinite(entryY) || entryX <= 0 || entryY <= 0)
-            return false;
-        if (!double.IsFinite(guestX) || !double.IsFinite(guestY))
-            return true;
-
-        var dx = guestX - entryX;
-        var dy = guestY - entryY;
-        return dx * dx + dy * dy > 110.0 * 110.0;
-    }
 
     /// <summary>
     /// Decides whether client-side Mob.tryToPreventDeath should bypass vanilla's anonymous death

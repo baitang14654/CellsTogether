@@ -22,14 +22,24 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             if (!IsIncomingMobIdentityReady())
                 return;
 
+#if TOGETHER_QA
+            QaDelayAfterBurst();
+#endif
             // Bind NetIds from the host spawn table before applying state/move/die packets.
             ConsumeIncomingMobRegistry(net);
             ConsumeIncomingMobDies(net);
-            ConsumeIncomingHostMobStates(net);
-            ConsumeIncomingHostMobMoves(net);
-            AdvanceDormantReplicaPlacement();
-            ConsumeIncomingHostMobAttacks(net);
+            var snapshot=ConsumeIncomingHostMobStates(net);
+            try
+            {
+                ConsumeIncomingHostMobMoves(net);
+                AdvanceDormantReplicaPlacement();
+                ConsumeIncomingHostMobAttacks(net,snapshot);
+            }
+            finally{snapshot?.Apply();}
+            RetrySummonRegistry(net);
             RetryPendingClientBossAttacks();
+            FlushFlyingHardyDeaths(net);
+            FlushFlyingHardyZeros(net);
             ConsumeIncomingMobHits(net);
             ProcessClientKillOwnerTimeouts();
 

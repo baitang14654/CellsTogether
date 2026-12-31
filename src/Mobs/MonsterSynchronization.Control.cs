@@ -1,4 +1,3 @@
-using System.Globalization;
 using dc.en;
 using Serilog;
 
@@ -15,7 +14,7 @@ public partial class MobsSynchronization
     private static void ReportGuestControl(Mob m,int effect,double seconds)
     {
         if(suppressClientAffectDirtyDepth!=0 || suppressMobHitSendDepth!=0 || !TimedControl.Valid(effect,seconds) ||
-           LobbySession.NetRef is not {IsHost:false,IsAlive:true} n || !ModEntry.MayMergeNativeWorld(n) ||
+           LobbySession.NetRef is not {DrivesCombat:false,IsAlive:true} n || !ModEntry.MayMergeNativeWorld(n) ||
            !MultiplayerSettingsStorage.EnableMobsSync || m.destroyed || m.life<=0 || !SameNativeMobLevel(m._level,currentLevel) ||
            !IsMobHostileToPlayers(m) || !m.hasAffect(effect) || IsSyncQuiescedForTransition() ||
            !TryGetMobSyncId(m,out int id) || id<=0 || ModEntry.me is not {} hero ||
@@ -27,21 +26,18 @@ public partial class MobsSynchronization
         long now=Environment.TickCount64;
         if(last.Effect==effect && last.Seconds==seconds && now-last.At<50)return;
         last.Effect=effect;last.Seconds=seconds;last.At=now;
-        n.SendTogether(FormattableString.Invariant($"mobControl|{w.Generation}|{w.Layout:x16}|{++guestControlSequence}|{id}|{effect}|{seconds:R}|{GetWorldX(m):R}|{GetWorldY(m):R}"));
+        n.SendTogether(MobIntent.Control(w,++guestControlSequence,id,effect,seconds,GetWorldX(m),GetWorldY(m)));
     }
 
     private static bool ReceiveGuestControl(NetNode n,int sender,string[] p)
     {
-        if(!n.IsHost || p.Length!=9 || !MultiplayerSettingsStorage.EnableMobsSync ||
-           !int.TryParse(p[1],out int gen) || !ulong.TryParse(p[2],NumberStyles.HexNumber,CultureInfo.InvariantCulture,out ulong layout) ||
-           !long.TryParse(p[3],out var seq) || seq<=0 || !int.TryParse(p[4],out int id) || id<=0 ||
-           !int.TryParse(p[5],out int effect) || !double.TryParse(p[6],CultureInfo.InvariantCulture,out double sec) ||
-           !TimedControl.Valid(effect,sec) || !double.TryParse(p[7],CultureInfo.InvariantCulture,out double x) ||
-           !double.TryParse(p[8],CultureInfo.InvariantCulture,out double y) || ModEntry.Instance is not {} mod ||
+        if(!MultiplayerSettingsStorage.EnableMobsSync || !MobIntent.Read(p,n.DrivesCombat,sender,true,out var cmd) ||
+           ModEntry.Instance is not {} mod ||
            !mod.TryGetHostResidentCombatBranch(n,sender,out var level,out var w,out int px,out int py,requireReady:false,allowActive:true) ||
-           w.Generation!=gen || w.Layout!=layout)return true;
-        var lease=n.CombatPlayerLease(sender);
-        if(lease<=0 || controlSerials.TryGetValue(sender,out var last) && last.Lease==lease && last.Sequence>=seq)return true;
+           !cmd.Matches(w))return true;
+        long lease=n.MobLease(sender);
+        if(!cmd.NewControl(lease,controlSerials.GetValueOrDefault(sender)))return true;
+        var (gen,_,id,x,y,seq,effect,sec)=cmd;
         var active=SameNativeMobLevel(level,currentLevel);
         Mob? m=null;
         double ox=0,oy=0;

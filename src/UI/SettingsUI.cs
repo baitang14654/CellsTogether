@@ -195,7 +195,38 @@ public class SettingsUI :
         if (self == null || widgetParent == null)
             return;
 
+        AddSectionLabel(self, widgetParent, "队友互动");
+
+        double volumeStep=.05,minimum=0,maximum=1;
+        bool percent=true,raw=false;
+        self.addSliderWidget("队友音效音量".AsHaxeString(),
+            new HlAction<double>(v=>MultiplayerSettingsStorage.PartyVolume=v),
+            MultiplayerSettingsStorage.PartyVolume, Ref<double>.From(ref volumeStep),widgetParent,
+            Ref<bool>.From(ref percent),Ref<bool>.From(ref raw), Ref<double>.From(ref minimum),
+            Ref<double>.From(ref maximum),null,Ref<int>.Null);
+        bool corner=MultiplayerSettingsStorage.ShowPartyMap;
+        self.addToggleWidget("显示角落小地图".AsHaxeString(),
+            "仅影响自己。显示已探索地形和同图队友。暂停菜单可切换，全屏地图仍可使用。".AsHaxeString(),
+            new HlFunc<bool>(()=>MultiplayerSettingsStorage.ShowPartyMap=!MultiplayerSettingsStorage.ShowPartyMap),
+            Ref<bool>.From(ref corner),widgetParent);
+        bool hold=MultiplayerSettingsStorage.HoldTeamScrolls;
+        self.addToggleWidget("队友拾取的卷轴自动暂缓".AsHaxeString(),
+            "仅影响自己。按 Esc 在「待领卷轴」中选择属性。".AsHaxeString(),
+            new HlFunc<bool>(()=>MultiplayerSettingsStorage.HoldTeamScrolls=!MultiplayerSettingsStorage.HoldTeamScrolls),
+            Ref<bool>.From(ref hold),widgetParent);
+
         AddSectionLabel(self, widgetParent, "Mobs settings");
+
+        bool free = MultiplayerSettingsStorage.FreeRoutes;
+        self.addToggleWidget(
+            "自由分队（房主开局前设置）".AsHaxeString(), null,
+            new HlFunc<bool>(() =>
+            {
+                if (!LobbySession._inActualRun)
+                    MultiplayerSettingsStorage.FreeRoutes = !MultiplayerSettingsStorage.FreeRoutes;
+                return MultiplayerSettingsStorage.FreeRoutes;
+            }),
+            Ref<bool>.From(ref free), widgetParent);
 
         bool enabledNow = MultiplayerSettingsStorage.EnableMobsSync;
         self.addToggleWidget(
@@ -204,46 +235,6 @@ public class SettingsUI :
             new HlFunc<bool>(ToggleMobsSyncSetting),
             Ref<bool>.From(ref enabledNow),
             widgetParent);
-
-        double mobsHpValue = MultiplayerSettingsStorage.MobsHpMultiplier;
-        double mobsHpStep = 0.10;
-        bool mobsHpPercentDisplay = false;
-        bool mobsHpRawDisplay = true;
-        double mobsHpMin = 0.25;
-        double mobsHpMax = 8.00;
-
-        self.addSliderWidget(
-            LobbySession.Localize("Mobs HP multiplier").AsHaxeString(),
-            new HlAction<double>(OnMobsHpSliderChanged),
-            mobsHpValue,
-            Ref<double>.From(ref mobsHpStep),
-            widgetParent,
-            Ref<bool>.From(ref mobsHpPercentDisplay),
-            Ref<bool>.From(ref mobsHpRawDisplay),
-            Ref<double>.From(ref mobsHpMin),
-            Ref<double>.From(ref mobsHpMax),
-            null,
-            Ref<int>.Null);
-
-        double bossesHpValue = MultiplayerSettingsStorage.BossesHpMultiplier;
-        double bossesHpStep = 0.10;
-        bool bossesHpPercentDisplay = false;
-        bool bossesHpRawDisplay = true;
-        double bossesHpMin = 0.25;
-        double bossesHpMax = 8.00;
-
-        self.addSliderWidget(
-            LobbySession.Localize("Bosses HP multiplier").AsHaxeString(),
-            new HlAction<double>(OnBossesHpSliderChanged),
-            bossesHpValue,
-            Ref<double>.From(ref bossesHpStep),
-            widgetParent,
-            Ref<bool>.From(ref bossesHpPercentDisplay),
-            Ref<bool>.From(ref bossesHpRawDisplay),
-            Ref<double>.From(ref bossesHpMin),
-            Ref<double>.From(ref bossesHpMax),
-            null,
-            Ref<int>.Null);
 
         bool verticalSyncNow = MultiplayerSettingsStorage.SyncVerticalPosition;
         self.addToggleWidget(
@@ -548,15 +539,4 @@ public class SettingsUI :
         return enabled;
     }
 
-    private static void OnMobsHpSliderChanged(double value)
-    {
-        MultiplayerSettingsStorage.MobsHpMultiplier = value;
-        ModEntry._net?.SendHpMultipliers();
-    }
-
-    private static void OnBossesHpSliderChanged(double value)
-    {
-        MultiplayerSettingsStorage.BossesHpMultiplier = value;
-        ModEntry._net?.SendHpMultipliers();
-    }
 }

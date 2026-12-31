@@ -303,15 +303,14 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                 // against the last sent value: if the draw that granted interest is lost and the
                 // visibility state never changes again, the host relevance gate stays closed
                 // forever and the mob freezes for this client (states/moves stop streaming). 
-                // Re-assert interest on a slow cadence so a lost draw self-heals.
-                if (!current.IsOutOfGame)
+                // A lost off-screen transition can also keep a stale subscription
+                // active. Refresh idle records less frequently than visible ones.
+                var period = ClientDrawHeartbeatIntervalFrames * (current.IsOutOfGame ? 3 : 1);
+                clientDrawHeartbeatFrameBySyncId.TryGetValue(syncId, out var lastBeatFrame);
+                if (frame < lastBeatFrame || frame - lastBeatFrame >= period)
                 {
-                    clientDrawHeartbeatFrameBySyncId.TryGetValue(syncId, out var lastBeatFrame);
-                    if (frame - lastBeatFrame >= ClientDrawHeartbeatIntervalFrames)
-                    {
-                        clientDrawHeartbeatFrameBySyncId[syncId] = frame;
-                        EnqueueClientMobDirtyLocked(syncId, ClientMobDirtyFlags.ForceDraw);
-                    }
+                    clientDrawHeartbeatFrameBySyncId[syncId] = frame;
+                    EnqueueClientMobDirtyLocked(syncId, ClientMobDirtyFlags.ForceDraw);
                 }
             }
         }
@@ -326,17 +325,6 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             {
                 QueueHostMobDirty(mob, HostMobDirtyFlags.State | HostMobDirtyFlags.ForceState);
 
-                // The MOBREG broadcast is a burst that only refills when the level identity token
-                // changes, so once the post-rebuild bootstrap is spent the client is never told
-                // about anything spawned afterwards — burrowing Worms, summons, malaise waves,
-                // elite replacements. The host allocates a NetId, the client never learns it, and
-                // every hit on that mob fails as missing_sync_id. Re-arm the broadcast here so a
-                // runtime registration reaches the client.
-                //
-                // MOBREG is idempotent (the client skips ids it has already bound), so re-sending
-                // the whole registry is safe; FlushHostMobRegistry's interval gate keeps a burst of
-                // spawns from turning into a packet per mob.
-                MarkHostMobRegistryDirtyForRuntimeSpawn();
                 return;
             }
 
@@ -467,7 +455,6 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             s_batchSnapshotsScratch.Clear();
             s_moveSnapshotsScratch.Clear();
             var stateBytes = GetWireLineBaseBytes("MOBSTATE|");
-            var moveBytes = GetWireLineBaseBytes("MOBMOVE|");
 
             // Process only the entries that existed when this frame's flush began. A move that is
             // not due yet is intentionally re-queued for a later frame. The old unbounded while
@@ -502,27 +489,8 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                     continue;
                 }
 
-                // Move-only update: apply per-tier rate limiting (skip if animation changed)
-                if (string.IsNullOrEmpty(moveSnapshot.AnimPayload) && !IsHostMobMoveDue(mob, syncId))
-                {
-                    lock (Sync)
-                    {
-                        EnqueueHostMobDirtyLocked(syncId, flags);
-                    }
-                    continue;
-                }
-
-                var moveEntryBytes = EstimateMobMoveWireBytes(moveSnapshot, s_moveSnapshotsScratch.Count);
-                if (s_moveSnapshotsScratch.Count > 0 && moveBytes + moveEntryBytes > MobWirePacketByteBudget)
-                {
-                    TrySendHostMovesBatchAsync(net, s_moveSnapshotsScratch);
-                    s_moveSnapshotsScratch.Clear();
-                    moveBytes = GetWireLineBaseBytes("MOBMOVE|");
-                }
-
                 RecordHostMobSendFrame(syncId);
                 s_moveSnapshotsScratch.Add(moveSnapshot);
-                moveBytes += moveEntryBytes;
             }
 
             if (s_batchSnapshotsScratch.Count > 0)
@@ -567,9 +535,9 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             }
         }
 
-        private static bool IsHostMobMoveDue(Mob mob, int syncId)
+        private static bool IsHostMobMoveDue(Mob mob, int syncId, HostMobSyncPriority priority)
         {
-            var interval = GetHostMobMoveInterval(mob);
+            var interval = GetHostMobMoveInterval(priority);
             if (interval <= 0)
                 return true;
 
@@ -578,7 +546,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                 if (hostLastSendFrameBySyncId.TryGetValue(syncId, out var lastFrame))
                 {
                     var frame = GetCurrentFrame(mob);
-                    return frame - lastFrame >= interval;
+                    return frame < lastFrame || frame - lastFrame >= interval;
                 }
 
                 return true;
@@ -593,12 +561,8 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             }
         }
 
-        private static double GetHostMobMoveInterval(Mob mob)
+        private static double GetHostMobMoveInterval(HostMobSyncPriority priority)
         {
-            if (mob == null)
-                return 1.0;
-
-            var priority = GetHostMobSyncPriority(mob);
             return priority switch
             {
                 HostMobSyncPriority.Active => 1.0,
@@ -656,6 +620,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             var sendBoss = false;
             var sendActive = false;
             var sendCatchUp = false;
+            bool bootstrapping;
             lock (Sync)
             {
                 if (s_lastHostBossReliableKeyframeToken != identityToken)
@@ -673,6 +638,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                 if (s_lastHostAuthoritativeFullResyncToken != identityToken)
                 {
                     s_lastHostAuthoritativeFullResyncToken = identityToken;
+                    s_hostCatchUpCursor = 0;
                     s_lastHostAuthoritativeFullResyncFrame = -99999.0;
                     s_hostAuthoritativeBootstrapResyncsRemaining = trackedMobs.Count > 0
                         ? HostAuthoritativeBootstrapResyncCount
@@ -691,13 +657,15 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                     sendActive = true;
                 }
 
-                var catchUpInterval = s_hostAuthoritativeBootstrapResyncsRemaining > 0
+                // The final scheduled burst still serves players who have not sent MOBDRAW.
+                bootstrapping = s_hostAuthoritativeBootstrapResyncsRemaining > 0;
+                var catchUpInterval = bootstrapping
                     ? HostAuthoritativeBootstrapResyncIntervalFrames
                     : HostAuthoritativeFullResyncIntervalFrames;
                 if (frame - s_lastHostAuthoritativeFullResyncFrame >= catchUpInterval)
                 {
                     s_lastHostAuthoritativeFullResyncFrame = frame;
-                    if (s_hostAuthoritativeBootstrapResyncsRemaining > 0)
+                    if (bootstrapping)
                         s_hostAuthoritativeBootstrapResyncsRemaining--;
                     sendCatchUp = true;
                 }
@@ -717,6 +685,10 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             if (s_batchMobsScratch.Count == 0)
                 return;
 
+#if TOGETHER_QA
+            RecordCoverage(net);
+#endif
+            s_priorityRefreshIds.Clear();
             // Pass 1: bosses
             if (sendBoss)
                 FlushHostPriorityResyncPass(net, preferBoss: true, preferActive: false, includeAll: false, bootstrap: false);
@@ -727,15 +699,38 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
 
             // Pass 3: budgeted catch-up for remaining tracked mobs
             if (sendCatchUp)
-            {
-                var bootstrapping = false;
-                lock (Sync)
-                    bootstrapping = s_hostAuthoritativeBootstrapResyncsRemaining > 0;
                 FlushHostPriorityResyncPass(net, preferBoss: false, preferActive: false, includeAll: true, bootstrap: bootstrapping);
-            }
 
             s_batchMobsScratch.Clear();
         }
+
+#if TOGETHER_QA
+        private static long qaNextCoverage;
+        private static void RecordCoverage(NetNode net)
+        {
+            var now=Environment.TickCount64;
+            if(now<qaNextCoverage)return;
+            qaNextCoverage=now+5000;
+            int interest=0, awake=0, busy=0, local=0, near=0, priority=0, seen=0;
+            foreach(var m in s_batchMobsScratch)
+            {
+                if(m==null || m.destroyed || !TryGetMobSyncId(m,out var syncId))continue;
+                if(GetHostMobSyncPriority(m)==HostMobSyncPriority.Active)priority++;
+                if(!IsMobClientVisibleForSync(syncId))continue;
+                interest++;
+                if(Viewers(syncId).InView)seen++;
+                if(m.isOnScreen)awake++;
+                if(BossSyncHelpers.IsBossMob(m) || HasValidLivingPlayerCombatTarget(m))busy++;
+                if(ModEntry.me is {} hero && IsWithinRangeBox(m,hero,768,432))local++;
+                if(remoteInterest.TryGetValue(m,out var visible) && visible.Until>=now)near++;
+            }
+            Log.Information("[RelayQA] Coverage driver={Driver} count={Count} active={Active} viewers={Visible} nearRemote={Near} nearLocal={Local} onScreen={Screen} combat={Fight} seen={Seen}",
+                net.id,s_batchMobsScratch.Count,priority,interest,near,local,awake,busy,seen);
+        }
+#endif
+
+        private static int s_hostCatchUpCursor;
+        private static readonly HashSet<int> s_priorityRefreshIds = new();
 
         private static void FlushHostPriorityResyncPass(
             NetNode net,
@@ -747,14 +742,26 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             s_batchSnapshotsScratch.Clear();
             var stateBytes = GetWireLineBaseBytes("MOBSTATE|");
             var sent = 0;
-
-            for (var i = 0; i < s_batchMobsScratch.Count; i++)
+            var count = s_batchMobsScratch.Count;
+            // Continue after the last inspected mob. Large maps must also
+            // repair the bindings beyond the first 48 entities.
+            var start = includeAll ? s_hostCatchUpCursor : 0;
+            for (var i = 0; i < count; i++)
             {
-                var mob = s_batchMobsScratch[i];
+                if (includeAll && sent >= HostPriorityResyncCatchUpBudgetPerFlush)
+                    break;
+                var index = (start + i) % count;
+                if (includeAll)
+                    s_hostCatchUpCursor = (index + 1) % count;
+                var mob = s_batchMobsScratch[index];
                 if (mob == null)
                     continue;
 
                 if (!TryGetMobSyncId(mob, out var syncId) || syncId < 0)
+                    continue;
+
+                // Earlier passes already emitted full frames. Spend this pass on the other actors.
+                if (includeAll && s_priorityRefreshIds.Contains(syncId))
                     continue;
 
                 // Steady-state catch-up is repair traffic for mobs clients actually track. A mob
@@ -802,9 +809,8 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                     stateBytes = GetWireLineBaseBytes("MOBSTATE|");
                 }
 
-                if (includeAll && sent >= HostPriorityResyncCatchUpBudgetPerFlush)
-                    break;
-
+                if (!includeAll)
+                    s_priorityRefreshIds.Add(syncId);
                 RecordHostMobSendFrame(syncId);
                 s_batchSnapshotsScratch.Add(stateSnapshot);
                 stateBytes += entryBytes;
@@ -1076,17 +1082,6 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                    GetUtf8WireLength(snapshot.AnimPayload) + 1 +
                    GetUtf8WireLength(snapshot.Type) + 1 +
                    GetUtf8WireLength(snapshot.StatePayload);
-        }
-
-        private static int EstimateMobMoveWireBytes(NetNode.MobMoveSnapshot snapshot, int currentCount)
-        {
-            return (currentCount > 0 ? 1 : 0) +
-                   GetInvariantWireLength(snapshot.Index) + 1 +
-                   GetInvariantWireLength(snapshot.X) + 1 +
-                   GetInvariantWireLength(snapshot.Y) + 1 +
-                   GetInvariantWireLength(snapshot.Dir) + 1 +
-                   GetInvariantWireLength(snapshot.Generation) + 1 +
-                   GetUtf8WireLength(snapshot.AnimPayload);
         }
 
         private static int EstimateMobDrawWireBytes(NetNode.MobDraw draw, int currentCount)

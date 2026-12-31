@@ -369,6 +369,10 @@ namespace DeadCellsMultiplayerMod
 
         internal static string GetSaveRootPath()
         {
+            // SaveGuard runs before the native title screen has populated
+            // File.PATH. During this interval never fall back to another mod's
+            // working-directory save folder when using the portable launcher.
+            if (RelayProfile is {} root) return root;
             try
             {
                 var saveRoot = dc.tool.File.Class.PATH?.ToString();
@@ -387,6 +391,19 @@ namespace DeadCellsMultiplayerMod
             {
                 return IOPath.Combine(Environment.CurrentDirectory, "save");
             }
+        }
+
+        internal static readonly string? RelayProfile = ResolveRelayProfile();
+
+        private static string? ResolveRelayProfile()
+        {
+            var root=Environment.GetEnvironmentVariable("HH2_RELAY_PROFILE");
+            if(string.IsNullOrWhiteSpace(root))return null;
+            if(!IOPath.IsPathFullyQualified(root) ||
+                !string.Equals(root,Environment.GetEnvironmentVariable("DCCM_OverridePath_SAVE_ROOT"),
+                    StringComparison.OrdinalIgnoreCase) || !IODirectory.Exists(IOPath.Combine(root,"MSave")))
+                throw new IOException("The Relay profile is missing or does not match DCCM.");
+            return IOPath.GetFullPath(root);
         }
 
         internal static string GetOriginalSaveRelativeFilePath(int? slot)
@@ -655,6 +672,27 @@ namespace DeadCellsMultiplayerMod
                controller.isLocked || controller.exclusiveId!=null && controller.exclusiveId!=access.id ||
                GetCurrentUnixTimeSeconds()<controller.suspendTimer)return null;
             return controller;
+        }
+
+        internal static bool IsSkipActionHeld(ControllerAccess? access)
+        {
+            // GameCinematic.update checks action 16 on the game controller.
+            if(InputAvailable(access) is not {} controller || controller.get_bindings() is not {} binds)
+                return false;
+            const int action=16;
+            bool Pad(ArrayBytes_Int? keys)
+            {
+                int k=GetBinding(keys,action);
+                return k>=0 && controller.padIsDown(k);
+            }
+            bool Keyboard(ArrayBytes_Int? keys)
+            {
+                int k=GetBinding(keys,action);
+                return k>=0 && Key.Class.isDown(k);
+            }
+            return Pad(binds.padA) || Pad(binds.padB) || Pad(binds.padC) ||
+                (controller.mode & Controller.Class.ENABLE_KEY)!=0 &&
+                (Keyboard(binds.primary) || Keyboard(binds.secondary) || Keyboard(binds.third));
         }
 
         private static bool IsActionPressed(Controller controller, int actionCode)

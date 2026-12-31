@@ -9,6 +9,7 @@ public sealed partial class NetNode
         public int Dir = 1;
         public bool HasPosition;
         public long LastPositionSequence;
+        public long PositionReceivedMs;
         public bool HasRemote;
         public string? LevelId;
         public string? RoomLevelId;
@@ -23,6 +24,7 @@ public sealed partial class NetNode
         public int Lif;
         public int BonusLife;
         public int Recover;
+        public long HealthReceivedMs;
         public string? Username;
         public bool Ready;
         public string? CoopId;

@@ -3,6 +3,8 @@ namespace DeadCellsMultiplayerMod;
 /// <summary>The host's native attack FX, not a prediction from the attack animation.</summary>
 internal readonly record struct AttackCue(string Scope,int MobId,int Serial)
 {
+    internal const long LifetimeMs=320;
+
     internal static bool TryRead(string[] fields,string activeScope,out AttackCue cue)
     {
         cue=default;

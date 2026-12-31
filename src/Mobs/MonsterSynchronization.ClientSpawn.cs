@@ -338,7 +338,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
         internal static bool FeetAtCellEdge(double y) =>
             double.IsFinite(y) && y>=PixelsPerCase && System.Math.Abs(y%PixelsPerCase)<0.00001;
 
-        private static bool ReplicaFloor(Level level,int cx,int cy,double y) =>
+        internal static bool ReplicaFloor(Level level,int cx,int cy,double y) =>
             FeetAtCellEdge(y) && level.map is {} map && cx>0 && cx<map.wid-1 && cy>0 &&
             cy<map.hei-1 && map.getGroundY(cx,cy-1)==cy-1;
 

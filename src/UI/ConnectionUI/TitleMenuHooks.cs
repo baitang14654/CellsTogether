@@ -100,7 +100,7 @@ namespace DeadCellsMultiplayerMod
                     var nameColor = 0xF2F7FF;
                     var versionColor = MultiplayerMenuAccentColor;
                     _titleBannerName = dc.Assets.Class.makeText(
-                        BuildInfo.EnglishName.AsHaxeString(),
+                        BuildInfo.TitleName.AsHaxeString(),
                         nameColor,
                         false,
                         _titleBannerRoot);
@@ -131,16 +131,12 @@ namespace DeadCellsMultiplayerMod
 
             try
             {
-                double ps = 1.0;
-                try { ps = screen.get_pixelScale?.Invoke() ?? 1.0; } catch { ps = 1.0; }
-                ps = Math.Clamp(ps, 1.0, 4.0);
-
-                _titleBannerName.customScale = 0.64;
-                _titleBannerName.onResize();
+                var display = DisplayStamp.Read(_titleBannerRoot.getScene());
+                if (!display.Valid) return;
+                double ps = display.View.MenuScale;
+                HudLayout.Fit(_titleBannerName,display.Width*.32,25*ps);
                 _titleBannerName.textColor = 0xF2F7FF;
-
-                _titleBannerVersion.customScale = 0.56;
-                _titleBannerVersion.onResize();
+                HudLayout.Fit(_titleBannerVersion,display.Width*.40,22*ps);
                 _titleBannerVersion.textColor = MultiplayerMenuAccentColor;
 
                 double nameW = Math.Max(40.0 * ps, _titleBannerName.textWidth * _titleBannerName.scaleX);
@@ -239,6 +235,13 @@ namespace DeadCellsMultiplayerMod
                 _addMenuHookRegistered = true;
             }
             TryDisconnectWhenReturningToMainMenu();
+            ModEntry.Instance?.ReleaseDetachedClientAtTitle();
+            // Level.onDispose may be the last game callback when returning
+            // to the title. There will be no activation to balance it there.
+            // Never rebuild old remote sprites while in the lobby.
+            if (!_inActualRun && !ModEntry.IsRemoteKingTransitionGuardArmed &&
+                dc.pr.Game.Class.ME is not { destroyed: false })
+                ModEntry.FinishRemoteKingLevelTransition();
             StoreTitleScreen(self);
             _mainMenuButtonAdded = false;
             // Ensure a live ConnectionUI before any visibility toggle: returning mid-run
@@ -254,7 +257,7 @@ namespace DeadCellsMultiplayerMod
             EnsureTitleVersionBanner(self);
             ModEntry.Instance?.CheckCollectorCatalog(self.user?.itemMeta);
             var check = ContentProblem();
-            _log?.Information("[Together] Main menu ready. DLC check {Result}", check.Length == 0 ? "5/5" : check);
+            _log?.Information("[Together] Main menu ready. DLC check {Result}", check.Length == 0 ? $"{System.Numerics.BitOperations.PopCount((uint)InstalledContentMask)}/5" : check);
             ProcessPendingOverlayJoinRequest(self);
         }
 

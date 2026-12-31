@@ -138,29 +138,12 @@ public sealed class CoopAdvancedHardening :
         }
     }
 
+    // Legacy entry point has no sender connection. Only the host connection
+    // of a client can supply a complete, already attributed room snapshot.
     public static void ReceiveLobbyState(string payload)
     {
-        if (string.IsNullOrWhiteSpace(payload))
-            return;
-
-        // Live-room heartbeat only. Username updates are applied when the value actually changes
-        // (ReceiveRemoteUsername is change-gated) so this path must not spam logs/UI refreshes.
-        try
-        {
-            var parts = payload.Split('|');
-            var nameIndex = parts.Length >= 2 ? 1 : 0;
-            if (parts.Length > nameIndex && !string.IsNullOrWhiteSpace(parts[nameIndex]))
-            {
-                var name = parts[nameIndex].Trim();
-                if (name.Length > 64)
-                    name = name[..64];
-                LobbySession.ReceiveRemoteUsername(name);
-            }
-        }
-        catch (Exception ex)
-        {
-            _log?.Warning("[CoopAdvanced] Lobby state parse failed: {Message}", ex.Message);
-        }
+        if(!string.IsNullOrEmpty(payload) && LobbySession.NetRef is {IsHost:false, IsAlive:true} client)
+            client.ReceiveLobbyHeartbeat(payload,null);
     }
 
     internal static void ResetSessionState()

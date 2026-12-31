@@ -50,7 +50,11 @@ internal static class HostTargetPressure
         if(!double.IsFinite(dx) || !double.IsFinite(dy))return double.NegativeInfinity;
         double tiles=Math.Sqrt(dx*dx+1.9*dy*dy)*NativeTilesPerPixel;
         double fraction=double.IsFinite(recentDamage)?Math.Clamp(recentDamage/Math.Max(1,maxHp),0,1):0;
-        return 88/(1+tiles/9)+64*fraction/(.12+fraction)+(current?KeepCurrentPoints:0)+
-            (boss && !current && hasAlternatives?ChaseAttraction(chasedMs):0);
+        if(!boss)return 88/(1+tiles/9)+64*fraction/(.12+fraction)+(current?KeepCurrentPoints:0);
+
+        // In an active arena a real ranged hit must compete with a contact
+        // target. Boss max HP is much larger than a single weapon strike.
+        return 42/(1+tiles/9)+52*fraction/(.032+fraction)+(current?3.5:0)+
+            (!current && hasAlternatives ? .78*ChaseAttraction(chasedMs):0);
     }
 }

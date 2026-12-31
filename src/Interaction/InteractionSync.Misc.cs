@@ -86,9 +86,14 @@ public partial class InteractionSync
     private void Hook_TreasureChest_open(Hook_TreasureChest.orig_open orig, TreasureChest self, Hero by)
     {
         var net = LobbySession.NetRef;
-        // On a connected client, trapped chests must not spawn un-synced local mobs in addition to
-        // the host's authoritative mob sync. Clear mobContent on client while preserving local loot drops.
-        if (net != null && net.IsAlive && !net.IsHost && self != null)
+        // The active floor spawns one native trap. All other copies keep
+        // their personal loot and receive its enemies from that simulator.
+        if(net is {IsAlive:true} && self is {isOpen:true})return;
+        ChestSite? site=null;
+        bool spent=false;
+        var mod=ModEntry.Instance;
+        if(mod!=null && !mod.PrepareGearChest(self,out site,out spent))return;
+        if ((spent || net is { IsAlive:true, DrivesCombat:false }) && self != null)
         {
             try
             {
@@ -101,7 +106,11 @@ public partial class InteractionSync
             }
         }
 
+#if TOGETHER_QA
+        mod?.ObserveEquipmentOpen(self,_applyingRemoteChestEvents,spent);
+#endif
         orig(self, by);
+        if(site.HasValue && self is {isOpen:true})mod?.RecordGearReceipt(site.Value);
         if (!_applyingRemoteChestEvents)
             TrySendTreasureChestEvent(self!);
     }
@@ -143,7 +152,7 @@ public partial class InteractionSync
         try
         {
             var byClass = level.entitiesByClass;
-            var raw = byClass?.get(BreakableGround.Class.__clid) as ArrayObj;
+            var raw = byClass?.get(BreakableGround.Class.__eclids.getDyn(0)) as ArrayObj;
             if (raw != null)
             {
                 for (int i = 0; i < raw.length; i++)
@@ -219,6 +228,9 @@ public partial class InteractionSync
             ? FindBreakableGroundsAt(level,new NativeGroundCell(x,y))
             : null;
 
+        // Native callbacks can re-enter level loading. Capture the original
+        // witness only on a real candidate, then verify it again before publishing.
+        var contactScope = candidatesBefore is { Count: > 0 } ? GetCurrentInteractionLevelId() : "";
         orig(self, x, y);
 
         if (_applyingRemoteBreakableGroundEvents || !isLocalHero)
@@ -248,7 +260,8 @@ public partial class InteractionSync
         try
         {
             var scopedLevelId = GetCurrentInteractionLevelId();
-            if(string.IsNullOrEmpty(scopedLevelId))return;
+            if(!CoopWorldScope.Matches(scopedLevelId,contactScope) ||
+                !ModEntry.SameNativeProxy(level,ModEntry.me?._level))return;
             _settledGroundCells.Add((scopedLevelId,new(x,y)));
             RememberHostLatchedBreakableGround(x, y, scopedLevelId);
             net!.SendInterBreakableGround(x, y, scopedLevelId);
@@ -274,13 +287,15 @@ public partial class InteractionSync
 
     private void Hook_Portal_close(Hook_Portal.orig_close orig, Portal self)
     {
+        bool publish=SidePassage.SharePortal("close",self._level?.map?.id?.ToString(),self.destMap?.id?.ToString()) &&
+            self._level==ModEntry.me?._level;
         orig(self);
-        TrySendPortalEvent(self, "close");
+        if(publish)TrySendPortalEvent(self, "close");
     }
 
     private void TrySendPortalEvent(Portal self, string action)
     {
-        if (_applyingRemotePortalEvents)
+        if (_applyingRemotePortalEvents || self._level!=ModEntry.me?._level)
             return;
         if (!IsNetReadyForSend(LobbySession.NetRef))
             return;
@@ -325,19 +340,8 @@ public partial class InteractionSync
         }
     }
 
-    private static SwitchBossRune? FindSwitchBossRuneByPos(Level level, double x, double y)
-    {
-        var found = FindInteractByPos<SwitchBossRune>(level, x, y, SwitchBossRunePosTolerance);
-        if (found != null)
-            return found;
-
-        RebuildInteractionCache(level);
-        found = FindInteractByPos<SwitchBossRune>(level, x, y, SwitchBossRunePosTolerance * 2.0);
-        if (found != null)
-            return found;
-
-        return FindNearestByPos<SwitchBossRune>(level, x, y, 96.0 * 96.0);
-    }
+    private static SwitchBossRune? FindSwitchBossRuneByPos(Level level, double x, double y) =>
+        FindClosestInteraction<SwitchBossRune>(level, x, y, SwitchBossRunePosTolerance * 3, refreshOnMiss: true);
 
     private void ApplyRemoteVineLadderEvents(List<InterVineLadderEvent> events)
     {
@@ -393,7 +397,8 @@ public partial class InteractionSync
                     continue;
 
                 var portal = FindPortalByPos(level, ev.X, ev.Y);
-                if (portal == null)
+                if (portal == null || portal.destroyed ||
+                    !SidePassage.SharePortal(ev.Action,level.map?.id?.ToString(),portal.destMap?.id?.ToString()))
                     continue;
 
                 try
@@ -534,33 +539,11 @@ public partial class InteractionSync
         finally{_applyingRemoteBreakableGroundEvents=false;}
     }
 
-    private Teleport? FindTeleportByPos(Level level, double x, double y)
-    {
-        var byPos = FindInteractByPos<Teleport>(level, x, y, TeleportPosTolerance);
-        if (byPos != null)
-            return byPos;
-        var nearest = FindNearestByPos<Teleport>(level, x, y, TeleportPosTolerance * TeleportPosTolerance * 4);
-        if (nearest != null)
-            return nearest;
-        return FindTeleportInTriggers(level, x, y);
-    }
+    private static Teleport? FindTeleportByPos(Level level, double x, double y) =>
+        FindClosestInteraction<Teleport>(level, x, y, TeleportPosTolerance * 2, includeTriggers: true);
 
-    private static Portal? FindPortalByPos(Level level, double x, double y)
-    {
-        var byPos = FindInteractByPos<Portal>(level, x, y, PortalPosTolerance);
-        if (byPos != null)
-            return byPos;
-        var nearest = FindNearestByPos<Portal>(level, x, y, PortalPosTolerance * PortalPosTolerance * 4);
-        if (nearest != null)
-            return nearest;
-        return FindPortalInTriggers(level, x, y);
-    }
-
-    private static Portal? FindPortalInTriggers(Level level, double x, double y) =>
-        FindNearestTriggerByPos<Portal>(level, x, y, PortalPosTolerance * PortalPosTolerance * 4);
-
-    private static Teleport? FindTeleportInTriggers(Level level, double x, double y) =>
-        FindNearestTriggerByPos<Teleport>(level, x, y, TeleportPosTolerance * TeleportPosTolerance * 4);
+    private static Portal? FindPortalByPos(Level level, double x, double y) =>
+        FindClosestInteraction<Portal>(level, x, y, PortalPosTolerance * 2, includeTriggers: true);
 
     private void ApplyRemoteTreasureChestEvents(List<InterTreasureChestEvent> events)
     {
@@ -603,45 +586,6 @@ public partial class InteractionSync
         }
     }
 
-    private static TreasureChest? FindTreasureChestByPos(Level level, double x, double y)
-    {
-        var byPos = FindInteractByPos<TreasureChest>(level, x, y, ChestPosTolerance);
-        if (byPos != null)
-            return byPos;
-        return FindNearestTreasureChest(level, x, y);
-    }
-
-    private static TreasureChest? FindNearestTreasureChest(Level level, double x, double y) =>
-        FindNearestByPos<TreasureChest>(level, x, y, ChestPosTolerance * ChestPosTolerance * 4);
-
-    private static T? FindInteractByPos<T>(Level level, double x, double y, double tolerance = PosTolerance) where T : Entity
-    {
-        var candidates = GetInteractionCandidates<T>(level);
-        if (candidates == null || candidates.Count == 0)
-            return null;
-
-        for (var i = 0; i < candidates.Count; i++)
-        {
-            var e = candidates[i];
-            if (e == null)
-                continue;
-            try
-            {
-                var (ex,ey)=GetEntityPixelPos(e);
-                if (!e.destroyed && e._level==level &&
-                    System.Math.Abs(ex-x)<tolerance &&
-                    System.Math.Abs(ey-y)<tolerance)
-                {
-                    return e;
-                }
-            }
-            catch
-            {
-                // ignore
-            }
-        }
-
-        return null;
-    }
-
+    private static TreasureChest? FindTreasureChestByPos(Level level, double x, double y) =>
+        FindClosestInteraction<TreasureChest>(level, x, y, ChestPosTolerance * 2);
 }

@@ -30,24 +30,17 @@ namespace DeadCellsMultiplayerMod
             return IsRemotePlayerDowned(MultiplayerHostAssignedId);
         }
 
-        internal static bool IsRemotePlayerDowned(int userId)
+        internal static bool IsRemotePlayerDowned(int userId) =>
+            Instance?.IsDownedOnMap(userId, null) == true;
+
+        private bool IsDownedOnMap(int userId, string? map)
         {
-            var instance = Instance;
-            if (instance == null || userId <= 0)
+            if (userId <= 0 || !_remoteDowned.TryGetValue(userId, out var state) || state == null)
                 return false;
 
-            if (!instance._remoteDowned.TryGetValue(userId, out var state) || state == null)
-                return false;
-
-            var localLevelId = instance.GetCurrentLevelId();
-            if (!string.IsNullOrEmpty(localLevelId) &&
-                !string.IsNullOrEmpty(state.LevelId) &&
-                !string.Equals(localLevelId, state.LevelId, StringComparison.Ordinal))
-            {
-                return false;
-            }
-
-            return true;
+            map ??= GetCurrentLevelId();
+            return string.IsNullOrEmpty(map) || string.IsNullOrEmpty(state.LevelId) ||
+                string.Equals(map, state.LevelId, StringComparison.Ordinal);
         }
 
         internal static bool HasAnyPlayerDownedForCombat()
@@ -56,8 +49,10 @@ namespace DeadCellsMultiplayerMod
             if (instance == null)
                 return false;
 
-            if (instance._localFakeDead)
+            if (instance._localFakeDead || instance.LocalCombatSheltered)
                 return true;
+            for(int peer=1;peer<=4;peer++)
+                if(instance.IsInMenu(peer) && _net!=null && instance.IsActiveCombatPeerOnCurrentGrid(_net,peer))return true;
 
             if (instance._remoteDowned.Count == 0)
                 return false;
@@ -84,15 +79,15 @@ namespace DeadCellsMultiplayerMod
                 return false;
 
             var localHero = me ?? ModCore.Modules.Game.Instance?.HeroInstance;
-            if (localHero != null && ReferenceEquals(entity, localHero))
-                return IsLocalPlayerDowned();
+            if (localHero != null && SameNativeProxy(entity, localHero))
+                return IsLocalPlayerDowned() || Instance?.LocalCombatSheltered == true || Instance?.ArenaProtected(_net?.id??0)==true;
 
             var net = _net;
             var localId = net?.id ?? 0;
             for (int i = 0; i < clients.Length; i++)
             {
                 var client = clients[i];
-                if (client == null || !ReferenceEquals(entity, client))
+                if (client == null || !SameNativeProxy(entity, client))
                     continue;
 
                 var remoteId = clientIds[i];
@@ -100,7 +95,7 @@ namespace DeadCellsMultiplayerMod
                     return false;
                 if (localId > 0 && remoteId == localId)
                     return IsLocalPlayerDowned();
-                return IsRemotePlayerDowned(remoteId);
+                return IsRemotePlayerDowned(remoteId) || Instance?.IsInMenu(remoteId) == true || Instance?.ArenaProtected(remoteId)==true;
             }
 
             return false;

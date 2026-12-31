@@ -55,17 +55,6 @@ namespace DeadCellsMultiplayerMod.MultiplayerModUI.Connection
             Menu
         }
 
-        // Dead Cells renders menu text smaller in windowed mode (the game's own pixelScale drops
-        // below 1.0). GhostHero compensates nicknames with a ~1.6x boost in windowed mode; we do
-        // the same so button labels stay as readable in a window as in fullscreen.
-        private const double WindowedTextBoost = 1.6;
-        private const int WindowedDisplayMode = 0;
-        private const int FullscreenDisplayMode = 1;
-        private const int BorderlessDisplayMode = 2;
-        private static int _cachedDisplayMode = int.MinValue;
-        private static int _cachedFullScreenMode = int.MinValue;
-        private static double _cachedTextBoost = 1.0;
-
         internal sealed class PendingButton
         {
             public string Label = string.Empty;
@@ -124,7 +113,7 @@ namespace DeadCellsMultiplayerMod.MultiplayerModUI.Connection
         private int _layoutW = 255;
         private int _layoutH = 720;
         private double _lastLayoutUiScale = double.NaN;
-        private double _lastLayoutTextBoost = double.NaN;
+        private DisplayStamp _menuDisplay;
         private int _layoutMetricProbeCountdown;
         private const int LayoutMetricProbeIntervalFrames = 10;
         private int _lobbyCodeProbeCountdown;
@@ -146,6 +135,9 @@ namespace DeadCellsMultiplayerMod.MultiplayerModUI.Connection
             MainPageLightingInitializer mainPage = new MainPageLightingInitializer(this);
             this.BuildUI();
             EventSystem.AddReceiver(this);
+#if TOGETHER_QA
+            QaMenuReceiver(true);
+#endif
             this.root.visible = set_visible;
         }
 
@@ -199,48 +191,6 @@ namespace DeadCellsMultiplayerMod.MultiplayerModUI.Connection
             }
 
             return instance;
-        }
-
-        /// <summary>
-        /// Windowed mode makes the game shrink all UI (including baked text) more than fullscreen;
-        /// returns a multiplier that keeps menu text legible in a window. Mirrors the proven
-        /// GhostHero nickname-scaling logic (same display-mode detection, ~1.6x in windowed).
-        /// </summary>
-        private static double GetWindowedTextBoost()
-        {
-            try
-            {
-                var win = dc.hxd.Window.Class.getInstance();
-                if (win == null)
-                    return _cachedTextBoost;
-
-                var displayMode = int.MinValue;
-                var sdlWin = win.window;
-                if (sdlWin != null)
-                    displayMode = sdlWin.displayMode;
-
-                var mode = win.fullScreenMode;
-                if (_cachedDisplayMode == displayMode && _cachedFullScreenMode == mode)
-                    return _cachedTextBoost;
-
-                _cachedDisplayMode = displayMode;
-                _cachedFullScreenMode = mode;
-
-                if (displayMode == FullscreenDisplayMode || displayMode == BorderlessDisplayMode)
-                    _cachedTextBoost = 1.0;
-                else if (displayMode == WindowedDisplayMode)
-                    _cachedTextBoost = WindowedTextBoost;
-                else if (mode == FullscreenDisplayMode || mode == BorderlessDisplayMode)
-                    _cachedTextBoost = 1.0;
-                else
-                    _cachedTextBoost = WindowedTextBoost;
-
-                return _cachedTextBoost;
-            }
-            catch
-            {
-                return _cachedTextBoost;
-            }
         }
 
         /// <summary>After gamepad connect/disconnect, window metrics can change; re-run layout.</summary>
@@ -360,11 +310,6 @@ namespace DeadCellsMultiplayerMod.MultiplayerModUI.Connection
         private void RebuildMenuScreen()
         {
             var uiScale = UiScale.GetResolutionScale();
-            // Text must never shrink below its fullscreen size: windowed mode lowers uiScale below
-            // 1.0, which previously made button labels tiny and blurry while the panel stayed large.
-            // Windowed mode also shrinks the whole game UI on top of that, so boost text further
-            // there (same ~1.6x that GhostHero applies to nicknames).
-            var textUi = System.Math.Max(uiScale, 1.0) * GetWindowedTextBoost();
             double bgWidth = this._layoutW;
             double bgHeight = this._layoutH;
             // Hub layout = first Host/Join screen only. All other menus use the left column.
@@ -395,36 +340,6 @@ namespace DeadCellsMultiplayerMod.MultiplayerModUI.Connection
                 }
             }
 
-            double padX = 28.0 * uiScale;
-            // Hub uses a centered cluster; other menus keep a left content column on the full-screen panel.
-            // When the lobby card is up, leave room on the right so columns don't collide.
-            double lobbyReserve = 0.0;
-            if (this._keepLobbyVisible)
-                lobbyReserve = GetLobbyPanelWidth(uiScale) + 24.0 * uiScale;
-            double listW = hubLayout
-                ? bgWidth - padX * 2.0
-                : System.Math.Min(bgWidth - padX * 2.0 - lobbyReserve, SideContentWidth * uiScale);
-            double colGap = 14.0 * uiScale;
-            double rowGap = 16.0 * uiScale;
-            // Keep button labels at their existing scale; menu information gets the requested
-            // additional readability boost without changing button or prompt text.
-            double buttonText = textUi * 1.55;
-            double menuText = buttonText * MenuTextScaleBoost;
-            double cursorY;
-
-            if (this._keepLobbyVisible)
-            {
-                EnsureLobbyPanel();
-                // Actions stay left; lobby card is top-right — no longer stacked under the list.
-                cursorY = 22.0 * uiScale;
-            }
-            else
-            {
-                // Non-lobby screens: hide player-list chrome.
-                HideLobbyPanel();
-                cursorY = hubLayout ? 0.0 : 22.0 * uiScale;
-            }
-
             var actions = new List<PendingButton>();
             var backs = new List<PendingButton>();
             if (hubLayout)
@@ -439,7 +354,20 @@ namespace DeadCellsMultiplayerMod.MultiplayerModUI.Connection
                 }
             }
 
-            // Hub only: button cluster at top-center of the LARGE background panel.
+            // Size the entire stack before choosing the line boxes. All pointer
+            // rectangles are computed with the same, possibly reduced, scale.
+            double stackH = EstimateMenuStackHeight(hubLayout, actions, backs, 1, 16);
+            uiScale = System.Math.Min(uiScale, bgHeight / (stackH + 52));
+            double padX = 28 * uiScale;
+            double lobbyReserve = this._keepLobbyVisible ? GetLobbyPanelWidth(uiScale) + 24 * uiScale : 0;
+            double available = System.Math.Max(1, bgWidth - padX * 2 - lobbyReserve);
+            double listW = hubLayout ? available : System.Math.Min(available, SideContentWidth * uiScale);
+            double colGap = 14 * uiScale;
+            double rowGap = 16 * uiScale;
+            double cursorY = 22 * uiScale;
+            if (this._keepLobbyVisible) EnsureLobbyPanel();
+            else HideLobbyPanel();
+
             double clusterW = listW;
             double clusterX = padX;
             if (hubLayout)
@@ -477,15 +405,8 @@ namespace DeadCellsMultiplayerMod.MultiplayerModUI.Connection
                     Tools.MultiColor.ColorFromHex("#e0e0e0"),
                     false,
                     this._menuLabelRoot ?? this._menuRoot);
-                double infoScale = 0.42 * menuText;
-                line.customScale = infoScale;
-                line.onResize();
                 line.textColor = info.Color;
-                if (hubLayout)
-                    CenterMenuText(line, info.Text, clusterX, clusterW, infoScale);
-                else
-                    line.x = padX;
-                line.y = cursorY;
+                HudLayout.CenterLine(line, clusterX, cursorY, clusterW, 26*uiScale, 25*uiScale, 0, hubLayout);
                 cursorY += 26.0 * uiScale;
             }
 
@@ -504,14 +425,14 @@ namespace DeadCellsMultiplayerMod.MultiplayerModUI.Connection
                         double btnH = System.Math.Max(
                             GetButtonHeight(actions[i], showHelp: true, uiScale, styled: true),
                             GetButtonHeight(actions[i + 1], showHelp: true, uiScale, styled: true));
-                        PlaceMenuButton(actions[i], clusterX, cursorY, btnW, btnH, buttonText, uiScale, showHelp: true, centerText: true, styled: true);
-                        PlaceMenuButton(actions[i + 1], clusterX + btnW + colGap, cursorY, btnW, btnH, buttonText, uiScale, showHelp: true, centerText: true, styled: true);
+                        PlaceMenuButton(actions[i], clusterX, cursorY, btnW, btnH, uiScale, showHelp: true, centerText: true, styled: true);
+                        PlaceMenuButton(actions[i + 1], clusterX + btnW + colGap, cursorY, btnW, btnH, uiScale, showHelp: true, centerText: true, styled: true);
                         cursorY += btnH + rowGap;
                     }
                     else
                     {
                         double btnH = GetButtonHeight(actions[i], showHelp: true, uiScale, styled: true);
-                        PlaceMenuButton(actions[i], clusterX, cursorY, clusterW, btnH, buttonText, uiScale, showHelp: true, centerText: true, styled: true);
+                        PlaceMenuButton(actions[i], clusterX, cursorY, clusterW, btnH, uiScale, showHelp: true, centerText: true, styled: true);
                         cursorY += btnH + rowGap;
                     }
                 }
@@ -519,7 +440,7 @@ namespace DeadCellsMultiplayerMod.MultiplayerModUI.Connection
                 for (int i = 0; i < backs.Count; i++)
                 {
                     double btnH = GetButtonHeight(backs[i], showHelp: true, uiScale, styled: true);
-                    PlaceMenuButton(backs[i], clusterX, cursorY, clusterW, btnH, buttonText, uiScale, showHelp: true, centerText: true, styled: true);
+                    PlaceMenuButton(backs[i], clusterX, cursorY, clusterW, btnH, uiScale, showHelp: true, centerText: true, styled: true);
                     cursorY += btnH + rowGap;
                 }
             }
@@ -530,7 +451,7 @@ namespace DeadCellsMultiplayerMod.MultiplayerModUI.Connection
                 {
                     var btn = PendingButtons[i];
                     double btnH = GetButtonHeight(btn, showHelp: true, uiScale, styled: true);
-                    PlaceMenuButton(btn, padX, cursorY, listW, btnH, buttonText, uiScale, showHelp: true, centerText: false, styled: true);
+                    PlaceMenuButton(btn, padX, cursorY, listW, btnH, uiScale, showHelp: true, centerText: false, styled: true);
                     cursorY += btnH + rowGap;
                 }
             }
@@ -645,7 +566,6 @@ namespace DeadCellsMultiplayerMod.MultiplayerModUI.Connection
             double y,
             double w,
             double h,
-            double textUi,
             double uiScale,
             bool showHelp,
             bool centerText,
@@ -653,55 +573,32 @@ namespace DeadCellsMultiplayerMod.MultiplayerModUI.Connection
         {
             if (btn.FieldStyle)
             {
-                PlaceMenuTextBlock(btn, x, y, w, h, textUi, uiScale);
+                PlaceMenuTextBlock(btn, x, y, w, h, uiScale);
                 return;
             }
 
             DrawButtonPlate(btn, x, y, w, h, uiScale);
 
-            double labelScale = (styled ? 0.72 : 0.48) * textUi;
             var label = Assets.Class.makeText(
                 btn.Label.AsHaxeString(),
                 Tools.MultiColor.ColorFromHex("#ffffff"),
                 false,
                 this._menuLabelRoot ?? this._menuRoot);
-            label.customScale = labelScale;
-            label.onResize();
             label.textColor = btn.Enabled ? (btn.Color == 0xFFFFFF ? TextColor : btn.Color) : DisabledColor;
-
             bool hasHelp = showHelp && !string.IsNullOrWhiteSpace(btn.Help);
-            if (centerText)
-            {
-                CenterMenuText(label, btn.Label, x, w, labelScale);
-                label.y = hasHelp ? y + (styled ? 16.0 : 8.0) * uiScale : y + (h - 18.0 * uiScale) * 0.5;
-            }
-            else
-            {
-                label.x = x + 14.0 * uiScale;
-                label.y = hasHelp ? y + 14.0 * uiScale : y + 16.0 * uiScale;
-            }
+            double pad = 14 * uiScale;
+            double split = hasHelp ? h * .56 : h;
+            HudLayout.CenterLine(label,x,y,w,split,(styled?37:26)*uiScale,pad,centerText);
 
             if (hasHelp)
             {
-                double helpScale = (styled ? 0.60 : 0.40) * textUi;
                 var help = Assets.Class.makeText(
                     btn.Help.AsHaxeString(),
                     Tools.MultiColor.ColorFromHex("#9098a8"),
                     false,
                     this._menuLabelRoot ?? this._menuRoot);
-                help.customScale = helpScale;
-                help.onResize();
                 help.textColor = btn.Enabled ? HelpColor : DisabledHelpColor;
-                if (centerText)
-                {
-                    CenterMenuText(help, btn.Help, x, w, helpScale);
-                    help.y = y + h - (styled ? 36.0 : 22.0) * uiScale;
-                }
-                else
-                {
-                    help.x = x + 14.0 * uiScale;
-                    help.y = y + h - 34.0 * uiScale;
-                }
+                HudLayout.CenterLine(help,x,y+split-3*uiScale,w,h-split,(styled?27:20)*uiScale,pad,centerText);
             }
 
             AttachMenuHit(btn, x, y, w, h, fieldHover: false);
@@ -716,40 +613,29 @@ namespace DeadCellsMultiplayerMod.MultiplayerModUI.Connection
             double y,
             double w,
             double h,
-            double textUi,
             double uiScale)
         {
             SplitFieldCaption(btn, out var caption, out var value);
 
-            double captionScale = 0.48 * textUi;
             var captionText = Assets.Class.makeText(
                 caption.AsHaxeString(),
                 Tools.MultiColor.ColorFromHex("#8a93a6"),
                 false,
                 this._menuLabelRoot ?? this._menuRoot);
-            captionText.customScale = captionScale;
-            captionText.onResize();
             captionText.textColor = btn.Enabled ? 0x8A93A6 : DisabledHelpColor;
-            captionText.x = x + 2.0 * uiScale;
-            captionText.y = y;
+            HudLayout.CenterLine(captionText,x,y,w,27*uiScale,26*uiScale,2*uiScale,false);
 
             double wellY = y + 28.0 * uiScale;
             double wellH = System.Math.Max(44.0 * uiScale, h - 32.0 * uiScale);
             DrawFieldBox(btn, x, wellY, w, wellH);
 
-            double valueScale = 0.78 * textUi;
             var valueText = Assets.Class.makeText(
                 value.AsHaxeString(),
                 Tools.MultiColor.ColorFromHex("#e8eef7"),
                 false,
                 this._menuLabelRoot ?? this._menuRoot);
-            valueText.customScale = valueScale;
-            valueText.onResize();
             valueText.textColor = btn.Enabled ? 0xE8EEF7 : DisabledColor;
-            valueText.x = x + 14.0 * uiScale;
-            // DC bitmap fonts report a tall box with empty ascent; visible pixels hug the
-            // bottom of that box, so a naive mid-well Y leaves glyphs on the floor.
-            valueText.y = GetFieldGlyphY(wellY, wellH, valueText, valueScale);
+            HudLayout.CenterLine(valueText,x,wellY,w-30*uiScale,wellH,34*uiScale,14*uiScale,false);
 
             // Quiet edit affordance — not a second button label.
             var editHint = Assets.Class.makeText(
@@ -757,55 +643,10 @@ namespace DeadCellsMultiplayerMod.MultiplayerModUI.Connection
                 Tools.MultiColor.ColorFromHex("#59d5ff"),
                 false,
                 this._menuLabelRoot ?? this._menuRoot);
-            double hintScale = 0.72 * textUi;
-            editHint.customScale = hintScale;
-            editHint.onResize();
             editHint.textColor = AccentColor;
-            double hintW = 10.0 * uiScale;
-            try
-            {
-                hintW = editHint.textWidth;
-                if (editHint.scaleX > 0.01)
-                    hintW *= editHint.scaleX;
-                else
-                    hintW *= hintScale;
-            }
-            catch { }
-            editHint.x = x + w - hintW - 14.0 * uiScale;
-            editHint.y = GetFieldGlyphY(wellY, wellH, editHint, hintScale);
+            HudLayout.CenterLine(editHint,x+w-38*uiScale,wellY,32*uiScale,wellH,34*uiScale,0);
 
             AttachMenuHit(btn, x, wellY, w, wellH, fieldHover: true);
-        }
-
-        /// <summary>
-        /// Y so the *visible* glyph band sits mid-well. Dead Cells ui.Text boxes are taller
-        /// than the ink; centering the raw box parks the ink on the bottom edge.
-        /// </summary>
-        private static double GetFieldGlyphY(double wellY, double wellH, dc.ui.Text text, double scale)
-        {
-            double boxH = 20.0 * System.Math.Max(scale, 0.4);
-            try
-            {
-                boxH = text.textHeight;
-                if (text.scaleY > 0.01)
-                    boxH *= text.scaleY;
-                else
-                    boxH *= scale;
-            }
-            catch
-            {
-            }
-
-            if (boxH < 8.0)
-                boxH = 20.0 * System.Math.Max(scale, 0.4);
-
-            // Empty ascent ≈ top 38% of the reported box for this font atlas.
-            // (Was 0.45 — sat a bit above optical center.)
-            const double emptyAscentFrac = 0.38;
-            double inkTopInBox = boxH * emptyAscentFrac;
-            double inkH = boxH * (1.0 - emptyAscentFrac);
-            // Place ink band in the vertical center of the well.
-            return wellY + (wellH - inkH) * 0.5 - inkTopInBox;
         }
 
         private static void SplitFieldCaption(PendingButton btn, out string caption, out string value)
@@ -920,28 +761,6 @@ namespace DeadCellsMultiplayerMod.MultiplayerModUI.Connection
             try { this._panelRoot?.remove(); } catch { }
             this._panelRoot = null;
             this._menuHitRects.Clear();
-        }
-
-        private static void CenterMenuText(dc.ui.Text text, string label, double regionX, double regionW, double customScale)
-        {
-            double textWidth;
-            try
-            {
-                textWidth = text.textWidth;
-                if (text.scaleX > 0.01)
-                    textWidth *= text.scaleX;
-                else if (customScale > 0.01)
-                    textWidth *= customScale;
-            }
-            catch
-            {
-                textWidth = label.Length * 7.0 * System.Math.Max(customScale, 0.4);
-            }
-
-            if (textWidth <= 0)
-                textWidth = label.Length * 7.0 * System.Math.Max(customScale, 0.4);
-
-            text.x = System.Math.Max(regionX + 4.0, regionX + (regionW - textWidth) * 0.5);
         }
 
         /// <summary>
@@ -1070,8 +889,6 @@ namespace DeadCellsMultiplayerMod.MultiplayerModUI.Connection
                 return;
 
             var uiScale = UiScale.GetResolutionScale();
-            var textBoost = GetWindowedTextBoost();
-            double textUi = System.Math.Max(uiScale, 1.0) * textBoost * 1.35;
             double panelW = GetLobbyPanelWidth(uiScale);
             double pad = 20.0 * uiScale;
             double screenPad = 28.0 * uiScale;
@@ -1093,6 +910,9 @@ namespace DeadCellsMultiplayerMod.MultiplayerModUI.Connection
             this._lobbyPanelRoot.removeChildren();
             this.connectionLabels.Clear();
 
+#if TOGETHER_QA
+            if (Environment.GetEnvironmentVariable("QA_MAPS")=="coopDisplayLobby") lobbyCode = "sample-30876421";
+#endif
             // Beheaded row IS the players list — only keep a small card when a Steam lobby code is shown.
             if (lobbyCode != null)
             {
@@ -1115,22 +935,16 @@ namespace DeadCellsMultiplayerMod.MultiplayerModUI.Connection
                     Tools.MultiColor.ColorFromHex("#8a93a6"),
                     false,
                     this._lobbyPanelRoot);
-                codeCaption.customScale = 0.42 * textUi;
-                codeCaption.onResize();
                 codeCaption.textColor = 0x8A93A6;
-                codeCaption.x = pad;
-                codeCaption.y = pad;
+                HudLayout.CenterLine(codeCaption,0,pad,panelW,26*uiScale,25*uiScale,pad,false);
 
                 var codeValue = Assets.Class.makeText(
                     lobbyCode.AsHaxeString(),
                     Tools.MultiColor.ColorFromHex("#59d5ff"),
                     false,
                     this._lobbyPanelRoot);
-                codeValue.customScale = 0.62 * textUi;
-                codeValue.onResize();
                 codeValue.textColor = AccentColor;
-                codeValue.x = pad;
-                codeValue.y = pad + 26.0 * uiScale;
+                HudLayout.CenterLine(codeValue,0,pad+26*uiScale,panelW,40*uiScale,35*uiScale,pad,false);
 
                 this.lastLobbyIdLabelText = lobbyCode;
                 this._lobbyPanelHeight = panelH;
@@ -1155,7 +969,7 @@ namespace DeadCellsMultiplayerMod.MultiplayerModUI.Connection
             }
             this.lastLobbySlotsSignature = _ConnectionUI.BuildLobbySlotsSignature(slots);
 
-            PlaceLobbyBeheadedUnderPlayerList(slots, panelW, uiScale, textUi, screenPad);
+            PlaceLobbyBeheadedUnderPlayerList(slots, panelW, uiScale, screenPad);
 
             if (this.lobbyCodeFlow != null)
             {
@@ -1246,16 +1060,16 @@ namespace DeadCellsMultiplayerMod.MultiplayerModUI.Connection
         // Button column width inside the full-screen panel (non-hub menus).
         private const int SideContentWidth = 560;
         private const double NavButtonClusterWidth = 780.0;
-        private const double MenuTextScaleBoost = 1.15;
         public override void onResize()
         {
             base.onResize();
             if (this.rootFlow == null || base.root == null)
                 return;
 
-            var win = dc.hxd.Window.Class.getInstance();
-            double screenWidth = win.get_width();
-            double screenHeight = win.get_height();
+            var display = DisplayStamp.Read(base.root.getScene());
+            if (!display.Valid) return;
+            double screenWidth = display.Width;
+            double screenHeight = display.Height;
 
             ClearLobbyCodeUi();
             this.inter?.remove();
@@ -1269,7 +1083,7 @@ namespace DeadCellsMultiplayerMod.MultiplayerModUI.Connection
             // Panel is always absolute full screen — never a short/cropped box.
             BuildFullScreenPanel(screenWidth, screenHeight);
             this._lastLayoutUiScale = UiScale.GetResolutionScale();
-            this._lastLayoutTextBoost = GetWindowedTextBoost();
+            this._menuDisplay = display;
             this._layoutMetricProbeCountdown = LayoutMetricProbeIntervalFrames;
             this._lobbyCodeProbeCountdown = LayoutMetricProbeIntervalFrames;
 
@@ -1366,15 +1180,11 @@ namespace DeadCellsMultiplayerMod.MultiplayerModUI.Connection
                 this._layoutMetricProbeCountdown = LayoutMetricProbeIntervalFrames;
                 try
                 {
-                    var win = dc.hxd.Window.Class.getInstance();
                     var liveUiScale = UiScale.GetResolutionScale();
-                    var liveTextBoost = GetWindowedTextBoost();
-                    if (win != null &&
-                        (win.get_width() != this._layoutW ||
-                         win.get_height() != this._layoutH ||
+                    var liveDisplay = DisplayStamp.Read(base.root?.getScene());
+                    if (liveDisplay.Valid && (liveDisplay != this._menuDisplay ||
                          double.IsNaN(this._lastLayoutUiScale) ||
-                         System.Math.Abs(liveUiScale - this._lastLayoutUiScale) > 0.001 ||
-                         System.Math.Abs(liveTextBoost - this._lastLayoutTextBoost) > 0.001))
+                         System.Math.Abs(liveUiScale - this._lastLayoutUiScale) > 0.001))
                     {
                         this.onResize();
                     }
@@ -1429,15 +1239,28 @@ namespace DeadCellsMultiplayerMod.MultiplayerModUI.Connection
             {
                 clean();
             }
-            catch
+            catch (Exception ex)
             {
+                Log.Debug(ex, "[ConnectionUI] Title UI cleanup failed");
             }
             finally
             {
-                _lifecycle.MarkDisposed();
-                if (ReferenceEquals(Instance, this))
-                    Instance = null;
-                base.onDispose();
+                // The event list is process-wide and holds strong references.
+                // A new title screen creates a new UI. Only retire this one.
+                try
+                {
+                    EventSystem.RemoveReceiver(this);
+#if TOGETHER_QA
+                    QaMenuReceiver(false);
+#endif
+                }
+                finally
+                {
+                    _lifecycle.MarkDisposed();
+                    if (ReferenceEquals(Instance, this))
+                        Instance = null;
+                    base.onDispose();
+                }
             }
         }
 

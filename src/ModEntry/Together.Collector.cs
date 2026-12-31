@@ -47,7 +47,7 @@ public partial class ModEntry
     {
         RestoreStory();
         panel = null;
-        transitionItemId = null;
+        transitionWeapons = [];
         ClearPanelRound();
     }
 

@@ -34,7 +34,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                     s_playerCombatStateRevision++;
                 }
                 clientCachedAttackTargetByMob.Clear();
-                hostLastSentContactTargetUserIdByMob.Clear();
+                contactNotices.Clear();
             }
         }
 

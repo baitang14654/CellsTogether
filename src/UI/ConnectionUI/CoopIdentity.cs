@@ -175,7 +175,14 @@ namespace DeadCellsMultiplayerMod
         {
             // Only the selected host slot is load authority. A guest's local file
             // can neither satisfy this check nor block the host's own Continue.
-            return TryGetLocalContinueReadiness(out _,out reason);
+            if(!TryGetLocalContinueReadiness(out var world,out reason))return false;
+            if(ModEntry.SavedRoomContent(world) is {} required &&
+               !RoomDlc.Covers(NativeWorldContentMask(),required))
+            {
+                reason="此存档需要全队安装 "+RoomDlc.Describe(required & ~NativeWorldContentMask());
+                return false;
+            }
+            return true;
         }
 
         internal static bool CanClientAcceptContinueLaunchLocked(out string reason)

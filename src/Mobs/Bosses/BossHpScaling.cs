@@ -10,9 +10,13 @@ public static class BossHpScaling
     internal sealed class ScaleState
     {
         public int Party;
+        public bool Elite;
+        public long RuleRevision;
         public int BaseMaxLife;
         public int AppliedMaxLife;
         public double AppliedMultiplier;
+        internal int RoundedLife;
+        internal double ExactFraction;
     }
 
     internal readonly record struct SerializedScaleRecord(
@@ -48,6 +52,7 @@ public static class BossHpScaling
             {
                 state.Party = state.AppliedMaxLife = state.BaseMaxLife = 0;
                 state.AppliedMultiplier = 0;
+                state.RoundedLife = 0;
             }
         }
 
@@ -162,7 +167,25 @@ public static class BossHpScaling
         }
     }
 
-    internal static void RestoreUnserialized(Mob? mob, int fallbackParty)
+    internal static SavedHealth WithSerializedBases(SavedHealth snapshot)
+    {
+        if(snapshot.Ordinary>=1 && snapshot.Elite>=1 && snapshot.Boss>=1)return snapshot;
+        Dictionary<int,int>? bases=null;
+        lock(SerializedLock)
+        {
+            foreach(var (uid,record) in s_serializedScaleByUid)
+            {
+                var scale=record.AppliedMultiplier;
+                if(scale is >0 and <1 && record.BaseMaxLife>0 &&
+                   snapshot.Original(0,record.AppliedMaxLife,scale)!=record.BaseMaxLife &&
+                   (scale==snapshot.Ordinary||scale==snapshot.Elite||scale==snapshot.Boss))
+                    (bases??=new())[uid]=record.BaseMaxLife;
+            }
+        }
+        return snapshot with {Bases=bases};
+    }
+
+    internal static void RestoreUnserialized(Mob? mob,SavedHealth fallback)
     {
         if (mob == null)
             return;
@@ -192,7 +215,8 @@ public static class BossHpScaling
             if (found && TryMatchSerializedScaleCore(maxLife, in saved, out var matched))
             {
                 var state = StateFor(mob);
-                state.Party = matched.Party;
+                state.RuleRevision=-1;
+                state.Party=matched.Party;
                 state.BaseMaxLife = matched.BaseMaxLife;
                 state.AppliedMaxLife = matched.AppliedMaxLife;
                 state.AppliedMultiplier = matched.AppliedMultiplier;
@@ -200,8 +224,7 @@ public static class BossHpScaling
             }
         }
 
-        if (fallbackParty >= 2)
-            AdoptSaved(mob, fallbackParty);
+        AdoptSaved(mob,fallback);
     }
 
     internal static void NotifyVanillaInitLife(Mob? mob)
@@ -241,28 +264,78 @@ public static class BossHpScaling
         return true;
     }
 #endif
-    internal static void AdoptSaved(Mob mob,int party)
+    internal static void AdoptSaved(Mob mob,SavedHealth saved)
     {
-        if (party<2 || mob.maxLife<=0) return;
-        var mult=BossSyncHelpers.GetHpMultiplierForMob(mob,party);
+        int party=saved.Party;
+        if (party<1 || mob.maxLife<=0) return;
+        var mult=saved.Factor(BossSyncHelpers.HpClass(mob));
         if (!double.IsFinite(mult) || mult<=0) return;
         var state=StateFor(mob);
         if (state.AppliedMaxLife==mob.maxLife) return;
         state.AppliedMultiplier=mult;
+        state.Elite=mob.elite;
+        state.RuleRevision=-1;
         state.Party=party;
         state.AppliedMaxLife=mob.maxLife;
-        state.BaseMaxLife=Math.Max(1,(int)Math.Round(mob.maxLife/mult));
+        state.BaseMaxLife=saved.Original(mult<1&&saved.Bases!=null?mob.__uid:0,mob.maxLife,mult);
     }
 
-    internal static void EnsureScaled(Mob mob)
+    internal static int ArenaBasis(Mob mob)
+    {
+        var s=StateFor(mob);
+        return s.AppliedMaxLife==mob.maxLife && s.BaseMaxLife>0 ? s.BaseMaxLife:mob.maxLife;
+    }
+
+    internal static double ArenaFraction(Mob mob)=>Remaining(StateFor(mob),mob.life,mob.maxLife);
+
+    internal static void AdoptArena(Mob mob,ArenaHealth health,double? fraction=null)
+    {
+        if(mob.maxLife!=health.Max || mob.life<=0 || !health.Valid ||
+            !string.Equals(mob.GetType().Name,health.Kind,StringComparison.Ordinal))return;
+        var s=StateFor(mob);
+        s.BaseMaxLife=health.Basis;
+        s.AppliedMaxLife=health.Max;
+        s.AppliedMultiplier=(double)health.Max/health.Basis;
+        s.RoundedLife=mob.life;
+        s.ExactFraction=fraction ?? ArenaFrame.Parse(health)?.Fraction ?? mob.life/(double)mob.maxLife;
+        s.RuleRevision=-1;
+    }
+
+    // Carry the unrounded fraction over join/leave churn. Native damage or
+    // healing is a delta in units of the *current* bar. A different native
+    // maximum (phase change) establishes a new basis instead.
+    private static double Remaining(ScaleState state,int life,int max)
+    {
+        if(life<=0 || max<=0)return 0;
+        double ratio=state.AppliedMaxLife==max && state.RoundedLife>0 ?
+            state.ExactFraction+(life-state.RoundedLife)/(double)max:life/(double)max;
+        return System.Math.Clamp(ratio,0,1);
+    }
+
+    internal static int ScaleRemaining(ScaleState state,int life,int max,int next)
+    {
+        if(life<=0 || max<=0 || next<=0)return 0;
+        state.ExactFraction=Remaining(state,life,max);
+        return state.RoundedLife=System.Math.Clamp((int)System.Math.Round(next*state.ExactFraction),1,next);
+    }
+
+    private static int PartyFor(Mob mob,int fallback)=>
+        ModEntry.Instance is {FreeRoutes:true} mod && BossSyncHelpers.IsBossMob(mob) ?
+            mod.BossParty(mob._level,fallback) : fallback;
+
+    internal static void EnsureScaled(Mob mob, int? residentParty=null)
     {
         if (mob.life<=0 || mob.maxLife<=0) return;
+        int count=PartyFor(mob,residentParty ?? LobbySession.NetRef?.CombatPartySize ?? 1);
         if (ScaleStates.TryGetValue(mob,out var state) && state.AppliedMaxLife==mob.maxLife &&
-            state.Party==1+NetNode.ConnectedClientCount) return;
-        ScaleForMultiplayer(mob);
+            state.Party==count && state.Elite==mob.elite && state.RuleRevision==(LobbySession.NetRef?.CombatRuleRevision??0)) return;
+        ApplyScale(mob,count);
     }
 
-    public static void ScaleForMultiplayer(Mob mob)
+    public static void ScaleForMultiplayer(Mob mob) =>
+        ApplyScale(mob,PartyFor(mob,LobbySession.NetRef?.CombatPartySize ?? 1));
+
+    private static void ApplyScale(Mob mob, int playerCount)
     {
         if (mob == null || ModEntry.ResumingLevel)
             return;
@@ -271,10 +344,8 @@ public static class BossHpScaling
         // different max-life value and can multiply the same boss more than once before the first
         // host snapshot arrives.
         var net = DeadCellsMultiplayerMod.LobbySession.NetRef;
-        if (net == null || !net.IsAlive || !net.IsHost)
+        if (net == null || !net.IsAlive || !net.DrivesCombat)
             return;
-
-        var playerCount = 1 + NetNode.ConnectedClientCount;
 
         try
         {
@@ -286,6 +357,8 @@ public static class BossHpScaling
             var currentMaxLife = System.Math.Max(1, mob.maxLife);
             var currentLife = System.Math.Clamp(mob.life, 0, currentMaxLife);
             var state = StateFor(mob);
+            state.Elite=mob.elite;
+            state.RuleRevision=net.CombatRuleRevision;
 
             var (newLife, newMaxLife, baseMaxLife, changed) = ComputeScaledHpCore(
                 currentLife,
@@ -294,6 +367,8 @@ public static class BossHpScaling
                 state.AppliedMaxLife,
                 state.BaseMaxLife,
                 state.AppliedMultiplier);
+            if (BossSyncHelpers.IsBossMob(mob) && ModEntry.Instance is {FreeRoutes:true})
+                newLife=ScaleRemaining(state,currentLife,currentMaxLife,newMaxLife);
 
 #if TOGETHER_QA
             if (changed && (mob is Boss || mob.GetType().Name=="DoomBringer" || newMaxLife > 5000000))
@@ -302,6 +377,7 @@ public static class BossHpScaling
             if (!changed && state.AppliedMaxLife > 0 && currentMaxLife == state.AppliedMaxLife)
             {
                 state.Party = playerCount;
+                state.AppliedMultiplier=mult;
                 return;
             }
 

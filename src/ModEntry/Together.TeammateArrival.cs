@@ -60,7 +60,53 @@ public partial class ModEntry
         finally { replayDoor=false; }
     }
 
-    internal static bool IsNativeTeammateStand(Level level,int x,int y,int? anchorRoom)
+    // Materialize only the small set of hazards, never native proxy references.
+    // A downing can check up to 96 different samples against this one snapshot.
+    private readonly record struct StandBlock(int Left,int Top,int Right,int Bottom)
+    {
+        internal bool Contains(int x,int y)=>x>=Left && y>=Top && x<=Right && y<=Bottom;
+    }
+
+    private static IEnumerable<StandBlock> StandBlocks(Level level)=>CollectStandBlocks(level,null);
+
+    private static IEnumerable<StandBlock> CollectStandBlocks(Level level,Func<FloatingPlatform,bool>? verified)
+    {
+        var es=level.entities;
+        if(es==null || es.length>8000)
+        {
+            yield return new(int.MinValue,int.MinValue,int.MaxValue,int.MaxValue);
+            yield break;
+        }
+        for(int i=0;i<es.length;i++)
+        {
+            if(es.getDyn(i) is not Entity e || e.destroyed)continue;
+            if(e is FloatingPlatform f)
+            {
+                // #9112-14, #9116. A stationary floating floor can move under
+                // a corpse even when the hero reports zero vertical speed.
+                if(verified?.Invoke(f)==true)continue;
+                int floor=f.get_floorY();
+                yield return new(f.get_leftX(),floor-1,f.get_rightX()-1,floor);
+            }
+            else if(e is Elevator lift)
+            {
+                int left=lift.cx-lift.cWid/2;
+                yield return new(left,lift.cy-1,left+lift.cWid-1,lift.cy+1);
+            }
+            else if(e is dc.en.ltrap.Lava or dc.en.ltrap.LavaGiant)
+            {
+                int radius=(int)Math.Max(2,e.radius/24.0);
+                yield return new(e.cx-radius,e.cy-2,e.cx+radius,int.MaxValue);
+            }
+            else if(e is LevelTrap or FireWall)
+                yield return new(e.cx-2,e.cy-2,e.cx+2,e.cy+2);
+        }
+    }
+
+    internal static bool IsNativeTeammateStand(Level level,int x,int y,int? anchorRoom)=>
+        IsNativeTeammateStand(level,x,y,anchorRoom,null);
+
+    private static bool IsNativeTeammateStand(Level level,int x,int y,int? anchorRoom,StandBlock[]? blocks)
     {
         if(level.map is not {} map || !TeammateTravelPolicy.InInterior(x,y,map.wid,map.hei) ||
            map.getRoomAt(x,y) is not {} room ||
@@ -69,21 +115,11 @@ public partial class ModEntry
         int ceiling=map.getCeilY(x,y,true,true);
         if(!TeammateTravelPolicy.HasGroundAndHeadroom(y,floor,ceiling) ||
            !map.checkCollRect(x,y-1,1,2,false))return false;
-        var es=level.entities;
-        if(es==null || es.length>8000)return false;
-        // Be conservative near an actual native hazard entity rather than spawning
-        // a probe body (which could activate hidden rooms or deal damage).
-        for(int i=0;i<es.length;i++)
+        if(blocks!=null)
         {
-            if(es.getDyn(i) is not Entity e || e.destroyed || e is not (LevelTrap or FireWall))
-                continue;
-            double dx=Math.Abs(x-e.cx),dy=Math.Abs(y-e.cy);
-            if(e is dc.en.ltrap.Lava or dc.en.ltrap.LavaGiant)
-            {
-                if(dx<=Math.Max(2,e.radius/24.0) && y>=e.cy-2)return false;
-            }
-            else if(dx<=2 && dy<=2)return false;
+            foreach(var b in blocks)if(b.Contains(x,y))return false;
         }
+        else foreach(var b in StandBlocks(level))if(b.Contains(x,y))return false;
         return true;
     }
 

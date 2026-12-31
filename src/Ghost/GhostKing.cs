@@ -26,6 +26,7 @@ namespace DeadCellsMultiplayerMod.Ghost.GhostBase
     {
         private const string DefaultBodySkinId = "PrisonerDefault";
         public StringMap? animationTracks;
+        internal HSprite? LastPoseSprite;
 
         public Inventory? inventory;
         public HeroHead? head;
@@ -119,8 +120,12 @@ namespace DeadCellsMultiplayerMod.Ghost.GhostBase
         /// by environmental hazards such as Lighthouse's rising fire (which otherwise destroys and
         /// rebuilds GhostKing every frame until Level.update crashes with Null access ._infos).
         /// </summary>
+        // Only for a synchronous, read-only Weapon.canHit area query. No change to
+        // team, canBeHitBy, targeting, or native damage handling.
+        internal bool TestingPartyArea { get; set; }
+
         public override bool canBeHit() =>
-            Mobs.MobsSynchronization.MobsSynchronization.CanHostMobChooseRemotePlayer(this,null);
+            TestingPartyArea || Mobs.MobsSynchronization.MobsSynchronization.CanHostMobChooseRemotePlayer(this,null);
 
         public override bool canBeHitBy(Entity by) =>
             Mobs.MobsSynchronization.MobsSynchronization.CanHostMobChooseRemotePlayer(this,by);
@@ -1090,6 +1095,7 @@ namespace DeadCellsMultiplayerMod.Ghost.GhostBase
         /// </summary>
         internal void PrepareForNetworkTransition()
         {
+            global::DeadCellsMultiplayerMod.Mobs.MobsSynchronization.MobsSynchronization.ReleaseHybridPosition(this);
             _networkTransitionRetired = true;
             DisposeKingWeaponsManager();
             DisposeRemoteDiveAttack();
@@ -1180,7 +1186,10 @@ namespace DeadCellsMultiplayerMod.Ghost.GhostBase
                 int startFrame = 0;
                 bool stopAllAnims = true;
                 currentSprite.set(heroLib, group, Ref<int>.From(ref startFrame), Ref<bool>.From(ref stopAllAnims));
-                if (normalMap != null)
+                // KingSkin.initGfx can already have bound the target texture.
+                // HSprite #1921 compares native texture IDs, not proxy identity.
+                if (normalMap != null &&
+                    (currentSprite.getShader(NormalMap.Class) as NormalMap)?.texture__?.id != normalMap.id)
                     currentSprite.addOrUpdateNormalMapTexture(normalMap);
 
                 return true;

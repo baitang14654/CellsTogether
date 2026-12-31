@@ -49,12 +49,21 @@ public partial class InteractionSync
             return;
 
         var cache = GetInteractionCache(level);
-        PollLocalButtonCandidates(cache.Buttons);
-        PollLocalButtonCandidates(cache.TriggerButtons);
+        bool replaced = PollLocalButtonCandidates(level, cache.Buttons);
+        replaced |= PollLocalButtonCandidates(level, cache.TriggerButtons);
+        if (replaced)
+        {
+            // A despawn and a spawn can leave both list lengths unchanged. Establish
+            // the replacement's baseline now, before the next genuine rising edge.
+            RebuildInteractionCache(level);
+            PollLocalButtonCandidates(level, cache.Buttons);
+            PollLocalButtonCandidates(level, cache.TriggerButtons);
+        }
     }
 
-    private void PollLocalButtonCandidates(IReadOnlyList<Button> buttons)
+    private bool PollLocalButtonCandidates(Level level, IReadOnlyList<Button> buttons)
     {
+        bool replaced = false;
         for (var i = 0; i < buttons.Count; i++)
         {
             var button = buttons[i];
@@ -66,11 +75,17 @@ public partial class InteractionSync
             bool isActivated;
             try
             {
+                if (button.destroyed || button._level != level)
+                {
+                    replaced |= _buttonActivationState.Remove(button);
+                    continue;
+                }
                 isActivated = button.isActivated();
             }
             catch
             {
-                isActivated = false;
+                // Missing a sample is not evidence of a release.
+                continue;
             }
 
             if (!_buttonActivationState.TryGetValue(button, out var wasActivated))
@@ -85,6 +100,7 @@ public partial class InteractionSync
             if (!wasActivated && isActivated)
                 TrySendActivatorEvent(button,InterActivatorKind.Button);
         }
+        return replaced;
     }
 
     private void TrySendPressurePlateEvent(PressurePlate self) => TrySendActivatorEvent(self,InterActivatorKind.Plate);
@@ -118,9 +134,10 @@ public partial class InteractionSync
             choice.tier?.ToString()==tier && choice.isActivated()?choice:null;
     }
 
-    private Entity? ResolveActivator(Level level,InterPressurePlateEvent ev)
+    private Entity? ResolveActivator(Level level,InterPressurePlateEvent ev, bool refresh = true)
     {
         var cache=GetInteractionCache(level);
+        bool stale=false;
         Entity? best=null;
         InterActivatorKind bestKind=InterActivatorKind.Legacy;
         int candidates=0;
@@ -128,7 +145,7 @@ public partial class InteractionSync
         double bestSq=PlatePosTolerance*PlatePosTolerance;
         void Consider(Entity e, InterActivatorKind actual)
         {
-            if(e==null || e.destroyed || e._level!=level)return;
+            if(e==null || e.destroyed || e._level!=level){stale=true;return;}
             if(ev.Kind!=InterActivatorKind.Legacy && ev.Kind!=actual)return;
             if(ev.Kind==InterActivatorKind.RushTier && (e as BossRushTierButton)?.tier?.ToString()!=ev.Tier)return;
             var (ex,ey)=GetEntityPixelPos(e);
@@ -146,6 +163,12 @@ public partial class InteractionSync
         if(ev.Kind is InterActivatorKind.Plate or InterActivatorKind.Legacy)
             foreach(var p in cache.PressurePlates)Consider(p,InterActivatorKind.Plate);
         if(ev.Kind!=InterActivatorKind.Plate){Buttons(cache.Buttons);Buttons(cache.TriggerButtons);}
+        if(stale && refresh)
+        {
+            // Do not let a stale entry hide a new plate or turn a tied match into a unique one.
+            RebuildInteractionCache(level);
+            return ResolveActivator(level,ev,false);
+        }
         bool mixed=(candidates&(candidates-1))!=0;
         return !tied && best!=null && InterActivatorAddress.MayProject(ev.Kind,bestKind,mixed)?best:null;
     }
@@ -173,6 +196,42 @@ public partial class InteractionSync
         if(net.IsHost)PublishActivator(net,button,ev.LevelId,InterActivatorKind.RushTier,ev.Tier);
     }
 
+    // #8026 and #8028 branch on the concrete triggerer's type. Passing
+    // the receiving Hero makes #7969/#7970 seize *their* controls, even
+    // across the room. Use the linked mechanism as environmental source:
+    // native plate, warning, chain and weight, no pull on this machine.
+    private readonly HashSet<PulleyAttachPoint> _waitingPulleys=new();
+
+    private static bool ProjectPulley(Level level,PulleyAttachPoint plate)
+    {
+        if(plate.destroyed || plate._level!=level || !plate.active ||
+           plate.linkedTrap is not {destroyed:false,triggered:false} trap || trap._level!=level)
+            return true;
+        // #7968 creates the ball with initGfx. #7970 assumes it exists.
+        if(!trap.initialized || trap.ball==null || plate.spr==null || trap.triggerPlate==null)return false;
+        if(!trap.ball.destroyed && trap.triggerPlate==plate)plate.trigger(trap);
+        return true;
+    }
+
+    private void FlushPulleys(Level? level)
+    {
+        if(_waitingPulleys.Count==0 || level==null)return;
+        _applyingRemotePressurePlateEvents=true;
+        try
+        {
+            _waitingPulleys.RemoveWhere(plate=>
+            {
+                try{return ProjectPulley(level,plate);}
+                catch(Exception ex)
+                {
+                    _log.Warning(ex,"[InteractionSync] Delayed pulley activation failed");
+                    return true;
+                }
+            });
+        }
+        finally{_applyingRemotePressurePlateEvents=false;}
+    }
+
     private void ApplyRemotePressurePlateEvents(List<InterPressurePlateEvent> events)
     {
         var level = ModEntry.me?._level;
@@ -198,17 +257,17 @@ public partial class InteractionSync
                         continue;
 
                     var activator=ResolveActivator(level,ev);
-                    if(activator==null)continue;
+                    // A Temple switch cannot notify its map until the manager exists.
+                    // Keep the sequence available for a retry during level construction.
+                    if(activator==null || activator is ATSwitch && level.atManager==null)continue;
 
                     if (ev.Sequence > 0 && ev.UserId > 0)
                     {
                         var key = (activator, ev.UserId);
-                        if (_pressurePlateLastAppliedSequence.TryGetValue(key, out var lastSequence) &&
-                            ev.Sequence <= lastSequence)
-                        {
-                            continue;
-                        }
-                        _pressurePlateLastAppliedSequence[key] = ev.Sequence;
+                        var serial=new InteractionSequence(ev.Connection,ev.Sequence);
+                        if(!serial.Follows(LobbySession.NetRef?.InteractionLease(ev.UserId)??0,
+                            _pressurePlateLastAppliedSequence.GetValueOrDefault(key)))continue;
+                        _pressurePlateLastAppliedSequence[key]=serial;
                     }
 
                     try
@@ -224,7 +283,11 @@ public partial class InteractionSync
                                    now-last<RemotePlateRetriggerGuardMs)continue;
                                 _lastRemotePlateTriggerTickMs[plate]=now;
                             }
-                            plate.trigger(localHero);
+                            if(plate is PulleyAttachPoint rope)
+                            {
+                                if(!ProjectPulley(level,rope))_waitingPulleys.Add(rope);
+                            }
+                            else plate.trigger(localHero);
                         }
                         else if(activator is BossRushTierButton rush && LobbySession.NetRef is {} net)
                         {
@@ -232,7 +295,6 @@ public partial class InteractionSync
                         }
                         else if(activator is Button button && !button.isActivated())
                         {
-                            if(button is ATSwitch && level.atManager==null)continue;
                             if(button is not ATSwitch && button.GetType()!=typeof(Button))continue;
                             // f22406 invokes slot 131 BEFORE slot 130: latch + change native
                             // sprite/glow first (f22405/25101), then notify the map manager

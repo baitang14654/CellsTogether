@@ -45,6 +45,30 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             }
         }
 
+        // v35 Entity.applyAttackResult (#852) changes life at pc 207-209,
+        // then calls onDamage at 219, before onDie. Preserve the entry value
+        // only for the matching native invocation, including nested attacks.
+        [ThreadStatic] private static (Mob? Target, AttackData? Attack, int Life) activeDebit;
+
+        private static void SampleMobAttack(Hook_Entity.orig_applyAttackResult orig, Entity self, AttackData attack)
+        {
+            if (self is not Mob target || attack == null || LobbySession.NetRef is not {DrivesCombat:true})
+            {
+                orig(self,attack);
+                return;
+            }
+            var prior = activeDebit;
+            activeDebit = (target,attack,GetMobLifeOrFallback(target,0));
+            try
+            {
+#if TOGETHER_QA
+                ModEntry.Instance?.QaMobEntry(target,activeDebit.Life);
+#endif
+                orig(self,attack);
+            }
+            finally { activeDebit = prior; }
+        }
+
         private void Hook_Mob_onDamage(Hook_Mob.orig_onDamage orig, Mob self, AttackData i)
         {
             if (self is dc.en.mob.Shield && ReferenceEquals(activeShield,self))
@@ -52,7 +76,16 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                 orig(self,i);
                 return;
             }
+            // Keep prediction, hit construction and correction on their original
+            // inputs. Only the simulator's accounting uses the earlier sample.
             var preDamageLife = GetMobLifeOrFallback(self, 0);
+            int measuredBefore = preDamageLife;
+            if (activeDebit.Target is {} target && IsSameNativeEntity(target,self) &&
+                ModEntry.SameNativeProxy(activeDebit.Attack,i))
+            {
+                measuredBefore = activeDebit.Life;
+                activeDebit = default;
+            }
             var localAttack=i!=null && LobbySession.NetRef!=null && IsDamageFromLocalPlayer(i);
             #if TOGETHER_QA
             if(self?.elite==true && IsClient(LobbySession.NetRef))
@@ -72,10 +105,27 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             // Read the attack's construction input before vanilla resolves the hit: resolution
             // rewrites the per-target damage fields, and AttackData instances are recycled.
             var attackIntentDamage = ReadAttackIntentDamage(i);
+            // Capture provenance before a native onDamage can detach
+            // the source or recycle its AttackData. Only attach it to
+            // the very same generation and canonical recipient below.
+            int visitorGeneration=0;
+            var visit=localAttack && preSyncOk && self is dc.en.mob.boss.Queen queen &&
+                IsClient(LobbySession.NetRef) && TryGetCurrentLevelIdentityToken(out visitorGeneration)
+                ? ModEntry.Instance?.VisitorSource(queen,i!,cachedMobSyncId,visitorGeneration) : null;
+            int teamTarget = localAttack && preSyncOk && suppressMobHitSendDepth == 0 && !IsReplayingRemotePlayerHit &&
+                self!=null && LobbySession.NetRef is {DrivesCombat:true,CombatPartySize:>=2} && IsMobHostileToPlayers(self)
+                ? self.__uid : -1;
 
-            if (localAttack && preSyncOk && suppressMobHitSendDepth==0 && IsHost(LobbySession.NetRef))
-                remoteHitter.Remove(cachedMobSyncId);
-            orig(self, i);
+            var localClaim = localAttack && preSyncOk && suppressMobHitSendDepth==0 &&
+                !IsReplayingRemotePlayerHit && IsHost(LobbySession.NetRef)
+                ? remoteHitter.Begin(cachedMobSyncId,0) : default;
+            try { orig(self, i); }
+            finally
+            {
+                if(localClaim.Id>0)
+                    remoteHitter.Finish(localClaim,measuredBefore>0 &&
+                        (preDamageLife<measuredBefore || GetMobLifeOrFallback(self!,preDamageLife)<measuredBefore));
+            }
 
             try
             {
@@ -93,6 +143,23 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                 var suppressedClientLethal = isClient && WasClientMobDeathSuppressed(self);
                 var tookLifeDelta = self.life < preDamageLife || suppressedClientLethal;
                 var becameDead = self.life <= 0 || suppressedClientLethal;
+                // Prefer the first native debit. A chain reaction inside
+                // onDamage can have a separate owner and a separate receipt.
+                int measuredAfter = measuredBefore > preDamageLife ? preDamageLife : self.life;
+                bool actualLoss = measuredBefore > 0 && measuredAfter < measuredBefore;
+#if TOGETHER_QA
+                if(actualLoss)ModEntry.Instance?.QaMobDebit(self,measuredBefore,measuredAfter);
+#endif
+                if (net.DrivesCombat && localAttack && suppressMobHitSendDepth == 0 &&
+                    !IsReplayingRemotePlayerHit && actualLoss)
+                {
+                    ModEntry.Instance?.CountDamage(net, measuredBefore, measuredAfter);
+                    if (teamTarget >= 0)
+                        ModEntry.Instance?.RecordTeamHit(net, net.id, cachedMobSyncId, teamTarget, measuredBefore, measuredAfter, 0);
+                }
+                if(actualLoss && !becameDead && FloorOrigin(self,net) is {} site)
+                    ModEntry.Instance?.RecordFloorHealth(net,ModEntry.CurrentNativeWorld(currentLevel),site,
+                        FloorProgress.Fraction(self.life,self.maxLife));
                 bool shouldReport = false;
                 if (IsHost(net))
                 {
@@ -138,7 +205,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                     damageHint = TogetherCombat.ResolvedShieldDamage(preDamageLife,life,i.inflictedDmg);
                     if (!shouldReport || damageHint <= 0) return;
                 }
-                bool branch=isClient && HasResidentBranchPresentation(self);
+                bool branch=isClient && HasVerifiedResidentMob(self);
                 // A ZDoor can switch authority between hit and receipt, before
                 // the first resident snapshot arrives. Only the host knows which
                 // path to use. Preserve both native input and resolved damage.
@@ -149,7 +216,8 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
 
                 if (IsHost(net))
                 {
-                    if (localAttack && tookLifeDelta && !self.destroyed) RememberHit(self,net.id,preDamageLife-life);
+                    if (localAttack && actualLoss && !IsReplayingRemotePlayerHit && !self.destroyed)
+                        RememberHit(self,net.id,measuredBefore-System.Math.Max(0,measuredAfter));
                     var hx = GetWorldX(self);
                     var hy = GetWorldY(self);
                     var hitEvent = FormattableString.Invariant($"hit|{life}|0|0|{GetCurrentFrame(self):R}");
@@ -189,19 +257,19 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                         }
                     }
 
-                    var clientHitEvent=GuestHitEvent(self,life,damageHint,parkedDamage);
+                    if(!TryGetCurrentLevelIdentityToken(out var clientGen))return;
+                    var clientHitEvent=GuestHitEvent(net,clientGen,mobSyncId,self,life,damageHint,parkedDamage);
+                    if(visit!=null && clientGen==visitorGeneration && cachedMobSyncId==mobSyncId && damageHint>0)
+                        clientHitEvent+="|"+visit;
                     if (branch)
                         ModEntry.Instance?.FlushBranchLocationIfDue(net, Environment.TickCount64);
 #if TOGETHER_QA
-                    if(self.elite)Serilog.Log.Information("[QA655] Sending hit {Hit} branch={Branch} id={Id}",clientHitEvent,branch,mobSyncId);
+                    if(self.elite || Environment.GetEnvironmentVariable("TOGETHER_SCENARIO")=="relay")Serilog.Log.Information("[QA655] Sending hit {Hit} branch={Branch} id={Id}",clientHitEvent,branch,mobSyncId);
 #endif
-                    if (TryGetCurrentLevelIdentityToken(out var identityToken))
-                    {
-                        var clientUpdate = new NetNode.MobEventUpdate(mobSyncId, x, y, 0, SingleEvent(clientHitEvent), mobType, identityToken);
-                        MobSyncTrace.LogSendMobEvents(MobSyncNetRoleForTrace(net), SingleUpdate(clientUpdate));
-                        if (ModEntry.Instance?.HoldReflectedDamage(i,clientUpdate)!=true)
-                            net.SendMobEvents(SingleUpdate(clientUpdate));
-                    }
+                    var clientUpdate = new NetNode.MobEventUpdate(mobSyncId, x, y, 0, SingleEvent(clientHitEvent), mobType, clientGen);
+                    MobSyncTrace.LogSendMobEvents(MobSyncNetRoleForTrace(net), SingleUpdate(clientUpdate));
+                    if (ModEntry.Instance?.HoldReflectedDamage(i,clientUpdate)!=true)
+                        net.SendMobEvents(SingleUpdate(clientUpdate));
                 }
             }
             finally

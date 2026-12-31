@@ -26,7 +26,7 @@ public partial class ModEntry
                 localPerkPanel = ui;
                 if (!n.IsHost && Environment.TickCount64 >= nextPerkNotice)
                 {
-                    n.SendTogether($"perk|{Area}|1");
+                    n.SendTogether(PresenceWire.Perk(Area,true));
                     nextPerkNotice = Environment.TickCount64+400;
                 }
             }
@@ -38,7 +38,7 @@ public partial class ModEntry
             {
                 localPerkPanel = null;
                 nextPerkNotice = 0;
-                if (_net is {IsHost:false,IsAlive:true} n) n.SendTogether($"perk|{Area}|0");
+                if (_net is {IsHost:false,IsAlive:true} n) n.SendTogether(PresenceWire.Perk(Area,false));
             }
             orig(ui);
         };

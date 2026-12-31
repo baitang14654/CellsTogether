@@ -14,8 +14,13 @@ public partial class MobsSynchronization
     {
         internal NetNode? Session;
         internal int Token;
+        internal Dictionary<(nint Pointer,int Uid),FloorPlacement>? Starts;
+        internal bool Rejoining;
         internal readonly Dictionary<(nint Pointer,int Uid),ResidentMob> Identities=[];
         internal readonly Dictionary<int,NetNode.MobStateSnapshot> Deaths=[];
+        // Parked levels keep a HL entity alive but can lose its managed
+        // wrapper. Retain only coordinates under the same native lifetime.
+        internal Dictionary<(nint Pointer,int Uid),ShrineOrigin>? Shrines;
     }
     private sealed class ResidentMob(int id,double originX,double originY)
     {
@@ -62,7 +67,13 @@ public partial class MobsSynchronization
     {
         var scope=GetResidentScope(m._level,LobbySession.NetRef,generation);
         var key=ResidentKey(m);
-        if(scope!=null && key.Item1!=0 && scope.Identities.TryGetValue(key,out var old))return old.Id;
+        if(scope!=null && key.Item1!=0)
+        {
+            if(scope.Shrines is {} shrines && shrines.TryGetValue(key,out var origin) &&
+                !hostShrineOrigin.TryGetValue(m,out _))
+                hostShrineOrigin.AddOrUpdate(m,origin);
+            if(scope.Identities.TryGetValue(key,out var old))return old.Id;
+        }
         if(nextRuntimeSyncId<1)nextRuntimeSyncId=1;
         int id=nextRuntimeSyncId++;
         if(scope!=null && key.Item1!=0 && scope.Identities.Count<1600)
@@ -72,9 +83,14 @@ public partial class MobsSynchronization
 
     private static bool TryGetResidentOrigin(Mob m,int generation,out double x,out double y)
     {
-        if(GetResidentScope(m._level,LobbySession.NetRef,generation) is {} scope &&
-           scope.Identities.TryGetValue(ResidentKey(m),out var r))
-        {x=r.OriginX;y=r.OriginY;return true;}
+        if(GetResidentScope(m._level,LobbySession.NetRef,generation) is {} scope)
+        {
+            var key=ResidentKey(m);
+            if(scope.Starts!=null && scope.Starts.TryGetValue(key,out var birth))
+            {x=birth.X;y=birth.Y;return true;}
+            if(scope.Identities.TryGetValue(key,out var r))
+            {x=r.OriginX;y=r.OriginY;return true;}
+        }
         x=y=0;
         return false;
     }

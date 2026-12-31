@@ -14,22 +14,24 @@ public partial class ModEntry
     // that queue while a verified teammate is exploring it, never the level AI.
     private long nextDropSample;
     private int dropSerial;
-    private sealed record DropBinding(string Scope,string Kind,int X,int Y,Entity Entity);
+    private sealed record DropBinding(string Scope,string Kind,int X,int Y,Entity Entity,int DropId=0);
     private readonly Dictionary<int,DropBinding> replicaDrops=[];
     private readonly Dictionary<(string Scope,nint Ptr,int Uid),int> hostDropIds=[];
     private readonly Dictionary<int,long> missingDrops=[];
     private readonly Dictionary<(int Peer,long Lease,string Scope,string Kind,int X,int Y),
-        (WorldPickups.Receipt Receipt,long Until)> scatteredKeyReceipts=[];
+        (WorldPickups.Receipt Receipt,long Until,int Picker)> scatteredKeyReceipts=[];
     private readonly HashSet<int> retiredDrops=[];
     private readonly HashSet<int> matchedReceipts=[];
 
     private void ResetDynamicDrops()
     {
         hostDropIds.Clear();scatteredKeyReceipts.Clear();dropSerial=0;nextDropSample=0;
+        retiredScrolls.Clear();requestedDrop=0;requestedHandle=null;
         replicaDrops.Clear();missingDrops.Clear();retiredDrops.Clear();matchedReceipts.Clear();
     }
 
-    private static bool SharedDropKind(string kind)=>TogetherRules.Scroll(kind) || TogetherRules.Keys.Contains(kind);
+
+    private static bool SharedDropKind(string kind)=>FloorItemWire.Shareable(kind);
 
     private void TickDynamicDrops(NetNode n,Level here,string scope,long now)
     {
@@ -51,10 +53,16 @@ public partial class ModEntry
                 if(list.getDyn(i) is not Entity {destroyed:false} e || !JoinReturnPoint.ValidCell(e.cx,e.cy))continue;
                 bool blueprint=e is dc.en.loot.Blueprint;
                 string kind;
+                int source=0;
                 if(e is ItemDrop drop && !IsPersonalScrollEntity(drop) && SharedDropKind(kind=Kind(drop.item)))
                 {
                     if(area.StartsWith("Challenge@",StringComparison.Ordinal) && TogetherRules.Scroll(kind))continue;
-                    if(worldPickups.Get(area,TogetherRules.Scroll(kind)?"scroll":"key",e.cx,e.cy,kind)!=null)continue;
+                    if(TogetherRules.Scroll(kind))
+                    {
+                        source=NativeScrollId(drop);
+                        if(SpentItemScroll(area,drop))continue;
+                    }
+                    else if(worldPickups.Get(area,"key",e.cx,e.cy,kind)!=null)continue;
                 }
                 else if(e is dc.en.loot.Blueprint bp && bp.itemId?.ToString() is {} id && cellPrices.ContainsKey(id))kind=id;
                 else continue;
@@ -72,7 +80,7 @@ public partial class ModEntry
                     if(hostDropIds.Count>=4096)continue;
                     hostDropIds[key]=token=++dropSerial;
                 }
-                n.SendTogetherTo(peer,$"dropAt|{actorEpoch}|{area}|{token}|{(blueprint?"bp":"item")}|{kind}|{e.cx}|{e.cy}");
+                n.SendTogetherTo(peer,FloorItemWire.Drop(actorEpoch,area,token,blueprint,kind,e.cx,e.cy,source));
             }
         }
     }
@@ -87,7 +95,8 @@ public partial class ModEntry
             if(list.getDyn(i) is not Entity {destroyed:false} e || !DynamicDrop.InRange(e.cx,e.cy,x,y))continue;
             if(blueprint ? e is not dc.en.loot.Blueprint b || b.itemId?.ToString()!=kind :
                 e is not ItemDrop d || Kind(d.item)!=kind || IsPersonalScrollEntity(d))continue;
-            if(unbound && replicaDrops.Values.Any(r=>SameNativeProxy(r.Entity,e)))continue;
+            if(unbound && (replicaDrops.Values.Any(r=>SameNativeProxy(r.Entity,e)) ||
+                retiredScrolls.Contains(ScrollHandle(CurrentWorldScope,e))))continue;
             long distance=(e.cx-x)*(e.cx-x)+(e.cy-y)*(e.cy-y);
             if(distance>=best)continue;
             best=distance;nearest=e;
@@ -98,18 +107,17 @@ public partial class ModEntry
     private bool ReceiveDynamicDrop(NetNode n,int sender,string[] p)
     {
         if(p[0]!="dropAt")return false;
-        if(n.IsHost || sender!=1 || p.Length!=8 || !long.TryParse(p[1],out long epoch) || epoch<=0 || epoch!=actorEpoch ||
-           p[2]!=CurrentWorldScope || !int.TryParse(p[3],out int token) || token is <1 or >4096 || retiredDrops.Contains(token) ||
-           p[4] is not ("bp" or "item") || !int.TryParse(p[6],out int x) || !int.TryParse(p[7],out int y) ||
-           me?._level is not {destroyed:false,map:{} map} level || x<=0 || y<=0 || x>=map.wid || y>=map.hei)return true;
-        string kind=p[5];
-        bool bp=p[4]=="bp";
-        if(bp ? !cellPrices.ContainsKey(kind) || me.hasBlueprint(kind.AsHaxeString()) :
-            !SharedDropKind(kind) || worldPickups.Get(p[2],TogetherRules.Keys.Contains(kind)?"key":"scroll",x,y,kind)!=null)return true;
+        if(me?._level is not {destroyed:false,map:{} map} level ||
+           !FloorItemWire.FromHost(p,n.IsHost,sender,actorEpoch,CurrentWorldScope,map.wid,map.hei,
+               retiredDrops,cellPrices,out var notice))return true;
+        var (token,kind,bp,x,y,source)=notice;
+        if(bp ? me.hasBlueprint(kind.AsHaxeString()) :
+            TogetherRules.Scroll(kind)?worldPickups.Scroll(p[2],x,y,source)!=null :
+            worldPickups.Get(p[2],"key",x,y,kind)!=null)return true;
         Entity? e=null;
         if(replicaDrops.TryGetValue(token,out var bound))
         {
-            if(bound.Scope!=p[2] || bound.Kind!=kind)return true;
+            if(bound.Scope!=p[2] || bound.Kind!=kind || bound.DropId!=source)return true;
             if(!bound.Entity.destroyed && SameNativeProxy(bound.Entity._level,level))e=bound.Entity;
             else replicaDrops.Remove(token);
         }
@@ -133,7 +141,7 @@ public partial class ModEntry
             e.cancelVelocities();
             if(e.cx!=x || e.cy!=y)e.setPosCase(x,y,null,null);
         }
-        replicaDrops[token]=new(p[2],kind,x,y,e);
+        replicaDrops[token]=new(p[2],kind,x,y,e,source);
         return true;
     }
 
@@ -143,33 +151,51 @@ public partial class ModEntry
     {
         var exact=ExactPickup(scope,type,x,y,world,type=="key",kind);
         if(exact!=null)return NearPickup(exact,px,py)?exact:null;
+        if(FindFloorItem(type,kind,world,x,y,px,py,dynamic) is {} remote)return remote;
         if(!dynamic || !JoinReturnPoint.ValidCell(x,y) || !DynamicDrop.WithinReach(px,py,x,y) ||
            FindAuthoritativeLevel(world,true) is not {} level ||
-           NearbyDrop(level,kind,x,y,false,false) is not {} item ||
+           NearbyDrop(level,kind,x,y,false,false) is not {} item || !DynamicDrop.WithinReach(px,py,item.cx,item.cy) ||
            worldPickups.Get(scope,type,item.cx,item.cy,kind)!=null)return null;
         return new(kind,item,world,item.cx,item.cy);
     }
 
-    private void RetireReplicaDrop(WorldPickups.Receipt receipt)
+    private void RetireReplicaDrop(WorldPickups.Receipt receipt,(int X,int Y)? origin)
     {
         if(_net?.IsHost!=false || matchedReceipts.Contains(receipt.Ticket) || me?._level is not {} level)return;
-        foreach(var (token,b) in replicaDrops)
+        void Retire(Entity e)
         {
-            if(b.Scope!=receipt.Scope || b.Kind!=receipt.Kind || b.X!=receipt.X || b.Y!=receipt.Y)continue;
-            replicaDrops.Remove(token);retiredDrops.Add(token);
             matchedReceipts.Add(receipt.Ticket);
-            if(!b.Entity.destroyed && SameNativeProxy(b.Entity._level,level))
+            if(e.destroyed || !SameNativeProxy(e._level,level))return;
+            e.cancelVelocities();
+            if(e.cx!=receipt.X || e.cy!=receipt.Y)e.setPosCase(receipt.X,receipt.Y,null,null);
+            checkScrolls.Add(e);
+        }
+        bool BoundAt(int x,int y)
+        {
+            foreach(var (token,b) in replicaDrops)
             {
-                b.Entity.cancelVelocities();
-                if(b.Entity.cx!=b.X || b.Entity.cy!=b.Y)b.Entity.setPosCase(b.X,b.Y,null,null);
-                checkScrolls.Add(b.Entity);
+                if(b.DropId!=0 || b.Scope!=receipt.Scope || b.Kind!=receipt.Kind || b.X!=x || b.Y!=y)continue;
+                replicaDrops.Remove(token);
+                retiredDrops.Add(token);
+                Retire(b.Entity);
+                return true;
             }
+            return false;
+        }
+        if(BoundAt(receipt.X,receipt.Y) || !receipt.Dynamic)return;
+        var nearby=NearbyDrop(level,receipt.Kind,receipt.X,receipt.Y,false,true);
+        // Prefer the authoritative cell. Only a live confirmation names
+        // the old cell shared by the picker and other replicas.
+        if(origin is {} old && (nearby==null || nearby.cx!=receipt.X || nearby.cy!=receipt.Y))
+        {
+            if(BoundAt(old.X,old.Y))return;
+            if(NearbyDrop(level,receipt.Kind,old.X,old.Y,false,true) is {} prior &&
+               prior.cx==old.X && prior.cy==old.Y)Retire(prior);
+            // Neither named cell is a licence to move an unrelated third
+            // key. A later page repeats just the authoritative cell.
+            else matchedReceipts.Add(receipt.Ticket);
             return;
         }
-        if(!receipt.Dynamic || NearbyDrop(level,receipt.Kind,receipt.X,receipt.Y,false,true) is not {} e)return;
-        matchedReceipts.Add(receipt.Ticket);
-        e.cancelVelocities();
-        e.setPosCase(receipt.X,receipt.Y,null,null);
-        checkScrolls.Add(e);
+        if(nearby!=null)Retire(nearby);
     }
 }

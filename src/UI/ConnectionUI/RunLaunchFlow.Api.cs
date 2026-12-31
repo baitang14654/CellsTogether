@@ -12,8 +12,8 @@ internal static class RunLaunchFlow
     internal static void ReceiveRunLaunchExecutePayload(string payload)
         => LobbySession.ReceiveRunLaunchExecutePayload(payload);
 
-    internal static void ReceiveRunLaunchQueuedPayload(string payload)
-        => LobbySession.ReceiveRunLaunchQueuedPayload(payload);
+    internal static void ReceiveRunLaunchQueuedPayload(string payload,int sender,long lease)
+        => LobbySession.ReceiveRunLaunchQueuedPayload(payload,sender,lease);
 
     internal static void ReceiveRunLevelReadyPayload(string payload)
         => LobbySession.ReceiveRunLevelReadyPayload(payload);

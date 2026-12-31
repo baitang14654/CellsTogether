@@ -33,32 +33,24 @@ public sealed partial class NetNode
             gFlag = parsedBool;
     }
 
-    private static void ParseRoomPayload(string payload, out int? parsedId, out string levelId, out int roomId)
+    private static bool TryParseRoomPayload(string payload, out int? parsedId, out string levelId, out int roomId)
     {
         parsedId = null;
         levelId = string.Empty;
         roomId = -1;
-
-        if (string.IsNullOrWhiteSpace(payload))
-            return;
-
-        var parts = payload.Split('|');
-        if (parts.Length >= 3 &&
-            int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedRemoteId))
+        var parts = payload.Split('|', 4);
+        if (parts.Length == 3)
         {
-            parsedId = parsedRemoteId;
-            levelId = parts[1];
-            _ = int.TryParse(parts[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out roomId);
-            return;
+            if (!int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out var seat) ||
+                seat is < 1 or > 4) return false;
+            parsedId = seat;
         }
+        else if (parts.Length != 2) return false;
 
-        if (parts.Length >= 2)
-        {
-            levelId = parts[0];
-            _ = int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out roomId);
-        }
+        levelId = parts[^2];
+        return !string.IsNullOrWhiteSpace(levelId) && levelId.Length <= MaxIdentityFieldChars &&
+               int.TryParse(parts[^1], NumberStyles.Integer, CultureInfo.InvariantCulture, out roomId) && roomId >= 0;
     }
-
 
     private static void ParseHeadAnimPayload(string payload, out int? parsedId, out string animName)
     {
@@ -78,123 +70,48 @@ public sealed partial class NetNode
             animName = parts[startIndex];
     }
 
-    private static void ParseWeaponPayload(string payload, out int? parsedId, out string kind, out int slot, out int permanentId, out int? ammo)
+    // INV and ATK share the same item prefix. An untagged item is still supported, as
+    // are actions without ammunition and older attacks without an explicit action.
+    private static bool TryParseWeaponPayload(string payload, bool attack, out int? parsedId, out string kind,
+        out int slot, out int permanentId, out int? ammo, out RemoteAttackAction action)
     {
         parsedId = null;
         kind = string.Empty;
-        slot = -1;
-        permanentId = 0;
+        slot = permanentId = 0;
         ammo = null;
-
-        var parts = payload.Split('|');
-        var startIndex = 0;
-        if (parts.Length >= 2 &&
-            int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out var idValue))
-        {
-            parsedId = idValue;
-            startIndex = 1;
-        }
-
-        if (parts.Length > startIndex)
-            kind = parts[startIndex];
-
-        if (parts.Length > startIndex + 1 &&
-            int.TryParse(parts[startIndex + 1], NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedSlot))
-            slot = parsedSlot;
-
-        if (parts.Length > startIndex + 2 &&
-            int.TryParse(parts[startIndex + 2], NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedPermanent))
-            permanentId = parsedPermanent;
-
-        if (parts.Length > startIndex + 3 &&
-            int.TryParse(parts[startIndex + 3], NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedAmmo))
-            ammo = parsedAmmo;
-    }
-
-    private static void ParseAttackPayload(
-        string payload,
-        out int? parsedId,
-        out string kind,
-        out int slot,
-        out int permanentId,
-        out int? ammo,
-        out RemoteAttackAction action)
-    {
-        ParseWeaponPayload(payload, out parsedId, out kind, out slot, out permanentId, out ammo);
         action = RemoteAttackAction.Attack;
-
-        var parts = payload.Split('|');
-        var startIndex = 0;
-        if (parts.Length >= 2 &&
-            int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out _))
+        var parts = payload.Split('|', 7);
+        int i = 0;
+        if (int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out var id))
         {
-            startIndex = 1;
+            if (id is < 1 or > 4) return false;
+            parsedId = id;
+            i++;
         }
 
-        var firstOptionalIndex = startIndex + 3;
-        var actionIndex = -1;
-        if (parts.Length > firstOptionalIndex)
+        if (parts.Length - i < 3 || string.IsNullOrWhiteSpace(parts[i])) return false;
+        kind = parts[i++];
+        if (!int.TryParse(parts[i++], NumberStyles.Integer, CultureInfo.InvariantCulture, out slot) ||
+            !int.TryParse(parts[i++], NumberStyles.Integer, CultureInfo.InvariantCulture, out permanentId)) return false;
+
+        if (i < parts.Length && int.TryParse(parts[i], NumberStyles.Integer, CultureInfo.InvariantCulture, out var count))
         {
-            if (int.TryParse(parts[firstOptionalIndex], NumberStyles.Integer, CultureInfo.InvariantCulture, out _))
-                actionIndex = firstOptionalIndex + 1;
-            else
-                actionIndex = firstOptionalIndex;
+            ammo = count;
+            i++;
         }
-
-        if (actionIndex >= 0 && parts.Length > actionIndex)
-            action = ParseAttackActionToken(parts[actionIndex]);
-    }
-
-    private static RemoteAttackAction ParseAttackActionToken(string? rawAction)
-    {
-        if (string.IsNullOrWhiteSpace(rawAction))
-            return RemoteAttackAction.Attack;
-
-        var action = rawAction.Trim();
-        if (action.Equals("INT", StringComparison.OrdinalIgnoreCase) ||
-            action.Equals("INTERRUPT", StringComparison.OrdinalIgnoreCase) ||
-            action.Equals("I", StringComparison.OrdinalIgnoreCase) ||
-            action.Equals("1", StringComparison.OrdinalIgnoreCase))
+        if (i == parts.Length) return true;
+        if (!attack || i != parts.Length - 1) return false;
+        var token = parts[i].Trim();
+        if (token.Equals("INT", StringComparison.OrdinalIgnoreCase) ||
+            token.Equals("INTERRUPT", StringComparison.OrdinalIgnoreCase) ||
+            token.Equals("I", StringComparison.OrdinalIgnoreCase) || token == "1")
         {
-            return RemoteAttackAction.Interrupt;
+            action = RemoteAttackAction.Interrupt;
+            return true;
         }
-
-        return RemoteAttackAction.Attack;
-    }
-
-    private static void ParseHpPayload(string payload, out int? parsedId, out int life, out int maxLife, out int lif, out int bonusLife, out int recover)
-    {
-        parsedId = null;
-        life = 0;
-        maxLife = 0;
-        lif = 0;
-        bonusLife = 0;
-        recover = 0;
-
-        var parts = payload.Split('|');
-        var startIndex = 0;
-        if (parts.Length >= 6 &&
-            int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out var idValue))
-        {
-            parsedId = idValue;
-            startIndex = 1;
-        }
-
-        if (parts.Length > startIndex &&
-            int.TryParse(parts[startIndex], NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedLife))
-            life = parsedLife;
-        if (parts.Length > startIndex + 1 &&
-            int.TryParse(parts[startIndex + 1], NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedMaxLife))
-            maxLife = parsedMaxLife;
-        if (parts.Length > startIndex + 2 &&
-            int.TryParse(parts[startIndex + 2], NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedLif))
-            lif = parsedLif;
-        if (parts.Length > startIndex + 3 &&
-            int.TryParse(parts[startIndex + 3], NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedBonusLife))
-            bonusLife = parsedBonusLife;
-        if (parts.Length > startIndex + 4 &&
-            int.TryParse(parts[startIndex + 4], NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedRecover))
-            recover = parsedRecover;
+        return token.Equals("ATK", StringComparison.OrdinalIgnoreCase) ||
+               token.Equals("ATTACK", StringComparison.OrdinalIgnoreCase) ||
+               token.Equals("A", StringComparison.OrdinalIgnoreCase) || token == "0";
     }
 
     private static void ParseCoopStatePayload(string payload, out string coopId, out bool hasContinueSave)
@@ -244,6 +161,7 @@ public sealed partial class NetNode
             if (!double.TryParse(parts[3], NumberStyles.Float, CultureInfo.InvariantCulture, out var y))
                 continue;
 
+            if (!double.IsFinite(x) || !double.IsFinite(y))continue;
             string type;
             try
             {
@@ -300,7 +218,8 @@ public sealed partial class NetNode
             var dx = parts.Length > 11 && double.TryParse(parts[11], NumberStyles.Float, CultureInfo.InvariantCulture, out var pdx) ? pdx : 0.0;
             var dy = parts.Length > 12 && double.TryParse(parts[12], NumberStyles.Float, CultureInfo.InvariantCulture, out var pdy) ? pdy : 0.0;
 
-            states.Add(new MobStateSnapshot(index, x, y, dir, life, maxLife, animPayload, type, statePayload, generation, time, dx, dy));
+            if (MobWireCodec.FiniteMotion(x,y,time,dx,dy))
+                states.Add(new MobStateSnapshot(index, x, y, dir, life, maxLife, animPayload, type, statePayload, generation, time, dx, dy));
         }
 
         return states;
@@ -335,7 +254,10 @@ public sealed partial class NetNode
             var dx = parts.Length > 7 && double.TryParse(parts[7], NumberStyles.Float, CultureInfo.InvariantCulture, out var pdx) ? pdx : 0.0;
             var dy = parts.Length > 8 && double.TryParse(parts[8], NumberStyles.Float, CultureInfo.InvariantCulture, out var pdy) ? pdy : 0.0;
 
-            moves.Add(new MobMoveSnapshot(index, x, y, dir, animPayload, generation, time, dx, dy));
+            if (index < 0 || !MobWireCodec.FiniteMotion(x,y,time,dx,dy))
+                continue;
+            int focus = parts.Length == 10 && parts[9] is "2" or "3" or "4" ? parts[9][0] - '0' : 0;
+            moves.Add(new MobMoveSnapshot(index, x, y, dir, animPayload, generation, time, dx, dy, focus));
         }
 
         return moves;
@@ -362,9 +284,7 @@ public sealed partial class NetNode
             return false;
         if (!int.TryParse(parts[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out var hp))
             return false;
-        if (!double.TryParse(parts[3], NumberStyles.Float, CultureInfo.InvariantCulture, out var x))
-            return false;
-        if (!double.TryParse(parts[4], NumberStyles.Float, CultureInfo.InvariantCulture, out var y))
+        if (!TryCoordinate(parts[3], out var x) || !TryCoordinate(parts[4], out var y))
             return false;
 
         var generation = 0;
@@ -381,7 +301,7 @@ public sealed partial class NetNode
         return true;
     }
 
-    private static bool TryParseMobDiePayload(string payload, int? senderId, bool forceSenderId, out MobDie die)
+    private static bool TryParseMobDiePayload(string payload, int? senderId, bool forceSenderId, out MobDie die, CombatSeat? seat=null)
     {
         die = default;
         if (string.IsNullOrWhiteSpace(payload))
@@ -400,9 +320,7 @@ public sealed partial class NetNode
 
         if (!int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out var mobIndex))
             return false;
-        if (!double.TryParse(parts[2], NumberStyles.Float, CultureInfo.InvariantCulture, out var x))
-            return false;
-        if (!double.TryParse(parts[3], NumberStyles.Float, CultureInfo.InvariantCulture, out var y))
+        if (!TryCoordinate(parts[2], out var x) || !TryCoordinate(parts[3], out var y))
             return false;
 
         var generation = 0;
@@ -423,37 +341,40 @@ public sealed partial class NetNode
         }
 
         int killer=0;
-        if(parsedUserId==1 && parts.Length>6)
-            int.TryParse(parts[6],NumberStyles.None,CultureInfo.InvariantCulture,out killer);
+        // A delegated simulator is authenticated by the room and the current
+        // envelope. Keep its identity, never credit an actor on another floor.
+        if(seat!=null && (!seat.Delegated || !forceSenderId || senderId!=seat.Owner ||
+            !seat.Contains(seat.Owner) || generation!=seat.World.Generation || mobIndex<=0))return false;
+        if(parts.Length==7 && int.TryParse(parts[6],NumberStyles.None,CultureInfo.InvariantCulture,out int credit) &&
+           credit is >=1 and <=4 && (seat==null ? parsedUserId==1 : seat.Contains(credit)))killer=credit;
         die = new MobDie(parsedUserId, mobIndex, x, y, generation, type,killer);
         return true;
     }
 
-    private static bool TryParseMobAttackPayload(string payload, out MobAttack attack)
+    private static bool TryReadMobSkill(string encoded, out string skill)
+    {
+        try { skill = Uri.UnescapeDataString(encoded); }
+        catch (UriFormatException) { skill = string.Empty; return false; }
+        return !string.IsNullOrWhiteSpace(skill) && skill.AsSpan().IndexOfAny('\r', '\n', '\0') < 0;
+    }
+
+    internal static bool TryParseMobAttackPayload(string payload, out MobAttack attack, bool strict=false)
     {
         attack = default;
         if (string.IsNullOrWhiteSpace(payload))
             return false;
 
         var parts = payload.Split(',');
-        if (parts.Length < 7)
+        if (parts.Length is < 7 or > 10 || parts[2] is not ("0" or "1") || parts[3] is not ("0" or "1"))
+            return false;
+        if (strict && (parts.Length != 10 ||
+            parts[7] is not ("0" or "2" or "3" or "4") || parts[8] is not ("-1" or "0" or "1")))
             return false;
 
         if (!int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out var mobIndex))
             return false;
 
-        string skillId;
-        try
-        {
-            skillId = Uri.UnescapeDataString(parts[1]);
-        }
-        catch
-        {
-            skillId = parts[1];
-        }
-
-        if (string.IsNullOrWhiteSpace(skillId))
-            return false;
+        if (!TryReadMobSkill(parts[1], out var skillId) || skillId.Length > 440) return false;
 
         var requiresTargetInArea = parts[2] == "1";
         var hasData = parts[3] == "1";
@@ -466,22 +387,13 @@ public sealed partial class NetNode
             data = parsedData;
         }
 
-        if (!double.TryParse(parts[5], NumberStyles.Float, CultureInfo.InvariantCulture, out var x))
+        if (!TryCoordinate(parts[5], out var x) || !TryCoordinate(parts[6], out var y)) return false;
+
+        int targetUserId = 0, dir = 0, generation = 0;
+        if (parts.Length > 7 && !int.TryParse(parts[7], NumberStyles.Integer, CultureInfo.InvariantCulture, out targetUserId) ||
+            parts.Length > 8 && !int.TryParse(parts[8], NumberStyles.Integer, CultureInfo.InvariantCulture, out dir) ||
+            parts.Length > 9 && !int.TryParse(parts[9], NumberStyles.Integer, CultureInfo.InvariantCulture, out generation))
             return false;
-        if (!double.TryParse(parts[6], NumberStyles.Float, CultureInfo.InvariantCulture, out var y))
-            return false;
-
-        var targetUserId = 0;
-        if (parts.Length > 7)
-            int.TryParse(parts[7], NumberStyles.Integer, CultureInfo.InvariantCulture, out targetUserId);
-
-        var dir = 0;
-        if (parts.Length > 8)
-            int.TryParse(parts[8], NumberStyles.Integer, CultureInfo.InvariantCulture, out dir);
-
-        var generation = 0;
-        if (parts.Length > 9)
-            int.TryParse(parts[9], NumberStyles.Integer, CultureInfo.InvariantCulture, out generation);
 
         attack = new MobAttack(mobIndex, skillId, requiresTargetInArea, data, x, y, targetUserId, dir, generation: generation);
         return true;
@@ -495,40 +407,19 @@ public sealed partial class NetNode
             return false;
 
         var parts = ev.Split('|');
-        if (parts.Length < 8)
+        int attackSeq = 0;
+        if (parts.Length is < 8 or > 9 || !TryReadMobSkill(parts[1], out var skillId) ||
+            !double.TryParse(parts[2], NumberStyles.Float, CultureInfo.InvariantCulture, out var blockSec) ||
+            !double.IsFinite(blockSec) ||
+            !double.TryParse(parts[3], NumberStyles.Float, CultureInfo.InvariantCulture, out var forcedDirSec) ||
+            !double.IsFinite(forcedDirSec) || parts[4] is not ("0" or "1") ||
+            !int.TryParse(parts[5], NumberStyles.Integer, CultureInfo.InvariantCulture, out var dataVal) ||
+            !int.TryParse(parts[6], NumberStyles.Integer, CultureInfo.InvariantCulture, out var targetUserId) ||
+            !int.TryParse(parts[7], NumberStyles.Integer, CultureInfo.InvariantCulture, out var attackDir) ||
+            parts.Length == 9 && !int.TryParse(parts[8], NumberStyles.Integer, CultureInfo.InvariantCulture, out attackSeq))
             return false;
-
-        string skillId;
-        try
-        {
-            skillId = Uri.UnescapeDataString(parts[1]);
-        }
-        catch
-        {
-            skillId = parts[1];
-        }
-
-        if (string.IsNullOrWhiteSpace(skillId))
-            return false;
-
-        if (!double.TryParse(parts[2], NumberStyles.Float, CultureInfo.InvariantCulture, out var blockSec))
-            blockSec = 0;
-        if (!double.TryParse(parts[3], NumberStyles.Float, CultureInfo.InvariantCulture, out var forcedDirSec))
-            forcedDirSec = 0;
         var requiresTargetInArea = parts[4] == "1";
-        var dataVal = 0;
-        int.TryParse(parts[5], NumberStyles.Integer, CultureInfo.InvariantCulture, out dataVal);
         int? data = dataVal != 0 ? dataVal : null;
-        var targetUserId = 0;
-        int.TryParse(parts[6], NumberStyles.Integer, CultureInfo.InvariantCulture, out targetUserId);
-        var attackDir = 0;
-        if (parts.Length > 7)
-            int.TryParse(parts[7], NumberStyles.Integer, CultureInfo.InvariantCulture, out attackDir);
-
-        // Phase 3 (optional): per-boss monotonic attack sequence for deterministic replay/reorder drop.
-        var attackSeq = 0;
-        if (parts.Length > 8)
-            int.TryParse(parts[8], NumberStyles.Integer, CultureInfo.InvariantCulture, out attackSeq);
 
         attack = new MobAttack(index, skillId, requiresTargetInArea, data, x, y, targetUserId, attackDir != 0 ? attackDir : dir, blockSec, forcedDirSec, type ?? string.Empty, generation, attackSeq);
         return true;
@@ -561,7 +452,10 @@ public sealed partial class NetNode
            resolvedDamage<0))return false;
         if(userId==1 && parts.Length>4)
             double.TryParse(parts[4], NumberStyles.Float, CultureInfo.InvariantCulture, out hostFrame);
-        hit = new MobHit(userId, index, life, x, y, mobType ?? string.Empty, generation, damageHint,hitSerial,hostFrame,resolvedDamage);
+        // An old peer ignores the optional #8753 source classification.
+        var queenTag=parts.Length==6 && hitSerial>0 && parts[5].Length is >=9 and <=45 &&
+            parts[5].StartsWith("q.",StringComparison.Ordinal)?parts[5]:null;
+        hit = new MobHit(userId, index, life, x, y, mobType ?? string.Empty, generation, damageHint,hitSerial,hostFrame,resolvedDamage,queenTag);
         return true;
     }
 
@@ -586,9 +480,7 @@ public sealed partial class NetNode
 
             if (!int.TryParse(baseParts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out var index))
                 continue;
-            if (!double.TryParse(baseParts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out var x))
-                continue;
-            if (!double.TryParse(baseParts[2], NumberStyles.Float, CultureInfo.InvariantCulture, out var y))
+            if (!TryCoordinate(baseParts[1], out var x) || !TryCoordinate(baseParts[2], out var y))
                 continue;
             if (!int.TryParse(baseParts[3], NumberStyles.Integer, CultureInfo.InvariantCulture, out var dir))
                 continue;
@@ -674,7 +566,7 @@ public sealed partial class NetNode
             return false;
 
         var parts = payload.Split('|');
-        if (parts.Length !=13)
+        if (parts.Length !=14 || !DoorReceipt.Parse(parts[13],out var receipt))
             return false;
 
         if (!long.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out var sequence) || sequence <= 0)
@@ -700,18 +592,18 @@ public sealed partial class NetNode
         else if(destLayout!=0)return false;
         var source=new NativeWorldWitness(run,parts[3],seed,branch,generation,layout);
         if(!source.IsValid || after>=0 && parts[4].Length==0)return false;
-        commit=new ExitTransitionCommit(sequence,doorCx,doorCy,parts[3],parts[4],source,after,destSeed,destLayout);
+        commit=new ExitTransitionCommit(sequence,doorCx,doorCy,parts[3],parts[4],source,after,destSeed,destLayout,receipt);
         return true;
     }
 
-    private static bool TryParseExitReadyPayload(string payload, int? senderId, bool forceSenderId, out ExitReadyState state)
+    internal static bool TryParseExitReadyPayload(string payload, int? senderId, bool forceSenderId, out ExitReadyState state)
     {
         state = default;
         if (string.IsNullOrWhiteSpace(payload))
             return false;
 
         var parts = payload.Split('|');
-        if (parts.Length < 7)
+        if (parts.Length != 9)
             return false;
 
         int parsedUserId = 0;
@@ -736,13 +628,18 @@ public sealed partial class NetNode
         if (!TryParseBool(parts[6], out var isOnScreen))
             return false;
 
-        // Field 7 (level id) is optional so a peer that omits it still parses; the consumer treats
-        // an empty level id as "unknown, assume current".
-        var levelId = parts.Length >= 8 ? ClampProtocolText(parts[7], MaxIdentityFieldChars) : string.Empty;
-
-        state = new ExitReadyState(parsedUserId, doorCx, doorCy, pressed, insideCircle, isOutOfGame, isOnScreen, levelId);
+        if (parsedUserId>4 || doorCx is <0 or >50000 || doorCy is <0 or >50000 ||
+            !NativeWorldRecipe.Name(parts[7],64) || !DoorConsent.Parse(parts[8],out var consent) ||
+            pressed!=(consent.Token>0) || pressed && !insideCircle)return false;
+        state = new ExitReadyState(parsedUserId, doorCx, doorCy, pressed, insideCircle, isOutOfGame, isOnScreen, parts[7],consent);
         return true;
     }
+
+    // Invariant parsing also succeeds for NaN and overflowing exponents.
+    // Reject them before queueing or relaying any spatial interaction.
+    private static bool TryCoordinate(string field, out double value) =>
+        double.TryParse(field, NumberStyles.Float, CultureInfo.InvariantCulture, out value) &&
+        double.IsFinite(value);
 
     private static bool TryParsePlayerDownPayload(string payload, int? senderId, bool forceSenderId, out PlayerDownState state)
     {
@@ -764,9 +661,9 @@ public sealed partial class NetNode
 
         if (!TryParseBool(parts[1], out var isDowned))
             return false;
-        if (!double.TryParse(parts[2], NumberStyles.Float, CultureInfo.InvariantCulture, out var x))
+        if (!TryCoordinate(parts[2], out var x))
             return false;
-        if (!double.TryParse(parts[3], NumberStyles.Float, CultureInfo.InvariantCulture, out var y))
+        if (!TryCoordinate(parts[3], out var y))
             return false;
 
         var levelId = parts[4] ?? string.Empty;
@@ -779,10 +676,11 @@ public sealed partial class NetNode
         var headY = 0d;
         var hasHeadAnim = false;
         string? headAnim = null;
-        if (parts.Length >= 7 &&
-            double.TryParse(parts[5], NumberStyles.Float, CultureInfo.InvariantCulture, out var parsedHeadX) &&
-            double.TryParse(parts[6], NumberStyles.Float, CultureInfo.InvariantCulture, out var parsedHeadY))
+        if (parts.Length >= 7)
         {
+            if (!TryCoordinate(parts[5], out var parsedHeadX) ||
+                !TryCoordinate(parts[6], out var parsedHeadY))
+                return false;
             hasHeadPosition = true;
             headX = parsedHeadX;
             headY = parsedHeadY;
@@ -847,9 +745,9 @@ public sealed partial class NetNode
         if (userId <= 0)
             return false;
 
-        if (!double.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out var x))
+        if (!TryCoordinate(parts[1], out var x))
             return false;
-        if (!double.TryParse(parts[2], NumberStyles.Float, CultureInfo.InvariantCulture, out var y))
+        if (!TryCoordinate(parts[2], out var y))
             return false;
 
         var action = (parts[3] ?? string.Empty).Trim();
@@ -884,8 +782,8 @@ public sealed partial class NetNode
         // Backwards compatibility: old packets were simply X|Y.
         if (parts.Length == 2)
         {
-            if (!double.TryParse(parts[0], NumberStyles.Float, CultureInfo.InvariantCulture, out var legacyX) ||
-                !double.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out var legacyY))
+            if (!TryCoordinate(parts[0], out var legacyX) ||
+                !TryCoordinate(parts[1], out var legacyY))
             {
                 return false;
             }
@@ -901,8 +799,8 @@ public sealed partial class NetNode
         if (userId <= 0)
             return false;
 
-        if (!double.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out var x) ||
-            !double.TryParse(parts[2], NumberStyles.Float, CultureInfo.InvariantCulture, out var y))
+        if (!TryCoordinate(parts[1], out var x) ||
+            !TryCoordinate(parts[2], out var y))
         {
             return false;
         }
@@ -940,11 +838,11 @@ public sealed partial class NetNode
         if (userId <= 0)
             return false;
 
-        if (!double.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out var anchorX) ||
-            !double.TryParse(parts[2], NumberStyles.Float, CultureInfo.InvariantCulture, out var anchorY) ||
+        if (!TryCoordinate(parts[1], out var anchorX) ||
+            !TryCoordinate(parts[2], out var anchorY) ||
             !long.TryParse(parts[3], NumberStyles.Integer, CultureInfo.InvariantCulture, out var sequence) ||
-            !double.TryParse(parts[4], NumberStyles.Float, CultureInfo.InvariantCulture, out var targetY) ||
-            !double.TryParse(parts[5], NumberStyles.Float, CultureInfo.InvariantCulture, out var platformY) ||
+            !TryCoordinate(parts[4], out var targetY) ||
+            !TryCoordinate(parts[5], out var platformY) ||
             !TryParseBool(parts[6], out var moving))
         {
             return false;
@@ -954,8 +852,7 @@ public sealed partial class NetNode
             ? (parts[7] ?? string.Empty).Replace("\r", string.Empty).Replace("\n", string.Empty).Trim()
             : string.Empty;
 
-        if (sequence<=0 || levelId.Length==0 || !double.IsFinite(anchorX) || !double.IsFinite(anchorY) ||
-            !double.IsFinite(targetY) || !double.IsFinite(platformY)) return false;
+        if (sequence<=0 || levelId.Length==0) return false;
         ev = new InterElevatorStateEvent(userId, anchorX, anchorY, sequence, targetY, platformY, moving, levelId);
         return true;
     }
@@ -977,8 +874,8 @@ public sealed partial class NetNode
         // Backwards compatibility: old packets were simply X|Y.
         if (parts.Length == 2)
         {
-            if (!double.TryParse(parts[0], NumberStyles.Float, CultureInfo.InvariantCulture, out var legacyX) ||
-                !double.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out var legacyY))
+            if (!TryCoordinate(parts[0], out var legacyX) ||
+                !TryCoordinate(parts[1], out var legacyY))
             {
                 return false;
             }
@@ -995,8 +892,8 @@ public sealed partial class NetNode
         if (userId <= 0)
             return false;
 
-        if (!double.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out var x) ||
-            !double.TryParse(parts[2], NumberStyles.Float, CultureInfo.InvariantCulture, out var y))
+        if (!TryCoordinate(parts[1], out var x) ||
+            !TryCoordinate(parts[2], out var y))
         {
             return false;
         }
@@ -1009,7 +906,6 @@ public sealed partial class NetNode
             ? (parts[4] ?? string.Empty).Replace("\r", string.Empty).Replace("\n", string.Empty).Trim()
             : string.Empty;
 
-        if(!double.IsFinite(x) || !double.IsFinite(y))return false;
         var kind=InterActivatorKind.Legacy;
         var tier=string.Empty;
         if(parts.Length==6 && (sequence<=0 || levelId.Length==0 ||
@@ -1028,9 +924,9 @@ public sealed partial class NetNode
         if (parts.Length < 2)
             return false;
 
-        if (!double.TryParse(parts[0], NumberStyles.Float, CultureInfo.InvariantCulture, out var x))
+        if (!TryCoordinate(parts[0], out var x))
             return false;
-        if (!double.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out var y))
+        if (!TryCoordinate(parts[1], out var y))
             return false;
 
         var levelId = parts.Length >= 3 ? (parts[2] ?? string.Empty) : string.Empty;
@@ -1048,9 +944,9 @@ public sealed partial class NetNode
         if (parts.Length < 2)
             return false;
 
-        if (!double.TryParse(parts[0], NumberStyles.Float, CultureInfo.InvariantCulture, out var x))
+        if (!TryCoordinate(parts[0], out var x))
             return false;
-        if (!double.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out var y))
+        if (!TryCoordinate(parts[1], out var y))
             return false;
 
         var levelId = parts.Length >= 3 ? (parts[2] ?? string.Empty) : string.Empty;
@@ -1068,42 +964,13 @@ public sealed partial class NetNode
         if (parts.Length < 2)
             return false;
 
-        if (!double.TryParse(parts[0], NumberStyles.Float, CultureInfo.InvariantCulture, out var x))
+        if (!TryCoordinate(parts[0], out var x))
             return false;
-        if (!double.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out var y))
+        if (!TryCoordinate(parts[1], out var y))
             return false;
 
         var levelId = parts.Length >= 3 ? (parts[2] ?? string.Empty) : string.Empty;
         ev = new InterTeleportEvent(x, y, levelId);
-        return true;
-    }
-
-    private static bool TryParseBossHeroTeleportPayload(string payload, int? senderId, bool forceSenderId, out BossHeroTeleportEvent ev)
-    {
-        ev = default;
-        if (string.IsNullOrWhiteSpace(payload))
-            return false;
-
-        var parts = payload.Split('|');
-        if (parts.Length < 4)
-            return false;
-
-        int userId;
-        if (!int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out userId))
-            userId = senderId ?? 0;
-        if (forceSenderId && senderId.HasValue)
-            userId = senderId.Value;
-        if (userId <= 0)
-            return false;
-
-        if (!double.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out var x))
-            return false;
-        if (!double.TryParse(parts[2], NumberStyles.Float, CultureInfo.InvariantCulture, out var y))
-            return false;
-        if (!int.TryParse(parts[3], NumberStyles.Integer, CultureInfo.InvariantCulture, out var dir))
-            return false;
-
-        ev = new BossHeroTeleportEvent(userId, x, y, dir);
         return true;
     }
 
@@ -1117,9 +984,9 @@ public sealed partial class NetNode
         if (parts.Length < 2)
             return false;
 
-        if (!double.TryParse(parts[0], NumberStyles.Float, CultureInfo.InvariantCulture, out var x))
+        if (!TryCoordinate(parts[0], out var x))
             return false;
-        if (!double.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out var y))
+        if (!TryCoordinate(parts[1], out var y))
             return false;
 
         var levelId = parts.Length >= 3 ? (parts[2] ?? string.Empty) : string.Empty;
@@ -1141,9 +1008,9 @@ public sealed partial class NetNode
         if (string.IsNullOrEmpty(action) || (action != "show" && action != "close"))
             return false;
 
-        if (!double.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out var x))
+        if (!TryCoordinate(parts[1], out var x))
             return false;
-        if (!double.TryParse(parts[2], NumberStyles.Float, CultureInfo.InvariantCulture, out var y))
+        if (!TryCoordinate(parts[2], out var y))
             return false;
 
         var levelId = parts.Length >= 4 ? (parts[3] ?? string.Empty) : string.Empty;
@@ -1161,9 +1028,9 @@ public sealed partial class NetNode
         if (parts.Length < 3)
             return false;
 
-        if (!double.TryParse(parts[0], NumberStyles.Float, CultureInfo.InvariantCulture, out var x))
+        if (!TryCoordinate(parts[0], out var x))
             return false;
-        if (!double.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out var y))
+        if (!TryCoordinate(parts[1], out var y))
             return false;
         if (!int.TryParse(parts[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out var addInt))
             return false;
@@ -1183,58 +1050,8 @@ public sealed partial class NetNode
         out bool hasDir,
         out string? levelId,
         out long positionSequence)
-    {
-        remoteId = 0;
-        rx = 0;
-        ry = 0;
-        dir = 0;
-        hasDir = false;
-        levelId = null;
-        positionSequence = 0;
+        => PositionWire.Parse(line,senderId,out remoteId,out rx,out ry,out dir,out hasDir,out levelId,out positionSequence);
 
-        var parts = line.Split('|');
-        if (parts.Length >= 4 &&
-            int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedRemoteIdWithDir) &&
-            double.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out var cxWithDir) &&
-            double.TryParse(parts[2], NumberStyles.Float, CultureInfo.InvariantCulture, out var cyWithDir) &&
-            int.TryParse(parts[3], NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedDir))
-        {
-            remoteId = parsedRemoteIdWithDir;
-            rx = cxWithDir;
-            ry = cyWithDir;
-            dir = parsedDir < 0 ? -1 : parsedDir > 0 ? 1 : 0;
-            hasDir = true;
-            if (parts.Length >= 5 && !string.IsNullOrWhiteSpace(parts[4]))
-                levelId = parts[4].Trim();
-            if (parts.Length >= 6)
-                long.TryParse(parts[5], NumberStyles.Integer, CultureInfo.InvariantCulture, out positionSequence);
-            return true;
-        }
-
-        if (parts.Length >= 3 &&
-            int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedRemoteId) &&
-            double.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out var cx) &&
-            double.TryParse(parts[2], NumberStyles.Float, CultureInfo.InvariantCulture, out var cy))
-        {
-            remoteId = parsedRemoteId;
-            rx = cx;
-            ry = cy;
-            return true;
-        }
-
-        if (parts.Length == 2 &&
-            double.TryParse(parts[0], NumberStyles.Float, CultureInfo.InvariantCulture, out var cxFallback) &&
-            double.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out var cyFallback) &&
-            senderId.HasValue)
-        {
-            remoteId = senderId.Value;
-            rx = cxFallback;
-            ry = cyFallback;
-            return true;
-        }
-
-        return false;
-    }
     private static bool TryParseBool(string text, out bool value)
     {
         if (string.Equals(text, "1", StringComparison.OrdinalIgnoreCase) || string.Equals(text, "true", StringComparison.OrdinalIgnoreCase))

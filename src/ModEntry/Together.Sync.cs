@@ -11,9 +11,10 @@ namespace DeadCellsMultiplayerMod;
 
 public partial class ModEntry
 {
-    internal bool AwaitingScroll => choice!=null || ticket!=0 || pendingChoices.Count>0;
+    private readonly HashSet<TierSelect> personalTierDialogs=[];
+    internal bool AwaitingScroll => personalTierDialogs.Count>0 || choice!=null || ticket!=0 || localScrollRequest!=null;
+    private bool openingSavedPicker;
     private TierSelect? choice;
-    private ChoiceRound? round => authorityScrolls.GetValueOrDefault(CurrentWorldScope)?.Ballot;
     private int choiceIndex;
     private readonly ScrollLedger scrolls = new();
     private int ticket => scrolls.Ticket;
@@ -24,7 +25,6 @@ public partial class ModEntry
     private readonly HashSet<TierSelect> released = [];
     private readonly HashSet<dc.Entity> checkScrolls = [];
     private long nextSend;
-    private readonly Dictionary<string,HostScrollRound> authorityScrolls = [];
     private (string Scope,string Spot,long Until)? localScrollRequest;
     private long liveRoundUntil;
     private readonly HashSet<int> online=[];
@@ -32,29 +32,26 @@ public partial class ModEntry
     {
         online.Clear();n.CopyConnectedClientIdsTo(online);online.Add(1);
     }
-    // Preserve overlapping native dialogs (supporting 2+ simultaneous scrolls), including their exact tier choices.
-    private readonly List<(TierSelect Ui,string Spot,int Index,bool Voted)> pendingChoices = [];
-    private readonly Dictionary<int,long> remoteScrollBusy = [];
+    private readonly Dictionary<int,(long Seat,long Until)> remoteScrollBusy=[];
     private long nextDialogAt;
 
     internal bool HasAnyScrollActivity()
     {
-        if (AwaitingScroll || round != null)
+        if (AwaitingScroll)
             return true;
         if (remoteScrollBusy.Count == 0)
             return false;
         var now = Environment.TickCount64;
-        foreach (var until in remoteScrollBusy.Values)
-            if (now < until)
-                return true;
+        if(_net is not {} net || DoorGroup(net) is not {} group)return false;
+        foreach(var (peer,busy) in remoteScrollBusy)
+            if(now<busy.Until && busy.Seat==group.Epoch && ConfirmedSeatMember(net,group,peer))return true;
         return false;
     }
 
     private void NotifyScrollBusy(NetNode? n, bool busy)
     {
-        if (n is not { IsAlive: true, IsHost: false } || string.IsNullOrEmpty(Area))
-            return;
-        n.SendTogether($"scrollBusy|{Area}|{(busy ? 1 : 0)}");
+        if(n is not {IsAlive:true,IsHost:false,LocalSeat:{} seat} || actorEpoch<=0 || !seat.Contains(1))return;
+        n.SendTogether(PresenceWire.Scroll(actorEpoch,seat.Epoch,busy));
     }
     private dc.pr.Level? worldScopeLevel;
     private int worldScopeRunSeed, worldScopeMapSeed;
@@ -80,34 +77,44 @@ public partial class ModEntry
     private string Area => me?._level?.map?.id?.ToString() ?? "";
     private static string Kind(InventItem? item) => item?._itemData?.id?.ToString() ?? "";
     private static string Spot(string name,dc.Entity? e) => $"{name}:{e?.cx ?? -1}:{e?.cy ?? -1}";
-    private static bool ParseSpot(string s,out string kind,out int x,out int y)
-    {
-        x = y = 0;
-        var parts = s.Split(':');
-        kind = parts[0];
-        return parts.Length == 3 && int.TryParse(parts[1],out x) && int.TryParse(parts[2],out y)
-            && x is >= -1 and <= 50000 && y is >= -1 and <= 50000;
-    }
+    private static bool ParseSpot(string s,out string kind,out int x,out int y) =>
+        PickupWire.Spot(s,out kind,out x,out y);
 
     private void InstallTogether()
     {
+        InstallPartySounds();
+        InstallPartyAttacks();
+        Hook__TierSelect.__constructor__ += (orig,ui,hero,source,item) =>
+        {
+            orig(ui,hero,source,item);
+#if TOGETHER_QA
+            QaTierConstructed(ui);
+            Logger.Information("[ScrollQA] TierSelect item={Item} source={Source} personal={Personal}",Kind(item),source?.GetType().Name,IsPersonalScrollEntity(source));
+#endif
+            if(!openingSavedPicker && hero==me && _net?.IsAlive==true && LobbySession._inActualRun)
+            {
+                personalTierDialogs.Add(ui);
+                personalNextSend=0;
+                NotifyScrollBusy(_net,true);
+            }
+        };
         Hook_TierSelect.update += TierUpdate;
         Hook_TierSelect.validate += TierValidate;
         Hook_TierSelect.checkForFastCancel += (orig,ui) => { if (ui != choice) orig(ui); };
         Hook_TierSelect.onDispose += (orig,ui) =>
         {
-            if (ui == choice)
+            if(ui==choice)
             {
-                choice = null;
-                choiceSpot = "";
-                voted = false;
-                if (pendingChoices.Count == 0 && ticket == 0)
-                    NotifyScrollBusy(_net, false);
+                choice=null;choiceSpot="";voted=false;
+                if(picking!=null)FinishRound(ticket,activeSpot,false);
             }
-            for (int i = pendingChoices.Count - 1; i >= 0; i--)
-                if (pendingChoices[i].Ui == ui) pendingChoices.RemoveAt(i);
+            if(resumedPersonalDialog==ui)resumedPersonalDialog=null;
+            if(personalTierDialogs.Remove(ui) && !AwaitingScroll)NotifyScrollBusy(_net,false);
             released.Remove(ui);
             orig(ui);
+#if TOGETHER_QA
+            QaTierRetired(ui);
+#endif
         };
         // The reward popup can outlive its level. Its onValidate callback calls
         // Game.resume even after the level's LightedLayers have been disposed.
@@ -120,12 +127,15 @@ public partial class ModEntry
             }
             orig(level);
         };
-        // Keep Boot and modal UI running while combat simulation is suspended.
+        // Only recovery can suspend this level. An individual scroll or
+        // trade menu must leave other players' enemies and projectiles alive.
+        InstallIndividualTime();
+        InstallEndings();
         Hook_Level.update += (orig,level) =>
         {
             // Stop only the currently played world's simulation. Boot, native
             // menus, camera drawing and the recovery protocol continue to tick.
-            if(level==me?._level && (choice!=null || TradeFreezesWorld || ShouldPauseNativeWorld(level)))
+            if(level==me?._level && (ShouldPauseNativeWorld(level) || PauseOwnMap(level) || finale is {Done:true} && RoomEndingActive))
             {
 #if TOGETHER_QA
                 Qa6412ObserveLevelTick(level,true);
@@ -143,6 +153,8 @@ public partial class ModEntry
             orig(level,entity);
             Mobs.MobsSynchronization.MobsSynchronization.ObserveProvisionalReplicaEffect(level,entity);
             bool inCurrentLevel = SameNativeProxy(level, me?._level);
+            if(entity is ItemDrop or dc.en.loot.PreciousItem && _net is {IsAlive:true})
+                nextRuneScan=0; // inspect only after the native constructor has returned
             if (inCursedChestDropDepth > 0 && entity is ItemDrop && inCurrentLevel)
                 personalScrollDrops.Add(entity);
             if (entity is Bullet or Grenade && _net?.IsAlive==true && inCurrentLevel && registeredShots.Count<256)
@@ -156,9 +168,18 @@ public partial class ModEntry
         Hook_UpgradeShrine.canBeActivated += (orig,shrine,hero) =>
             !AlreadyCollected(shrine) && orig(shrine,hero);
         Hook_UpgradeShrine.onActivate += (orig,e,h,held) =>
-        {if(h!=me || !TryStartLocalScroll(e))orig(e,h,held);};
+        {
+#if TOGETHER_QA
+            QaScrollFocus(h,e,"shrine");
+#endif
+            if(h==me && _net?.IsAlive==true && LobbySession._inActualRun && e.item==null)return;
+            if(h!=me || !TryStartLocalScroll(e))orig(e,h,held);
+        };
         Hook_ItemDrop.onActivate += (orig,e,h,held) =>
         {
+#if TOGETHER_QA
+            QaScrollFocus(h,e,"floor");
+#endif
             if (h == me && ItemDropCanReachPickItem(e, h, held) &&
                 (TryStartLocalScroll(e) || TryPreemptKeyItemDrop(e))) return;
             orig(e,h,held);
@@ -180,6 +201,7 @@ public partial class ModEntry
         InstallVisuals();
         InstallLocalPerks();
         InstallShots();
+        InstallGardenFuses();
         InstallAttackCues();
         InstallWorldInter();
         InstallSharedTraversal();
@@ -188,6 +210,9 @@ public partial class ModEntry
     private void ClearRoom()
     {
         safeGroundLevel=null;safeGround=null;belowLevelSince=nextGroundSample=0;
+        picking=null;
+        holdTicket=0;
+        if(choice!=null)DiscardTier(choice);
         choice = null;
         localScrollRequest=null;
         liveRoundUntil=0;
@@ -196,16 +221,21 @@ public partial class ModEntry
         voted = false;
         releasing = null;
         released.Clear();
+        personalTierDialogs.Clear();
+        resumedPersonalDialog=null;
         scrolls.ClearLevel();
         checkScrolls.Clear();
-        pendingChoices.Clear();
         remoteScrollBusy.Clear();
         nextDialogAt = 0;
         ResetKeys();
+        ClearSignalMarkers();
+        pendingSounds.Clear();
+        gameSounds.Clear();
         ClearVisuals();
         ClearShots();
         ClearAttackCues();
         ClearWorldInter();
+        ResetGathering();
         worldScopeLevel=null;
         worldScope="";
         ClearPanelRound();
@@ -220,27 +250,29 @@ public partial class ModEntry
         inputLine = null;
     }
 
-    private void DiscardTier(TierSelect ui)
+    private void DiscardTier(TierSelect ui,bool owned=false)
     {
-        if (released.Add(ui)) ui.destroy();
+        if(!released.Add(ui))return;
+        // TierSelect starts Game.modalPause. Its disposal only removes the
+        // controller and HUD. Vanilla normally resumes inside validate(),
+        // which a deliberate F7/timeout/canceled transaction must not call.
+        bool ours=ui==choice || personalTierDialogs.Contains(ui) || owned;
+        bool mayResume=ours && !ui.closing && !IsRemoteKingTransitionActive &&
+            me is {destroyed:false,_level:{destroyed:false} active} && SameNativeProxy(ui.hero,me) &&
+            active.game?.curLevel==active && active.game is {curCine:null,wasModalPause:true} &&
+            !ChoosingPerk && !UsingCollector && !TradeSealed &&
+            travelMenu is not {destroyed:false,shouldClose:false} &&
+            dc.ui.ModalPopUp.Class.ME is not {destroyed:false,closing:false} &&
+            (choice==null || choice==ui) && personalTierDialogs.All(other=>other==ui || other.destroyed);
+        ui.destroy();
+        if(!mayResume || me?._level is not {destroyed:false,game:{wasModalPause:true} game})return;
+        game.resume();
+        modalMenuOpen=false;
     }
 
-    private bool HasPendingChoiceSpot(string spot)
-    {
-        for (int i = 0; i < pendingChoices.Count; i++)
-            if (pendingChoices[i].Spot == spot) return true;
-        return false;
-    }
-
-    private bool HasPendingChoiceUi(TierSelect ui)
-    {
-        for (int i = 0; i < pendingChoices.Count; i++)
-            if (pendingChoices[i].Ui == ui) return true;
-        return false;
-    }
-
-    // A mouse click can validate before the first update. Both hooks must use the
-    // same registration path, including for a stale native dialog after an end.
+    // Only a persisted offer creates a multiplayer picker. Scripted and
+    // personal TierSelect instances must never wait for a non-existent
+    // floor pickup, even if the native item happens to be AnyUp.
     private bool PrepareTier(TierSelect ui)
     {
         if (ui.sourceEnt is { destroyed:false } source && source._level!=null && me?._level!=null &&
@@ -249,38 +281,13 @@ public partial class ModEntry
             DiscardTier(ui);
             return false;
         }
-        if (HasPendingChoiceUi(ui)) return false;
-        if (ui == choice || ui.closing) return true;
-        var n = _net;
-        if (n?.IsAlive != true || n.id < 1 || me == null || ui.hero != me || !LobbySession._inActualRun)
-            return true;
-        var kind = Kind(ui.ii);
-        if (!TogetherRules.Scroll(kind)) return true;
-        if (IsPersonalScrollEntity(ui.sourceEnt)) return true;
-        if (IsRemoteKingTransitionActive || MultiplayerModUI.LevelExit.LevelExitSync.Active?.IsTransitionInProgress == true)
+        if(ui==choice || ui.closing || _net?.IsAlive!=true || !LobbySession._inActualRun)return true;
+        if(ui.sourceEnt is UpgradeShrine or ItemDrop && !IsPersonalScrollEntity(ui.sourceEnt) &&
+           TogetherRules.Scroll(Kind(ui.ii)) && AlreadyCollected(ui.sourceEnt))
         {
             DiscardTier(ui);
             return false;
         }
-        var origin=ui.sourceEnt ?? me;
-        var spot=ScrollLedger.RewardKey(Area,kind,origin.cx,origin.cy);
-        if (TakenScroll(CurrentWorldScope,spot) || scrolls.Spent(spot) || choiceSpot == spot || HasPendingChoiceSpot(spot))
-        {
-            DiscardTier(ui);
-            return false;
-        }
-        if (choice != null)
-        {
-            // Stash concurrent local scroll dialog cleanly so it opens right after the active round.
-            if (ui.root != null) ui.root.visible = false;
-            pendingChoices.Add((ui, spot, ui.curTierId, false));
-            QueueLocalScroll(n,spot);
-            return false;
-        }
-        choice = ui;
-        choiceSpot = spot;
-        nextSend = 0;
-        QueueLocalScroll(n,spot);
         return true;
     }
 
@@ -289,12 +296,18 @@ public partial class ModEntry
         // Native closing animations can run for several frames after validate.
         if (released.Contains(ui)) { if (ui.closing) orig(ui); return; }
         if (!PrepareTier(ui)) return;
-        if (ui==choice && ticket==0) return; // provisional native menu is never authoritative
+        if(ui==choice && holdTicket==ticket && ticket>0)return;
         if (ui == choice && voted)
         {
             ui.curTierId = choiceIndex;
-            ui.title?.set_text("等待其他玩家选择…".AsHaxeString());
+            ui.title?.set_text("正在保存你的选择…".AsHaxeString());
             return;
+        }
+        if(ui==choice && CanDeferCurrent())
+        {
+            long seconds=Math.Max(1,(liveRoundUntil-Environment.TickCount64+999)/1000);
+            ui.title?.set_text($"选择属性    F7 暂缓    {seconds} 秒后自动保留".AsHaxeString());
+            if(me!=null && !me.controlsLocked(Ref<bool>.Null))me.lockControlsS(.12);
         }
         orig(ui);
     }
@@ -304,18 +317,38 @@ public partial class ModEntry
         if (ui == releasing)
         {
             releasing = null;
+#if TOGETHER_QA
+            QaTierValidation(ui,"commit");
+#endif
             orig(ui);
+#if TOGETHER_QA
+            QaTierValidation(ui,"return");
+#endif
             return;
         }
-        if (released.Contains(ui) || !PrepareTier(ui)) return;
+        if(ui.destroyed || released.Contains(ui) || !PrepareTier(ui))return;
+        if(ui.closing && personalTierDialogs.Contains(ui))return;
         if (choice != ui || _net?.IsAlive != true)
         {
+#if TOGETHER_QA
+            QaTierValidation(ui,"native");
+#endif
             orig(ui);
+#if TOGETHER_QA
+            QaTierValidation(ui,"return");
+#endif
+            if(personalTierDialogs.Contains(ui) && ui.closing)personalNextSend=0;
             return;
         }
-        if (ticket==0 || activeSpot!=choiceSpot)return;
+        if (ticket==0 || holdTicket==ticket || activeSpot!=choiceSpot)return;
         if (!voted)
         {
+            if(picking is {} r)
+            {
+                pickColor=SelectedColor(ui,ui.curTierId);
+                if(!DeferredScrollBook.Permitted(r.Kind,pickColor))return;
+                liveRoundUntil=Environment.TickCount64+7500;
+            }
             voted = true;
             choiceIndex = ui.curTierId;
             nextSend = 0;
@@ -337,6 +370,7 @@ public partial class ModEntry
         string scope = level == me?._level ? CurrentWorldScope : FingerprintScope(CurrentNativeWorld(level));
         if (scope.Length == 0) return false;
         string area = level.map?.id?.ToString() ?? "";
+        if(entity is ItemDrop drop && area!="Challenge")return SpentItemScroll(scope,drop);
         return TakenScroll(scope, ScrollLedger.RewardKey(area, kind, entity.cx, entity.cy));
     }
 
@@ -351,77 +385,40 @@ public partial class ModEntry
 
     private void OpenRemote(string spot)
     {
-        if (scrolls.Spent(spot)) return;
-        if (!ParseSpot(spot,out var kind,out int x,out int y) || !TogetherRules.Scroll(kind)) return;
-        for (int i = 0; i < pendingChoices.Count; i++)
+        if(choice!=null || picking is not {} receipt || receipt.Ticket!=ticket || scrolls.Spent(spot,receipt.DropId) ||
+           !ParseSpot(spot,out var kind,out _,out _) || !DeferredScrollBook.Eligible(kind))return;
+        var item=InventItem.Class.fromItem(kind.AsHaxeString(),null);
+        if(item?._itemData==null)return;
+        // The ground entity has already been retired. Both validation and
+        // its delayed effect need a live native source for the animation.
+        openingSavedPicker=true;
+        try
         {
-            if (pendingChoices[i].Spot != spot) continue;
-            var prior = pendingChoices[i];
-            pendingChoices.RemoveAt(i);
-            if (choice != null && choice != prior.Ui)
-            {
-                if (choice.root != null) choice.root.visible = false;
-                pendingChoices.Add((choice, choiceSpot, choiceIndex, voted));
-            }
-            choice = prior.Ui;
-            if (choice.root != null) choice.root.visible = true;
-            choiceSpot = prior.Spot;
-            choiceIndex = prior.Index;
-            voted = prior.Voted;
-            nextSend = 0;
-            return;
+            choice=new TierSelect(me,me,item);
+            choiceSpot=spot;
+            NotifyScrollBusy(_net,true);
         }
-        var source = FindScroll(x,y);
-        var local=source==null?null:ScrollItem(source);
-        var item = Kind(local)==kind ? local : InventItem.Class.fromItem(kind.AsHaxeString(),null);
-        if (item?._itemData == null) return;
-        if (choice != null)
-        {
-            if(SameScrollSite(choiceSpot,spot))DiscardTier(choice);
-            else
-            {
-                pendingChoices.Add((choice,choiceSpot,choiceIndex,voted));
-                if (choice.root != null) choice.root.visible = false;
-            }
-            voted = false;
-        }
-        for(int i=pendingChoices.Count-1;i>=0;i--)
-            if(SameScrollSite(pendingChoices[i].Spot,spot))
-            {
-                var wrong=pendingChoices[i].Ui;pendingChoices.RemoveAt(i);DiscardTier(wrong);
-            }
-        // applyItemPickEffect reads sourceEnt.globalSprX even for synthetic rewards.
-        choice = new TierSelect(me,source ?? me,item);
-        choiceSpot = spot;
+        finally { openingSavedPicker=false; }
     }
 
     private bool FinishRound(int number,string spot,bool grant)
     {
         if (!scrolls.Finish(number,spot)) return false;
+        holdTicket=0;
+        picking=null;
         nextDialogAt = Environment.TickCount64 + 850;
         liveRoundUntil=0;
-        remoteScrollBusy.Clear();
-        for (int i = pendingChoices.Count - 1; i >= 0; i--)
-        {
-            if (!SameScrollSite(pendingChoices[i].Spot,spot)) continue;
-            var paused = pendingChoices[i];
-            pendingChoices.RemoveAt(i);
-            DiscardTier(paused.Ui);
-        }
+        if(localScrollRequest==null)NotifyScrollBusy(_net,false);
 
         var source = ParseSpot(spot,out _,out int x,out int y) ? FindScroll(x,y) : null;
         if (source != null) checkScrolls.Add(source);
-        if (_net is { IsAlive: true, IsHost: true } hostNet)
-            BroadcastHostGameTime(hostNet, force: true);
         if (choice == null || choiceSpot != spot) return true;
         var ui = choice;
         choice = null;
         choiceSpot = "";
         bool commit = grant && voted;
         voted = false;
-        if (pendingChoices.Count == 0)
-            NotifyScrollBusy(_net, false);
-        if (!commit) { DiscardTier(ui); return true; }
+        if (!commit) { DiscardTier(ui,owned:true); return true; }
         if (!released.Add(ui)) return true;
         try
         {
@@ -442,10 +439,22 @@ public partial class ModEntry
         return true;
     }
 
-    private void ReceiveTogether(NetNode n,int sender,string data)
+    private void ReceiveTogether(NetNode n,int sender,string data,long until)
     {
         var p = data.Split('|');
         if (n.IsHost) Contact(sender);
+        if(p[0]=="victory"){ReceiveEnding(n,sender,p);return;}
+        if(p[0] is "ffrule" or "ffask" or "ffhit"){ReceiveFriendly(n,sender,p);return;}
+        if(p[0]=="sfx"){ReceivePartySound(n,sender,p);return;}
+        if(p[0]=="seat"){ReceiveSeat(n,sender,p);return;}
+        if(p[0]=="pitBack"){ReceiveArenaReturn(n,sender,p);return;}
+        if(p[0] is "ring" or "pit" or "pitStatus"){ReceiveArenaTraffic(n,sender,p);return;}
+        if(p[0] is "floorHP" or "floorRequest" or "floorPage")
+        {
+            ReceiveFloorProgress(n,sender,p);
+            if(n.IsHost && p[0]=="floorHP")n.ForgetClosingDeath(sender,data);
+            return;
+        }
         if (p[0]=="pulse" || ReceiveWorldBarrier(n,sender,p) || ReceiveManualWorldRecovery(n,sender,p) || ReceiveWorldWitness(n,sender,p) || ReceiveRallySignal(n,sender,p)) return;
         if (p.Length == 2 && n.IsHost && p[0] == "chat") { RelayChat(n,sender,p[1]); return; }
         if (p.Length == 3 && !n.IsHost && p[0] == "say" && int.TryParse(p[1],out int from))
@@ -456,25 +465,47 @@ public partial class ModEntry
             return;
         }
         if (ReceiveCurseOrDebugMessage(n,sender,p)) return;
+        if (p[0] is "chestSeen" or "chestState" or "shopBought" or "shopSold"){ReceiveChest(n,sender,p);return;}
+#if TOGETHER_QA
+        if (p[0]=="solo" && QaInterceptSolo(n,sender,p))return;
+#endif
+        if (p[0]=="solo"){ ReceiveSoloRescue(n,sender,p); return; }
         if (ReceiveGameTimeSync(n,sender,p)) return;
-        if (ReceiveBloodRevive(n,sender,p)) return;
+        if (ReceiveBloodRevive(n,sender,p,data)) return;
         if (p.Length >= 2 && p[0] == "saveSync")
         {
-            if (!n.IsHost && sender == 1 && LobbySession._inActualRun)
+            if (PersonalChannel.Flush(p,sender,n.IsHost,LobbySession._inActualRun))
                 saveTravelAt = Environment.TickCount64 + 100;
             return;
         }
         if (p.Length < 3) return;
         if (ReceiveTravel(n,sender,p)) return;
+        if (p[0]=="floorItem"){if(MayMergeNativeWorld(n))ReceiveFloorItem(n,sender,p);return;}
         if (!MayMergeNativeWorld(n))return;
         if(n.IsHost && IsKnownPeerWorldDivergent(n,sender) &&
-            p[0] is "sceneAsk" or "winterAsk" or "pylon" or "runeTake" or "ask" or "vote" or "scrollBusy")return;
-        if (n.IsHost && p[0] == "scrollBusy" && p[1] == Area)
+           p[0] is "winterAsk" or "pylon" or "runeTake" or "scrollBusy")return;
+        if(n.IsHost && p[0]=="scrollBusy")
         {
-            if (p[2] == "1") remoteScrollBusy[sender] = Environment.TickCount64 + 8000;
+            if(DoorGroup(n) is not {} group || !PresenceWire.ReadScroll(p,sender,actorEpoch,group.Epoch,out bool busy) ||
+               !ConfirmedSeatMember(n,group,sender))return;
+            if(busy)remoteScrollBusy[sender]=(group.Epoch,Environment.TickCount64+3000);
             else remoteScrollBusy.Remove(sender);
             return;
         }
+        if(p[0] is "watch" or "watchEnd" or "watchCount"){ReceiveWatch(n,sender,p,until);return;}
+        if(p[0] is "banner" or "bannerHit"){ReceiveFlag(n,sender,p);return;}
+        if(p[0] is "gardenTap" or "gardenFuse"){ReceiveGardenFuse(n,sender,p);return;}
+        if(p[0]=="arena"){ReceiveArenaInvite(n,sender,p);return;}
+        if(p[0]=="choke"){ReceiveDeath(n,sender,p);return;}
+        if(p[0] is "sickles" or "sickleBreak"){ReceiveDeathSickles(n,sender,p);return;}
+        if(p[0] is "queenContact" or "queenCancel"){ReceiveQueenHand(n,sender,p);return;}
+        if(p[0]=="qact"){ReceiveQueenVisitor(n,sender,p);return;}
+        if(p[0]=="qprop"){ReceiveQueenObject(n,sender,p);return;}
+        if(p[0]=="qarrow"){ReceiveQueenArrow(n,sender,p);return;}
+        if(p[0]=="keeperContact"){ReceiveKeeperContact(n,sender,p);return;}
+        if(p[0] is "gripContact" or "gripCancel"){ReceiveDooku(n,sender,p);return;}
+        if(p[0]=="teamStrike"){ReceiveTeamStrike(n,sender,p);return;}
+        if(p[0]=="bossFocus"){ReceiveBossFocus(n,sender,p);return;}
         if (Mobs.MobsSynchronization.MobsSynchronization.ReceiveResidentBranchCombat(n,sender,p)) return;
         if (Mobs.MobsSynchronization.MobsSynchronization.ReceiveAuthoritativeRoster(n,sender,p)) return;
         if (Mobs.MobsSynchronization.MobsSynchronization.ReceiveMobHitReceipt(n,sender,p)) return;
@@ -483,25 +514,25 @@ public partial class ModEntry
         if (ReceiveStory(n,sender,p)) return;
         if (ReceiveWorldInter(n,sender,p)) return;
         if (ReceiveShieldPylon(n,sender,p)) return;
-        if (ReceiveDynamicDrop(n,sender,p) || ReceiveRoomPersonal(n,sender,p) || ReceiveSharedProgress(n,sender,p) || ReceiveTrade(n,sender,p)) return;
-        if (ReceiveAttackCue(n,sender,p) || ReceiveBossFx(n,sender,p)) return;
+        if (ReceiveDynamicDrop(n,sender,p) || ReceiveRoomPersonal(n,sender,p) || ReceiveDeferred(n,sender,p) || ReceiveSharedProgress(n,sender,p) || ReceiveTrade(n,sender,p)) return;
+        if (ReceiveAttackCue(n,sender,p,until) || ReceiveBossFx(n,sender,p)) return;
         if (ReceiveShot(n,sender,p)) return;
         if (p[0] is "vis" or "rvis")
         {
-            if (CoopWorldScope.Matches(CurrentWorldScope,p[1]) && (n.IsHost || sender==1))
+            if (CoopWorldScope.Matches(CurrentWorldScope,p[1]))
                 ReceiveVisual(n,sender,p);
+            else if (n.IsHost) RelayParkedVisual(n,sender,p);
             return;
         }
         if (!IsRemoteKingTransitionActive && (ReceiveKey(n,sender,p) || ReceiveAuthoritativeScroll(n,sender,p) ||
             ReceiveTraversal(n,sender,p) || ReceiveRoomDetails(n,sender,p))) return;
         if (p[1] != Area || IsRemoteKingTransitionActive) return;
-        if (n.IsHost && p[0]=="perk" && p.Length==3)
+        if (p[0]=="perk")
         {
-            if (p[2]=="1") perkBusy[sender] = Environment.TickCount64+2000;
-            else perkBusy.Remove(sender);
+            PresenceWire.ReceivePerk(p,n.IsHost,sender,Area,Environment.TickCount64,perkBusy);
             return;
         }
-        if (!n.IsHost && p[0]=="guard") { Mobs.MobsSynchronization.MobsSynchronization.ReceiveGuard(p); return; }
+        if (p[0]=="guard") { Mobs.MobsSynchronization.MobsSynchronization.ReceiveGuard(p,n.DrivesCombat,sender,Area); return; }
     }
 
     internal string WorldScopeForShieldParry=>CurrentWorldScope;
@@ -517,6 +548,7 @@ public partial class ModEntry
             if(n is {IsAlive:true})TickDownedPause(n);
             if (n?.IsAlive != true || n.id < 1 || !LobbySession._inActualRun || me?._level == null)
             {
+                CloseStrikePanel();
                 if (n?.IsAlive!=true || !LobbySession._inActualRun)
                 {
                     StartTravelSession(null);
@@ -527,7 +559,8 @@ public partial class ModEntry
                     worldScopeLevel=null;
                     worldScope="";
                 }
-                if (choice != null || typing || pendingChoices.Count > 0 || displays.Count > 0 || devices.Count > 0 || registeredShots.Count>0 || projectiles.Count>0 || pendingParries.Count>0) ClearRoom();
+            if (AwaitingScroll || typing || displays.Count>0 || devices.Count>0 || registeredShots.Count>0 ||
+                projectiles.Count>0 || pendingParries.Count>0)ClearRoom();
                 if (n?.IsAlive != true && UsingCollector) ResetCollector();
                 if (pendingAttackCues.Count!=0 || seenAttackCues.Count!=0 || hostNativeAttackCueAt.Count!=0) ClearAttackCues();
                 return;
@@ -536,27 +569,41 @@ public partial class ModEntry
             // Keep the HP adoption gate until the actual combat map is active.
             if (ResumingLevel && Area!="Challenge" && !IsRemoteKingTransitionActive && me._level.entities is {length:>0})
             {
+                var priorHealth=PriorHealth();
                 CancelResume();
-                Mobs.MobsSynchronization.MobsSynchronization.ResumeLevel(me._level,PriorParty());
+                Mobs.MobsSynchronization.MobsSynchronization.ResumeLevel(me._level,priorHealth);
                 MarkContinueSaveResumed();
-                if (n.IsHost) BroadcastHostGameTime(n, force: true);
             }
             StartTravelSession(n);
             EnsureWorldBarrierSession(n);
+            // The observer's socket may close after another peer's Up
+            // reached the wire, but before the next main-thread pump.
+            var aidRoster=n.IsHost && n.PendingRescue is {} pendingAid
+                ? pendingAid.BeforeHostRefresh(assignments[pendingAid.Ticket.Target]) : default;
             RefreshTravelLeases(n);
-            for (var i=0; i<64 && n.ReadTogether(out var incoming); i++)
-                ReceiveTogether(n,incoming.Sender,incoming.Data);
+            for (var i=0; i<64 && n.ReadTimedTogether(out var incoming,out long until); i++)
+                ReceiveTogether(n,incoming.Sender,incoming.Data,until);
             long worldNow=Environment.TickCount64;
             TickNativeWorldWitness(n,worldNow);
+        TickArena(n,worldNow);
             TickWorldBarrier(n,worldNow);
-            if(!n.IsHost)TickJoinLanding(n,worldNow);
+            TickFriendlyFire(n,worldNow);
+            TickDebugAccess(n,worldNow);
+            TickRoomEnding(n,worldNow);
+            TickRescueReceipt(n,worldNow,aidRoster);
+            if(!n.IsHost){TickJoinLanding(n,worldNow);FinishArenaReturn(n);}
+            if(standardLinks.Count!=0 || pendingStandards!=null)RetireFlags(n);
+            TickDeathSickles(n,worldNow);
+            TickQueenVisitor(n,worldNow);
             if(MayMergeNativeWorld(n))
             {
+                TickPersonalStoryPeers(n);
                 TickResidentBranchCombat(n,worldNow);
                 TickGuestBossFx(n,worldNow);
             }
             if(!MayMergeNativeWorld(n))
             {
+                CloseStrikePanel();
                 bool recovering=IsRecoveryBarrierBlocking(n);
                 try { s_authorizedBarrierTravel=recovering; TickTravel(n,recoveryOnly:recovering); }
                 finally { s_authorizedBarrierTravel=false; }
@@ -575,14 +622,17 @@ public partial class ModEntry
             TickRoomDetails(n);
             TickAuthoritativeRunes(n);
             TickRoomPersonal(n);
+            FlushFloorProgress(n,worldNow);
             TickTrade(n);
             if (IsRemoteKingTransitionActive) return;
             TickTravel(n);
             if (IsRemoteKingTransitionActive) return;
             TickStory(n);
             TickWorldInter(n);
+        TickChests(n,worldNow);
             Pulse(n);
             TickChoice(n);
+            TickDeferred(n,worldNow);
             // Let native pickup callbacks finish first. Remove only matching live
             // scrolls, including ones registered after their end packet arrived.
             if (checkScrolls.Count != 0)
@@ -594,6 +644,7 @@ public partial class ModEntry
             }
             TickKeys(n);
             TickChat(n);
+            Mobs.Bosses.BeholderArenaSync.TickReplica(n,me?._level,worldNow);
             InspectRegisteredShots();
             TickShots(n);
             TickAttackCues(n);

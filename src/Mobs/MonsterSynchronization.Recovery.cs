@@ -15,7 +15,7 @@ public partial class MobsSynchronization
 
     private static bool IsOtherPlayersKill() =>
         LobbySession.NetRef is {IsAlive:true} n &&
-        (deathOwner!=0 ? deathOwner!=n.id : n.IsHost && IsReplayingRemotePlayerHit);
+        (deathOwner!=0 ? deathOwner!=n.id : n.DrivesCombat && IsReplayingRemotePlayerHit);
 
     private static void ProcessClientKillOwnerTimeouts()
     {
@@ -30,7 +30,7 @@ public partial class MobsSynchronization
         }
     }
     private static readonly Dictionary<int,long> echoAt = [];
-    private static readonly Dictionary<int,int> remoteHitter = [];
+    private static readonly MobHitOwners remoteHitter = new();
     private static int deathOwner;
     private static Mob? clientKillNotificationMob;
     private static bool clientKillNotified;
@@ -40,7 +40,7 @@ public partial class MobsSynchronization
         if (IsClient(LobbySession.NetRef) && IsSyncMob(mob))
         {
             if (Volatile.Read(ref authoritativeClientMobDieDepth)<=0) return;
-            if (ReferenceEquals(clientKillNotificationMob,mob))
+            if (AreLikelySameNativeMobProxy(clientKillNotificationMob,mob))
             {
                 if (clientKillNotified) return;
                 clientKillNotified=true;
@@ -67,13 +67,15 @@ public partial class MobsSynchronization
 
     private static void ResetRecovery()
     {
+        arenaRepair=null;
         retired.Clear();
         confirmedDead.Clear();
         echoDeaths.Clear();
         echoAt.Clear();
         clientDeathKiller.Clear();
         clientShrineOrigins.Clear();
-        hostShrineAnnouncements.Clear();
+        hostSpawnAnnouncements.Clear();
+        spawnBurst.Clear();
         clientAwaitingKillOwner.Clear();
         remoteHitter.Clear();
         checkpoint.Clear();
@@ -138,10 +140,10 @@ public partial class MobsSynchronization
         var now=Environment.TickCount64;
         if (misses.Take(now,out var mode,out var id))
         {
-            if (n.IsHost) ScheduleRecovery(mode,id);
+            if (n.DrivesCombat) ScheduleRecovery(mode,id);
             else n.SendTogether($"repair|{gen}|{mode}|{id}");
         }
-        if (!n.IsHost)
+        if (!n.DrivesCombat)
         {
             // The initial host burst may end while this client is still loading.
             if (now>=nextJoin && trackedMobs.Count>0 && (joins==0 ||
@@ -175,6 +177,12 @@ public partial class MobsSynchronization
         int tier=replyMode;
         replyMode=0;
         nextReply=now+(tier==1 ? 800 : 4000);
+        // A delegated peer purges its old queues when it gives up authority.
+        // The bootstrap resends can all predate that transition. Prefix the
+        // rate-limited full reply with the existing reliable birth table.
+        if(tier>=2 && ModEntry.Instance?.FreeRoutes==true &&
+           GetResidentScope(currentLevel,n,gen)?.Starts is {Count:>0})
+            FlushHostMobRegistry(n,beforeRestore:true);
         var rows=new List<NetNode.MobStateSnapshot>();
         foreach (var (key,mob) in IdToMob.ToArray())
         {
@@ -206,7 +214,7 @@ public partial class MobsSynchronization
     internal static bool ReceiveRecovery(NetNode n,int sender,string[] p)
     {
         if (p[0] is not ("credit" or "repair" or "restore")) return false;
-        if ((n.IsHost ? sender is <2 or >4 : sender!=1) ||
+        if ((n.DrivesCombat ? !n.IsCombatFollower(sender) : sender!=1) ||
             p.Length<4 || !int.TryParse(p[1],out var gen) || gen<=0 || gen!=s_levelIdentityToken ||
             IsSyncQuiescedForTransition() || !SameNativeMobLevel(currentLevel,ModEntry.me?._level) ||
             !int.TryParse(p[2],out var number)) return true;
@@ -216,7 +224,7 @@ public partial class MobsSynchronization
             return true;
         }
         if (number is <1 or >3) return true;
-        if (n.IsHost)
+        if (n.DrivesCombat)
         {
             if (p[0]=="repair" && int.TryParse(p[3],out var id) && id>0 && (number>=2 || id<nextRuntimeSyncId))
                 ScheduleRecovery(number,id);
@@ -226,6 +234,14 @@ public partial class MobsSynchronization
         var rows=new List<NetNode.MobStateSnapshot>();
         if (!MobWireBinary.TryParseMobStatesBase64(wire,rows) || rows.Any(r=>r.Generation!=gen || r.Index<=0 ||
             !double.IsFinite(r.X) || !double.IsFinite(r.Y))) return true;
+        // CT1 and MOBREG are drained by different parts of the main loop.
+        // Restore coordinates are live positions, including the tier-3
+        // checkpoint. They are never evidence of an actor's birth.
+        if(GetResidentScope(currentLevel,n,gen) is {Rejoining:true} residence)
+        {
+            ConsumeIncomingMobRegistry(n);
+            if(number>=2)residence.Rejoining=false;
+        }
         var deaths=new List<NetNode.MobDie>();
         var live=new List<NetNode.MobStateSnapshot>();
         var bind=new List<NetNode.MobRegistryEntry>();
@@ -252,6 +268,7 @@ public partial class MobsSynchronization
         if (bind.Count>0 || (number>=2 && deaths.Count>0))
             summary = ApplyRegistry(bind, isFullAuthoritativeRepair: number >= 2, authoritativeDeathCount: deaths.Count);
         if (live.Count>0) ApplyIncomingHostMobStates(live);
+        if(number>=2)RememberArenaRepair(n,gen,rows);
         Log.Information(
             "[Together] Applied mob repair tier={Tier} live={Live} deaths={Dead} gen={Gen} tracked={Tracked} bound={Bound} spatial={Spatial} reused={Reused} spawned={Spawned} pruned={Pruned}",
             number, live.Count, deaths.Count, gen,

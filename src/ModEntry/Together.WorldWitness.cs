@@ -18,14 +18,53 @@ public partial class ModEntry
         {
             long lease=n.CombatPlayerLease(id);
             if(observedTravelLeases[id]==lease)continue;
+            if(lease==0 && observedTravelLeases[id]>0 && n.HasClosingDeaths(id))
+            {
+                // A disposed native proxy at a scene transition must never block lease cleanup.
+                try { ApplyClosingDeaths(n,id); }
+                catch(Exception ex) { Logger.Warning("[Relay] Skipped closing floor for {Peer}: {Reason}",id,ex.Message); }
+            }
+            // An ESC request can wait for the checkpoint. A new occupant did not ask for it.
+            if(manualRecoveryNet==n && manualHostRecovery is {} pending)
+            {
+                int others=pending.Peers & ~WorldRecoveryTicket.Bit(id);
+                manualHostRecovery=others==0 ? null : (pending.World,others,pending.Until);
+            }
+            ArenaDisconnected(id,observedTravelLeases[id]);
             observedTravelLeases[id]=lease;
+            silent.Remove(id);
+            lastContact.Remove(id);
+            ClearPeerPresentation(id);
+            for(int i=2;i<=4;i++)
+                if(assignments[i]?.Contains(id)==true)assignments[i]=null;
+            nextSeats=0;
             worldPeerWitnesses.Remove(id);
+            cards[id]=null;
+            cardRelayAfter[id]=cardSeen[id]=0;
             worldPeerComparison.Remove(id);
             locations.Remove(id);
             lastMapRequest.Remove(id);
         }
     }
-    private sealed record WorldPeerFrame(long Seq,NativeWorldWitness World,bool Ready,long At,(int X,int Y)? Cell);
+    private PlayerActivity previousActivity;
+    internal bool FreeRoutes { get; private set; }
+    // Game.modalPause also opens equipment replacement, stats, mutations
+    // and forge menus that don't derive from ModalPopUp. Game.resume
+    // clears wasModalPause even when the co-op pause hook kept AI running.
+    private bool modalMenuOpen;
+    internal bool LocalMenuOpen => (choice!=null || TradeSealed || modalMenuOpen || travelMenu is {destroyed:false,shouldClose:false}) &&
+        _net is {IsAlive:true} && LobbySession._inActualRun;
+    private bool IsInMenu(int id)
+    {
+        if(worldWitnessNet!=_net || id is <1 or >4)return false;
+        if(id!=1 && _net is {IsHost:false,LocalSeat:{} seat} && seat.Contains(id))
+            return (seatMenus & (1<<id))!=0 && Environment.TickCount64-lastSeatAt<=3200;
+        return worldPeerWitnesses.TryGetValue(id,out var frame) && frame.Activity.HasFlag(PlayerActivity.Menu) &&
+            Environment.TickCount64-frame.At<=3200;
+    }
+    private PlayerActivity LocalActivity(NetNode n) =>
+        (LocalCombatSheltered ? PlayerActivity.Menu : 0) | (_localFakeDead ? PlayerActivity.Downed : 0) |
+        (n.IsHost && FreeRoutes ? PlayerActivity.FreeRoutes : 0);
     private readonly Dictionary<int,WorldPeerFrame> worldPeerWitnesses=new();
     private readonly Dictionary<int,string> worldPeerComparison=new();
     private long nextWorldWitnessAt,worldWitnessSeq;
@@ -41,6 +80,10 @@ public partial class ModEntry
     {
         if(worldWitnessNet==n)return;
         worldWitnessNet=n;
+        ClearSeats();
+        FreeRoutes=n.IsHost && MultiplayerSettingsStorage.FreeRoutes;
+        previousActivity=0;
+        modalMenuOpen=false;
         waitingCell=loadingCell=null;
         lastMismatchLayout=0;
         cellWitnessGrace=0;
@@ -62,31 +105,41 @@ public partial class ModEntry
     private bool ReceiveWorldWitness(NetNode n,int sender,string[] p)
     {
         if(p[0]!="wseed")return false;
-        if((n.IsHost ? sender is <2 or >4 : sender!=1) || p.Length!=9 && (n.IsHost || p.Length!=11) ||
-            !long.TryParse(p[1],out var seq) || seq<=0 || !int.TryParse(p[2],out var run) ||
-            !int.TryParse(p[4],out var seed) || !int.TryParse(p[5],out var branch) ||
-            !int.TryParse(p[6],out var gen) || !ulong.TryParse(p[7],NumberStyles.HexNumber,CultureInfo.InvariantCulture,out var layout) ||
-            p[8] is not ("0" or "1")) return true;
-        var world=new NativeWorldWitness(run,p[3],seed,branch,gen,layout);
-        if(!world.IsValid)return true;
         EnsureNativeWorldWitnessSession(n);
-        var now=Environment.TickCount64;
-        if(worldPeerWitnesses.TryGetValue(sender,out var prior) && prior.Seq>=seq && now-prior.At<5000)return true;
-        (int,int)? cell=null;
-        if(!n.IsHost && p.Length==11 && int.TryParse(p[9],out int x) && int.TryParse(p[10],out int y) && JoinReturnPoint.ValidCell(x,y))cell=(x,y);
-        var priorWorld=worldPeerWitnesses.TryGetValue(sender,out var existing)?existing.World:default;
-        worldPeerWitnesses[sender]=new(seq,world,p[8]=="1",now,cell);
-        if(n.IsHost && (!priorWorld.IsValid || priorWorld.Map!=world.Map || priorWorld.Branch!=world.Branch || priorWorld.Generation!=world.Generation))
-            Mobs.MobsSynchronization.MobsSynchronization.NotifyPeerChangedCombatBranch();
+        worldPeerWitnesses.TryGetValue(sender,out var prior);
+#if TOGETHER_QA
+        if(qaWitnessPhase is 3 or 4 && p.Length>1 && long.TryParse(p[1],out var seq) && seq==qaStaleSequence)qaDuplicateArrivals++;
+        if(QaRapidRejoin)QaRejoinRx(n,sender,p,prior);
+#endif
+        if(WorldPeerFrame.Read(p,n.IsHost,sender,Environment.TickCount64,prior) is not {} frame)return true;
+        var world=frame.World;
+        var activity=frame.Activity;
+        if(!n.IsHost)FreeRoutes=activity.HasFlag(PlayerActivity.FreeRoutes);
+        var priorWorld=prior?.World??default;
+        worldPeerWitnesses[sender]=frame;
+        if(n.IsHost && FreeRoutes && ArenaActorKey(sender,observedTravelLeases[sender]) is {} actor)
+            arenaReturns.Witness(actor,observedTravelLeases[sender],activity.HasFlag(PlayerActivity.Downed));
+        if(n.PendingRescue is {} rescue && rescue.Ticket.Target==sender &&
+           !rescue.SameWorld(frame.World)) DiscardRescue(n);
+        if((((prior?.Activity ?? 0) ^ activity) & (PlayerActivity.Menu | PlayerActivity.Downed))!=0)
+        {
+            nextSeats=0;
+            if(world.SameGrid(CurrentNativeWorld(me?._level)))
+                Mobs.MobsSynchronization.MobsSynchronization.NotifyPlayerCombatStateChanged("peer menu");
+        }
+        if(n.IsHost && !priorWorld.SameGrid(world))
+            {nextSeats=0;Mobs.MobsSynchronization.MobsSynchronization.NotifyPeerChangedCombatBranch();}
         return true;
     }
 
     internal bool IsActiveCombatPeerOnCurrentGrid(NetNode n,int sender)=>
+        (n.LocalSeat is not {Delegated:true} seat || seat.Contains(sender) && Environment.TickCount64-lastSeatAt<=3200) &&
         TryGetAuthorityPeer(n,sender,out var world,out _,out _,false) &&
         CurrentNativeWorld(me?._level).SameGrid(world);
 
     internal bool IsKnownPeerWorldDivergent(NetNode n,int sender)
     {
+        if(!n.IsHost && n.LocalSeat is {Delegated:true} seat)return !seat.Contains(sender);
         if(!n.IsHost || worldWitnessNet!=n || !worldPeerWitnesses.TryGetValue(sender,out var peer) ||
             Environment.TickCount64-peer.At>3800)return false;
         var here=CurrentNativeWorld(me?._level);
@@ -193,31 +246,50 @@ public partial class ModEntry
 
     private void SendNativeWorldWitnessLine(NetNode n,NativeWorldWitness local,long now)
     {
+        // Activation may send before this connection's first game tick.
+        // Bind here so that tick cannot rewind an already transmitted sequence.
+        EnsureNativeWorldWitnessSession(n);
         nextWorldWitnessAt=now+650;
+#if TOGETHER_QA
+        if(qaFrozenWitness!=null || qaPausedGrid)return;
+#endif
         lastSentWitnessMap=local.Map;
         lastSentWitnessBranch=local.Branch;
-        var line=FormattableString.Invariant($"wseed|{++worldWitnessSeq}|{local.Run}|{local.Map}|{local.Seed}|{local.Branch}|{local.Generation}|{local.Layout:x16}|{(TravelReady || DownedWorldReady?1:0)}");
+        var activity=LocalActivity(n);
+        if((previousActivity ^ activity).HasFlag(PlayerActivity.Menu))
+            Mobs.MobsSynchronization.MobsSynchronization.NotifyPlayerCombatStateChanged("local menu");
+        previousActivity=activity;
+        var line=WorldPeerFrame.Encode(++worldWitnessSeq,local,TravelReady || DownedWorldReady,activity);
         if(n.IsHost && NetNode.ConnectedClientCount>0 && TravelReady && passageFrames==0 && !UsingCollector && !ResumingLevel && !IsRecoveryBarrierBlocking(n) &&
            me?._level is {destroyed:false} here && SameNativeProxy(here.game?.curLevel,here) && TryGetSafeJoinCell(here,out var cell))
             line+=FormattableString.Invariant($"|{cell.X}|{cell.Y}");
+#if TOGETHER_QA
+        if(qaWitnessPhase==1)qaFrozenWitness=line;
+#endif
         n.SendTogether(line);
+#if TOGETHER_QA
+        if(QaRapidRejoin)QaRejoinTx(n,worldWitnessSeq,worldWitnessNet==n);
+#endif
     }
 
     private long nextCellRecipeTick;
     private void TickNativeWorldWitness(NetNode n,long now)
     {
         EnsureNativeWorldWitnessSession(n);
+        modalMenuOpen = me?._level?.game is {} current && current.curCine is not {destroyed:false} &&
+            (current.wasModalPause || dc.ui.ModalPopUp.Class.ME is {destroyed:false,closing:false});
         var local=CurrentNativeWorld(me?._level);
         int separate=0;
         if(local.IsValid)
             foreach(var (id,frame) in worldPeerWitnesses)
                 if(id is >=1 and <=4 && now-frame.At<=3000 && frame.World.Run==local.Run &&
-                   frame.World.Map==local.Map && frame.World.Branch!=local.Branch)
+                   !frame.World.SameGrid(local))
                     separate|=1<<id;
         n.SetSeparateMobGrids(separate);
+        if(local.IsValid && !IsRecoveryBarrierBlocking(n))TickSeats(n,local,now);
         if(!local.IsValid)return;
         bool branchChanged=lastSentWitnessBranch!=local.Branch || !string.Equals(lastSentWitnessMap,local.Map,StringComparison.Ordinal);
-        if(branchChanged || now>=nextWorldWitnessAt)
+        if(branchChanged || previousActivity!=LocalActivity(n) || now>=nextWorldWitnessAt)
         {
             SendNativeWorldWitnessLine(n,local,now);
             if(branchChanged && TryGetCurrentVisibilityContext(out var locMap,out int locBranch))

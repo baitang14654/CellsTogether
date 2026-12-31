@@ -33,7 +33,10 @@ internal static partial class LobbySession
     {
         if (_role!=NetRole.Client || _inActualRun || seed<=0 || MUser.NormalizeCoopId(world) is not {} id ||
             !_remoteCoopStates.TryGetValue(1,out var host) || host.CoopId!=id) return;
-        remoteRunningWorld=new(id,seed,custom,canBootstrap);
+        var next=new RunningWorld(id,seed,custom,canBootstrap);
+        bool changed=next!=remoteRunningWorld;
+        remoteRunningWorld=next;
+        if(changed)RequestLobbyMenuRefresh();
         _midRunJoinSpawnPending=true;
     }
 
@@ -64,13 +67,29 @@ internal static partial class LobbySession
     private static bool TryLaunchAsLateJoin(TitleScreen? screen)
     {
         if (MatchingRunningWorld() is not {} run || NetRef is not {IsAlive:true,IsHost:false} connection) return false;
-        if (!run.CanBootstrap || MatchingRoomResources(run.Seed)==null) return false;
-        pendingLocalJoinSeed=(ResolveSaveSlotNumber(null),GetSaveRootPath(),run.World,run.Seed);
-        ModEntry.Instance?.ArmHostRoomCatchup(connection,run.World,run.Seed);
-        _log?.Information("[Together][Join] Opening live host room in memory, guest slot untouched; seed={Seed}",run.Seed);
-        SetAuthoritativePendingNewGameLaunch(custom:run.Custom,streamEnabled:false);
-        if (_structuredLaunchExecuteSequence>0) NotifyClientLaunchQueued(_structuredLaunchExecuteSequence);
-        Main.Class.ME?.launchGame(new LaunchMode.NewGame(run.Custom,false),null,0.8);
+        if (!run.CanBootstrap || MatchingRoomResources(run.Seed)==null || Main.Class.ME is not {} main) return false;
+        var mode=new LaunchMode.NewGame(run.Custom,false);
+        var ticket=(ResolveSaveSlotNumber(null),GetSaveRootPath(),run.World,run.Seed);
+        var cancel=ModEntry.Instance?.ArmHostRoomCatchup(connection,run.World,run.Seed);
+        int sequence=_structuredLaunchExecuteSequence;
+        pendingLocalJoinSeed=ticket;
+        try
+        {
+            _log?.Information("[Together][Join] Opening live host room in memory, guest slot untouched; seed={Seed}",run.Seed);
+            SetAuthoritativePendingNewGameLaunch(custom:run.Custom,streamEnabled:false);
+            main.launchGame(mode,null,0.8);
+        }
+        catch
+        {
+            cancel?.Invoke();
+            if (pendingLocalJoinSeed==ticket)
+            {
+                pendingLocalJoinSeed=null;
+                ClearAuthoritativePendingNewGameLaunch();
+            }
+            throw;
+        }
+        if (sequence>0 && NetRef==connection) NotifyClientLaunchQueued(sequence);
         return true;
     }
 }

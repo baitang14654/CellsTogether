@@ -28,6 +28,9 @@ public partial class ModEntry
         public dc.h2d.Object? Image;
         public int Layer;
         public CoopVisual State;
+        public (int Left,int Top)? Lift;
+        public bool InStory;
+        public PeerPose? Pose;
         public long Updated,EndAt;
         public int ReflectedKind;
         public string Scope="";
@@ -58,7 +61,10 @@ public partial class ModEntry
             fromX=State.X;
             fromY=State.Y;
             duration=Updated==0 || now-Updated>150 ? 0 : Math.Clamp(now-Updated,0,70);
-            State=next;
+            // Attachment belongs to the latest sample, not the held attack animation.
+            Lift=next.Id==0 && next.Icon=="lift" ? (next.X,next.Y) : null;
+            InStory=next.Id==0 && next.Icon=="story";
+            State=next.Id==0 && !string.IsNullOrEmpty(next.Group) ? (Pose??=new()).Push(next,now) : next;
             Updated=now;
         }
         public (double X,double Y) Position(long now)
@@ -82,6 +88,13 @@ public partial class ModEntry
     private readonly Dictionary<int,PeerMovement> movement = [];
     private readonly HashSet<int> receivedPose = [];
 
+    private void ForgetPeerBody(int peer)
+    {
+        if (displays.Remove((peer,0),out var previous)) previous.Remove();
+        receivedPose.Remove(peer);
+        movement.Remove(peer);
+    }
+
     private void TrackPeerMovement(int peer,double x,double y)
     {
         if (!movement.TryGetValue(peer,out var motion)) movement[peer] = motion = new();
@@ -94,23 +107,29 @@ public partial class ModEntry
         try
         {
             var slot = Array.IndexOf(clients,ghost);
-            if (slot < 0 || SilentGhost(ghost)) return;
+            if (slot < 0 || _pendingClientDisposeTicks.ContainsKey(slot) || SilentGhost(ghost)) return;
             int peer = clientIds[slot];
             if (peer <= 0 || _remoteDowned.ContainsKey(peer) || ghost._level != me._level || ghost.spr == null || ghost.spr.destroyed || ghost.spr.lib == null || ghost.spr == me.spr) return;
             var now = Environment.TickCount64;
             var current = ghost.spr.groupName?.ToString() ?? "";
-            var valid = displays.TryGetValue((peer,0),out var v) && now - v.Updated < 750;
+            // Render can run between a level change and the next visual cleanup.
+            displays.TryGetValue((peer,0),out var v);
+            if (v!=null && v.Scope!=CurrentWorldScope) return;
+            var valid = v!=null && now - v.Updated < 750;
             if (valid && !ghost.isOutOfGame && me._level.game?.curCine == null)
             {
                 if (!ghost.visible) ghost.visible=true;
                 if (!ghost.spr.visible) ghost.spr.visible=true;
                 if (ghost.spr.alpha<=0.01) ghost.spr.alpha=1;
             }
+            if(valid && v!.Pose is {} pose)v.State=pose.Select(now);
             var raw = valid ? v!.State.Group : current;
             // KingSkin integrates its own vertical acceleration between network updates.
             // Align the sprite's foot point to the sender, without moving local physics.
             if (valid && movement.ContainsKey(peer) && double.IsFinite(rLastY[slot]))
-                ghost.spr.y=rLastY[slot];
+                ghost.spr.y = v!.Lift is {} lift && now - v.Updated <= 500
+                    ? Interaction.InteractionSync.RiderDisplayY(me,lift.Left,lift.Top,rLastX[slot],rLastY[slot])
+                    : rLastY[slot];
             if (!valid && !TogetherCombat.AirPose(raw) && !receivedPose.Contains(peer)) return;
             var group = movement.TryGetValue(peer,out var motion) ? motion.Resolve(valid ? raw : "jump",now) : raw;
             if (!valid && group=="jump") return;
@@ -132,9 +151,37 @@ public partial class ModEntry
             if (!receivedPose.Contains(peer) || ghost.spr.groupName?.ToString()!=name.ToString())
                 ghost.spr.set(lib,name,Ref<int>.From(ref frame),Ref<bool>.From(ref stop));
             else if (ghost.spr.frame!=frame) ghost.spr.setFrame(frame);
+#if TOGETHER_QA
+            if(valid && ghost.spr.visible && ghost.spr.alpha>0 && ghost.spr.parent!=null)
+                QaBladeFrame("apply",peer,ghost.spr.groupName?.ToString()??"");
+#endif
             if (receivedPose.Add(peer)) Logger.Information("[Together] Peer {Peer} body={Source} applied={Group} frames={Count}",peer,raw,name.ToString(),count);
         }
         catch (Exception ex) { Logger.Debug(ex,"[Together] Skipped invalid peer pose"); }
+    }
+
+    private void ConfirmPeerFrames()
+    {
+        if(IsRemoteKingTransitionActive || IsRemoteKingCreationBlocked || me?._level==null)return;
+        for(int i=0;i<clients.Length;i++)
+        {
+            var peer=clientIds[i];
+            if(_pendingClientDisposeTicks.ContainsKey(i) || !displays.TryGetValue((peer,0),out var view) ||
+                view.Pose is not {NeedsDraw:true} pose ||
+                !receivedPose.Contains(peer) || _remoteDowned.ContainsKey(peer))continue;
+            try
+            {
+                if(view.Scope!=CurrentWorldScope || Environment.TickCount64-view.Updated>=750 ||
+                   clients[i] is not {destroyed:false,visible:true,spr:{destroyed:false,visible:true,alpha:>0,parent:not null} spr} ghost ||
+                    !SameNativeProxy(ghost._level,me._level) || SameNativeProxy(spr,me.spr) ||
+                    spr.groupName?.ToString()!=view.State.Group)continue;
+                pose.Presented(view.State);
+#if TOGETHER_QA
+                QaRenderedPose(peer,view.State.Group,view.Updated);
+#endif
+            }
+            catch(Exception e) { Logger.Debug(e,"[Together] Could not observe rendered body for {Peer}",peer); }
+        }
     }
 
     private void TrackThrown(Entity entity,string icon = "")
@@ -154,9 +201,18 @@ public partial class ModEntry
     private void InstallVisuals()
     {
         InstallBossFx();
+        InstallDeathSickles();
         // Boot.update may finish before the view performs a final interpolation.
         // The remote body uses network frames, never KingSkin's airborne state machine.
+        // Both sprite overrides bracket the same original Boot.render.
+        // Use one managed handler instead of a second delegate adapter.
         Hook_Boot.render += (orig,boot,engine) =>
+        {
+            try { DrawTogether(orig,boot,engine); }
+            finally { Mobs.MobsSynchronization.MobsSynchronization.FinishRelayFrame(); }
+        };
+
+        void DrawTogether(Hook_Boot.orig_render orig,dc.Boot boot,dc.h3d.Engine engine)
         {
             var inForceRender = false;
             var hidGrenades = false;
@@ -175,8 +231,9 @@ public partial class ModEntry
                 HideUnconfirmedGrenadeArt();
                 hidGrenades = true;
                 orig(boot,engine);
+                if(!inForceRender && receivedPose.Count>0 && _net?.IsAlive==true)ConfirmPeerFrames();
 #if TOGETHER_QA
-                if (!inForceRender) Qa645AfterRender();
+                if (!inForceRender) { QaTierDrawn(); Qa645AfterRender(); }
 #endif
             }
             finally
@@ -188,7 +245,7 @@ public partial class ModEntry
                 NoteBootForceRender(false);
                 MarkPassageStage(inForceRender ? "boot:forceRender-done" : "boot:render-done");
             }
-        };
+        }
         Hook_Grenade.throwClassic += (orig,obj,flag) => { orig(obj,flag); CheckLaunch(obj); };
         Hook_Grenade.throwFree += (orig,obj,x,y) => { orig(obj,x,y); CheckLaunch(obj); };
         Hook_Grenade.throwUsingFakePhysics += (orig,obj,x,y) => { orig(obj,x,y); CheckLaunch(obj); };
@@ -311,6 +368,9 @@ public partial class ModEntry
     private void SendVisual(NetNode net,LocalVisual state,CoopVisual image)
     {
         if(state.Scope.Length==0)return;
+#if TOGETHER_QA
+        if(image.Id==0)QaBladeFrame("send",net.id,image.Group);
+#endif
         if (state.ReflectedKind<=0) net.SendTogether($"vis|{state.Scope}|{net.id}|{image.Wire}");
         else if (state.Scope.Length>0 && state.Scope==CurrentWorldScope)
             net.SendTogether($"rvis|{state.Scope}|{net.id}|{image.Wire}");
@@ -378,6 +438,12 @@ public partial class ModEntry
         }
         var image=state.ReflectedKind>0 ? CaptureReflectedVisual(state.Id,entity,state.Last) :
             CaptureVisual(state.Id,state.Icon,entity);
+        if (state.Id==0 && entity is Hero hero && image.Group!=null)
+        {
+            image=Interaction.InteractionSync.MarkLiftRider(hero,image);
+            if (image.Icon.Length==0 && IsPersonalStory(hero._level?.game?.curCine))
+                image=image with {Icon="story"};
+        }
         if (state.ReflectedKind>0) image=image with {Icon=state.Icon};
         PublishFrame(n,state,image,now);
     }
@@ -392,10 +458,30 @@ public partial class ModEntry
         state.Sent = now;
     }
 
+    // The room host may still own a sleeping side room. Relay only validated
+    // pictures to its occupants. Never create those sprites on the main map.
+    private void RelayParkedVisual(NetNode n,int sender,string[] p)
+    {
+        if (sender is <2 or >4 || assignments[sender] is not {Owner:1,Count:>=2} group ||
+            group.Contains(1) || !ConfirmedSeatMember(n,group,sender) ||
+            !CoopWorldScope.Matches(FingerprintScope(group.World),p[1]) ||
+            !int.TryParse(p[2],out int author) || author!=sender || !CoopVisual.Read(p,out var frame)) return;
+        for (int id=2;id<=4;id++)
+            if (id!=sender && group.Contains(id) && ConfirmedSeatMember(n,group,id))
+                n.SendTogetherTo(id,$"{p[0]}|{p[1]}|{author}|{frame.Wire}");
+    }
+
     private void ReceiveVisual(NetNode n,int sender,string[] p)
     {
         if (IsRemoteKingTransitionActive || !int.TryParse(p[2],out var peer) || peer is <1 or >4 ||
-            peer == n.id || (n.IsHost && peer != sender) || !CoopVisual.Read(p,out var image)) return;
+            peer == n.id || !CoopVisual.Read(p,out var image)) return;
+        if (n.LocalSeat is {Delegated:true} seat)
+        {
+            if (sender != peer || !seat.Contains(peer)) return;
+        }
+        else if (n.IsHost ? peer != sender : sender != 1) return;
+        if (p[0]=="rvis" && (image.Id<=0 || image.Group.Length>0 &&
+            image.Icon is not ("reflectArrow" or "reflectGrenade"))) return;
         var key = (peer,image.Id);
         if (!displays.TryGetValue(key,out var view) && displays.Count >= 150) return;
         if (n.IsHost && NetNode.ConnectedClientCount > 1)
@@ -406,12 +492,14 @@ public partial class ModEntry
             else if (displays.Remove(key,out var removed)) removed.Remove();
             return;
         }
+        // Relay to other recipients as usual. This observer must not resurrect
+        // a pending swing over walkOut or carry it into the return animation.
+        if (image.Id==0 && TryGetClientIndex(n.id,peer,out var slot) && _pendingClientDisposeTicks.ContainsKey(slot)) return;
         if(view!=null && view.Scope!=p[1]){view.Remove();view=null;}
         view ??= displays[key] = new();
         view.Scope=p[1];
         if (p[0]=="rvis")
         {
-            if (image.Id<=0 || image.Icon is not ("reflectArrow" or "reflectGrenade")) return;
             view.ReflectedKind=image.Icon=="reflectArrow"?1:2;
             view.Scope=p[1];
         }
@@ -421,6 +509,9 @@ public partial class ModEntry
             Logger.Information("[QA644][PARRY] Received reflected frame from={Peer} id={Id} group={Group} x={X} y={Y} old={Old}",peer,image.Id,image.Group,image.X,image.Y,view.State.X);
 #endif
         view.Push(image,Environment.TickCount64);
+#if TOGETHER_QA
+        if(image.Id==0)QaBladeFrame("receive",peer,image.Group);
+#endif
     }
 
     internal static void SetVisualFrame(HSprite sprite,SpriteLib lib,dc.String name,int frame)

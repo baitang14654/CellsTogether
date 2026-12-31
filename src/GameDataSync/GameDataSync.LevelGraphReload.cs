@@ -325,7 +325,7 @@ namespace DeadCellsMultiplayerMod
                 if (entitiesByClass == null)
                     return null;
 
-                var switchClassId = SwitchBossRune.Class.__clid;
+                var switchClassId = SwitchBossRune.Class.__eclids.getDyn(0);
                 var entries = entitiesByClass.get(switchClassId) as ArrayObj;
                 if (entries == null)
                     return null;

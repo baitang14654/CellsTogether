@@ -396,7 +396,6 @@ public sealed partial class NetNode
             while (bridge.TryReadPacket(out var packet))
             {
                 hasPacket = true;
-                _lastSteamPacketReceivedTicks = Stopwatch.GetTimestamp();
                 if (packet.Channel != expectedChannel)
                     continue;
 
@@ -404,6 +403,7 @@ public sealed partial class NetNode
                 {
                     if (_steamHostId.m_SteamID != 0UL && packet.RemoteSteamId != _steamHostId.m_SteamID)
                         continue;
+                    Interlocked.Exchange(ref _lastSteamPacketReceivedTicks, Stopwatch.GetTimestamp());
                     drained.Add((packet.Payload, 1, null));
                 }
                 else
@@ -411,7 +411,6 @@ public sealed partial class NetNode
                     var remoteSteamId = new CSteamID(packet.RemoteSteamId);
                     if (!TryGetOrRegisterSteamClient(remoteSteamId, out var connection) || connection == null)
                         continue;
-                    connection.MarkPacketReceived();
                     drained.Add((packet.Payload, connection.AssignedId, connection));
                 }
             }
@@ -456,7 +455,7 @@ public sealed partial class NetNode
 
                             MainThreadPump.EnqueueMainThreadCoalesced("net:cleanup-client", () =>
                             {
-                                if (IsCurrentNetworkSession())
+                                if (IsCurrentNetworkSession() && Interlocked.Read(ref _lastSteamPacketReceivedTicks) <= failureTicks)
                                     CleanupClient();
                             });
                         }
@@ -500,7 +499,7 @@ public sealed partial class NetNode
                                     () =>
                                     {
                                         if (IsCurrentNetworkSession())
-                                            CleanupHostSteamClient(connToCleanup);
+                                            CleanupHostSteamClient(connToCleanup, failureTicks);
                                     });
                             }
                             catch (OperationCanceledException) { }
@@ -585,6 +584,7 @@ public sealed partial class NetNode
         _lastSteamKeepAliveSentTicks = now;
         foreach (var client in clients)
         {
+            if (client.Closing) continue;
             bridge.TrySend(
                 client.SteamId.m_SteamID,
                 EP2PSend.k_EP2PSendReliable,
@@ -594,31 +594,60 @@ public sealed partial class NetNode
         }
     }
 
+    // Caller holds _clientsLock so a grace-timeout callback cannot claim
+    // this connection between lookup and the liveness update.
+    private bool TryMarkSteamPacketLocked(ulong steamKey, int slot, out SteamClientConnection? connection)
+    {
+        connection = null;
+        if (!IsCurrentNetworkSession() || !_steamClients.TryGetValue(slot, out var current) ||
+            current.SteamId.m_SteamID != steamKey || current.Closing)
+            return false;
+        current.MarkPacketReceived();
+        connection = current;
+        return true;
+    }
+
     private bool TryGetOrRegisterSteamClient(CSteamID remoteSteamId, out SteamClientConnection? connection)
     {
         connection = null;
         if (!IsCurrentNetworkSession())
             return false;
         var steamKey = remoteSteamId.m_SteamID;
-
-        int existingId;
         lock (_clientsLock)
         {
-            if (_steamClientIdsBySteam.TryGetValue(steamKey, out existingId) &&
-                _steamClients.TryGetValue(existingId, out var existingConnection))
+            if (_steamClientIdsBySteam.TryGetValue(steamKey, out var existingId))
+                return TryMarkSteamPacketLocked(steamKey, existingId, out connection);
+        }
+
+        // The bridge may call back into the registry. Keep its access outside
+        // both locks and recheck the session and reverse map before allocation.
+        var localSteamId = _steamBridge?.LocalSteamId ?? 0UL;
+        SteamClientConnection? newConnection = null;
+        lock (_usedClientIds)
+        lock (_clientsLock)
+        {
+            if (!IsCurrentNetworkSession())
+                return false;
+            if (_steamClientIdsBySteam.TryGetValue(steamKey, out var existingId))
+                return TryMarkSteamPacketLocked(steamKey, existingId, out connection);
+
+            // TryTakeNextUnusedClientId re-enters the outer monitor.
+            if (TryTakeNextUnusedClientId(out var assignedId))
             {
-                connection = existingConnection;
-                return true;
+                newConnection = new SteamClientConnection(remoteSteamId, assignedId);
+                _steamClients[assignedId] = newConnection;
+                _steamClientIdsBySteam[steamKey] = assignedId;
+                _connectedClientCount = CountCompletedHostClientsLocked();
             }
         }
 
-        if (!TryTakeNextUnusedClientId(out var assignedId))
+        if (newConnection == null)
         {
             _log.Warning("[NetNode] Max players reached, ignoring Steam client {SteamId}", steamKey);
             return false;
         }
 
-        if (_steamBridge != null && _steamBridge.LocalSteamId != 0UL && _steamBridge.LocalSteamId == steamKey)
+        if (localSteamId != 0UL && localSteamId == steamKey)
         {
             _log.Warning(
                 "[NetNode] Steam P2P requires two different Steam accounts. Client SteamId={SteamId} matches host. " +
@@ -626,16 +655,8 @@ public sealed partial class NetNode
                 steamKey);
         }
 
-        var newConnection = new SteamClientConnection(remoteSteamId, assignedId);
-        lock (_clientsLock)
-        {
-            _steamClients[assignedId] = newConnection;
-            _steamClientIdsBySteam[steamKey] = assignedId;
-            _connectedClientCount = CountCompletedHostClientsLocked();
-        }
-
         connection = newConnection;
-        _log.Information("[NetNode] Steam client registered: SteamId={SteamId} assignedId={AssignedId}", steamKey, assignedId);
+        _log.Information("[NetNode] Steam client registered: SteamId={SteamId} assignedId={AssignedId}", steamKey, newConnection.AssignedId);
         _ = Task.Run(() => SendInitialStateToSteamClient(newConnection));
         return true;
     }
@@ -647,7 +668,7 @@ public sealed partial class NetNode
         lock (_clientsLock)
         {
             return _steamClients.TryGetValue(connection.AssignedId, out var current) &&
-                   ReferenceEquals(current, connection);
+                   ReferenceEquals(current, connection) && !current.Closing;
         }
     }
 
@@ -680,8 +701,7 @@ public sealed partial class NetNode
         string? cachedHeroHeadSkin;
         string? cachedCoopId;
         bool cachedHasContinueSave;
-        double? cachedMobsHpMult;
-        double? cachedBossesHpMult;
+        RoomHealth? cachedRules;
         lock (_hostCacheSync)
         {
             cachedBossRune = _cachedHostBossRune;
@@ -704,8 +724,7 @@ public sealed partial class NetNode
             cachedHeroHeadSkin = _cachedHostHeroHeadSkin;
             cachedCoopId = _cachedHostCoopId;
             cachedHasContinueSave = _cachedHostHasContinueSave;
-            cachedMobsHpMult = _cachedHostMobsHpMult;
-            cachedBossesHpMult = _cachedHostBossesHpMult;
+            cachedRules = _cachedHostRules;
         }
 
         if (cachedSerializerSeq.HasValue && cachedSerializerUid.HasValue)
@@ -745,8 +764,8 @@ public sealed partial class NetNode
         await SendKnownUsersToSteamClientSafe(connection).ConfigureAwait(false);
         if (_role == NetRole.Host && TryBuildLocalHpLine(out var localHpLine))
             await SendLineToSteamClientSafe(connection, localHpLine).ConfigureAwait(false);
-        if (cachedMobsHpMult.HasValue && cachedBossesHpMult.HasValue)
-            await SendLineToSteamClientSafe(connection, $"HPMULT|{cachedMobsHpMult.Value.ToString(CultureInfo.InvariantCulture)}|{cachedBossesHpMult.Value.ToString(CultureInfo.InvariantCulture)}\n").ConfigureAwait(false);
+        if (cachedRules is {} rules)
+            await SendLineToSteamClientSafe(connection, $"HPMULT|{rules.Payload}\n").ConfigureAwait(false);
         if (!string.IsNullOrWhiteSpace(cachedRunReadyPayload))
             await SendLineToSteamClientSafe(connection, $"{RunLaunchWireCodec.ReadyTag}|{cachedRunReadyPayload}\n").ConfigureAwait(false);
     }
@@ -778,10 +797,12 @@ public sealed partial class NetNode
             if (line.Length == 0)
                 continue;
 
+            if (senderConnection?.Closing == true) return;
             var lineCopy = line;
             if (TryHandleFastPathLine(lineCopy, senderId))
                 continue;
 
+            if(!cancellationToken.IsCancellationRequested)ObserveClosingDeath(senderId,lineCopy,null,senderConnection);
             Interlocked.Increment(ref _steamMainThreadDispatchBacklog);
             var accepted = false;
             try
@@ -790,8 +811,8 @@ public sealed partial class NetNode
                 {
                     try
                     {
-                        if (!IsCurrentNetworkSession())
-                            return;
+                        if (senderConnection != null ? !IsCurrentSteamClientConnection(senderConnection) :
+                            !IsCurrentNetworkSession()) return;
 
                         try
                         {
@@ -847,40 +868,58 @@ public sealed partial class NetNode
         }
     }
 
-    private void CleanupHostSteamClient(SteamClientConnection sender)
+    private void RequestSteamPeerClose(SteamClientConnection sender)
     {
-        if (!IsCurrentNetworkSession())
-            return;
+        // A worker bridge queues a command. Success is not a remote close ACK.
+        try { _steamBridge?.TryClosePeer(sender.SteamId.m_SteamID); }
+        catch (Exception ex) { _log.Warning("[NetNode] Steam close failed: {Message}", ex.Message); }
+    }
 
-        var wasConnected = sender.HandshakeComplete;
-        bool hasClients;
+    private bool OwnsSteamSlotLocked(SteamClientConnection sender) =>
+        _steamClients.TryGetValue(sender.AssignedId, out var current) && ReferenceEquals(current, sender) &&
+        _steamClientIdsBySteam.TryGetValue(sender.SteamId.m_SteamID, out int mapped) && mapped == sender.AssignedId;
+
+    private void CleanupHostSteamClient(SteamClientConnection sender, long failureTicks = 0)
+    {
+        bool wasConnected;
         lock (_clientsLock)
         {
-            // A delayed close callback must never evict the next occupant of this slot.
-            if (!_steamClients.TryGetValue(sender.AssignedId,out var live) || !ReferenceEquals(live,sender)) return;
-            EndCombatPlayerLease(sender.AssignedId);
-            _steamClients.Remove(sender.AssignedId);
-            _steamClientIdsBySteam.Remove(sender.SteamId.m_SteamID);
-            _connectedClientCount = CountCompletedHostClientsLocked();
-            hasClients = _connectedClientCount > 0;
+            // A packet can recover the session after the five-second timer
+            // posted this callback but before the game thread processes it.
+            if (!IsCurrentNetworkSession() || !OwnsSteamSlotLocked(sender) ||
+                (failureTicks > 0 && sender.LastPacketReceivedTicks > failureTicks) ||
+                !sender.TryBeginClose())
+                return;
+            wasConnected = sender.HandshakeComplete;
         }
 
-        _steamBridge?.TryClosePeer(sender.SteamId.m_SteamID);
-        sender.Dispose();
+        // The bridge may block or re-enter. Keep the slot, lease and both
+        // mappings reserved until the request returns, without holding locks.
+        RequestSteamPeerClose(sender);
 
-        lock (_sync)
+        bool hasClients;
+        lock (_usedClientIds)
         {
-            RemovePendingPeerStateLocked(sender.AssignedId);
-            _hasRemote = hasClients;
-        }
-
-        if (sender.AssignedId >= 2)
-        {
-            lock (_usedClientIds)
+            lock (_clientsLock)
             {
-                _usedClientIds.Remove(sender.AssignedId);
+                // Dispose may have taken ownership of all records meanwhile.
+                if (!OwnsSteamSlotLocked(sender))
+                    return;
+                EndCombatPlayerLease(sender.AssignedId);
+                _steamClients.Remove(sender.AssignedId);
+                roomContent.Leave(sender.AssignedId);
+                _steamClientIdsBySteam.Remove(sender.SteamId.m_SteamID);
+                _connectedClientCount = CountCompletedHostClientsLocked();
             }
+            lock (_sync)
+            {
+                RemovePendingPeerStateLocked(sender.AssignedId);
+                hasClients = Volatile.Read(ref _connectedClientCount) > 0;
+                _hasRemote = hasClients;
+            }
+            _usedClientIds.Remove(sender.AssignedId);
         }
+        sender.Dispose();
 
         if (wasConnected)
         {
@@ -888,7 +927,7 @@ public sealed partial class NetNode
             {
                 MainThreadPump.EnqueueCriticalMainThreadCoalesced("net:remote-disconnected", () =>
                 {
-                    if (IsCurrentNetworkSession())
+                    if (IsCurrentNetworkSession() && Volatile.Read(ref _connectedClientCount) == 0)
                         LobbySession.NotifyRemoteDisconnected(_role);
                 });
             }

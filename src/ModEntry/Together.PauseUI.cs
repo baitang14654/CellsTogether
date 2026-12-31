@@ -12,11 +12,9 @@ public partial class ModEntry
 {
     internal readonly record struct DebugMapEntry(string Id, string Label);
 
-    private readonly Dictionary<int, int> remoteCurseCounts = new();
-    private int lastSentCurse = int.MinValue;
-    private long nextCurseSyncAt;
 
     private dc.h2d.Object? pauseOverlayRoot;
+    internal static bool TeamOverlayVisible => Instance?.travelMenu is {destroyed:false,shouldClose:false};
     private bool debugPanelExpanded;
     private int debugActionTab;
     private string? debugConfirmMap;
@@ -26,6 +24,7 @@ public partial class ModEntry
     private int debugCategoryIndex;
     private int debugPageIndex;
     private bool pauseUiRebuildRequested;
+    private DisplayStamp pauseDisplay;
     private long lastPauseMenuRefreshAt;
     private string lastPauseMenuSignature = "";
 
@@ -244,7 +243,7 @@ public partial class ModEntry
         var inst = Instance;
         if (inst == null || userId <= 0)
             return 0;
-        return inst.remoteCurseCounts.TryGetValue(userId, out var c) && c > 0 ? c : 0;
+        return inst.RecentCard(userId,Environment.TickCount64)?.Curse ?? 0;
     }
 
     internal static bool TryGetRemoteLocationSummary(int userId, out string mapId, out int branch, out bool ready)
@@ -275,57 +274,17 @@ public partial class ModEntry
         return 0;
     }
 
-    private void ResetCurseStatusSync()
-    {
-        remoteCurseCounts.Clear();
-        lastSentCurse = int.MinValue;
-        nextCurseSyncAt = 0;
-    }
-
-    private void TickCurseStatusSync(NetNode n)
-    {
-        var hero = me;
-        if (hero == null || hero.destroyed)
-            return;
-        int curCurse = 0;
-        try { curCurse = System.Math.Max(0, hero.curseCounter); } catch { return; }
-        long now = Environment.TickCount64;
-        if (curCurse == lastSentCurse && now < nextCurseSyncAt)
-            return;
-        lastSentCurse = curCurse;
-        nextCurseSyncAt = now + 2500;
-        n.SendTogether($"curse|{n.id}|{curCurse}");
-    }
-
     private bool ReceiveCurseOrDebugMessage(NetNode n, int sender, string[] p)
     {
-        if (p[0] == "curse")
+        if(ReceiveDebugAccess(n,sender,p))return true;
+        if (p[0]=="team")
         {
-            if (p.Length != 3 || !int.TryParse(p[1], out int uid) || !int.TryParse(p[2], out int count) || uid <= 0)
-                return true;
-            if (n.IsHost && uid != sender)
-                return true;
-            if (!n.IsHost && sender != 1)
-                return true;
-            count = System.Math.Clamp(count, 0, 9999);
-            if (uid != n.id)
-                remoteCurseCounts[uid] = count;
-            if (n.IsHost)
-                n.SendTogether($"curse|{uid}|{count}");
+            ReceiveTeamStatus(n,sender,p);
             return true;
         }
-
         if (p[0] == "debugwarp")
         {
-            if (p.Length < 2 || string.IsNullOrWhiteSpace(p[1]))
-                return true;
-            var targetMap = p[1].Trim();
-            if (!IsValidDebugWarpTarget(targetMap))
-                return true;
-            // Only the room owner may change the team's Debug destination.
-            // The announcement is not the authoritative map; wait for normal
-            // host readiness, native seed and graph before the follower loads.
-            if(!n.IsHost && sender==1 && p.Length==2 && targetMap!=Area)
+            if(!FreeRoutes && DebugTravel.Selected(p,n.IsHost,sender,Area,IsValidDebugWarpTarget,out var targetMap))
             {
                 approvedHostDebugArrival=(n,targetMap,Environment.TickCount64+24000);
                 MultiplayerUI.PushSystemMessage($"房主选择开发传送：{TravelName(targetMap)}。等房主载入后再跟随。",5,1);
@@ -408,7 +367,8 @@ public partial class ModEntry
     }
 
     private bool CanOpenDebugControls(NetNode? n)=>n is not {IsAlive:true} ||
-        n.IsHost && LobbySession._inActualRun;
+        LobbySession._inActualRun && (n.IsHost ||
+            n.DebugAccess.Allowed(false,n.id,actorEpoch,n.CombatPlayerLease(1),Environment.TickCount64));
 
     private bool CanExecuteDebugWarp(NetNode? n) => CanOpenDebugControls(n) &&
         !IsRemoteKingTransitionActive && !RecoveryBlocksManualGameplay && !ManualRecoveryInProgress(n) &&
@@ -433,7 +393,7 @@ public partial class ModEntry
     private void TickApprovedDebugFollow(NetNode n,long now)
     {
         if(approvedHostDebugArrival is not {} a)return;
-        if(a.Session!=n || n.IsHost || now>a.Until || a.Map==Area)
+        if(FreeRoutes || a.Session!=n || n.IsHost || now>a.Until || a.Map==Area)
         {approvedHostDebugArrival=null;return;}
         if(RecoveryBlocksManualGameplay || !MayMergeNativeWorld(n) ||
            following!=0 || !locations.TryGetValue(1,out var host) || host.Map!=a.Map || !host.Ready ||
@@ -443,6 +403,16 @@ public partial class ModEntry
     }
 
     internal void ExecuteDebugWarp(string targetMap)
+    {
+        if(_net is {IsAlive:true,IsHost:false} guest)
+        {
+            RequestDebugAction(guest,0,targetMap);
+            return;
+        }
+        PerformDebugWarp(targetMap);
+    }
+
+    private void PerformDebugWarp(string targetMap)
     {
         var local=me??dc.pr.Game.Class.ME?.hero;
         if (string.IsNullOrWhiteSpace(targetMap) || local?._level == null || local.destroyed || !CanExecuteDebugWarp(_net))
@@ -462,16 +432,20 @@ public partial class ModEntry
                 MultiplayerUI.PushSystemMessage($"已在 {TravelName(targetMap)}，无需重复传送", 3.0, 0.8);
                 return;
             }
-            if(!n.IsHost)return;
+            if(!n.IsHost && !FreeRoutes)return;
 
             if (IsRemoteKingTransitionActive)
                 return;
 
+            if(!n.IsHost && !BeginIndependentTravel(n,targetMap,true))
+            {
+                MultiplayerUI.PushSystemMessage("当前地图尚未就绪，暂不能传送。",3);
+                return;
+            }
             var fromMap = Area;
-            Logger.Information("[DebugWarp] Host warping {From} -> {To}", fromMap, targetMap);
-            MultiplayerUI.PushSystemMessage($"Debug 传送：{TravelName(fromMap)} → {TravelName(targetMap)}", 4.5, 1.0);
-            WatchCrossing(fromMap, targetMap);
-            n.SendTogether($"debugwarp|{targetMap}");
+            Logger.Information("[DebugWarp] P{Player} warping {From} -> {To} personal={Personal}", n.id, fromMap, targetMap,FreeRoutes);
+            MultiplayerUI.PushSystemMessage($"Debug 传送：从{TravelName(fromMap)}到{TravelName(targetMap)}", 4.5, 1.0);
+            if(!FreeRoutes)n.SendTogether(DebugTravel.Choice(targetMap));
             Mobs.MobsSynchronization.MobsSynchronization.QuiesceForLevelTransition();
             PrepareRemoteKingsForLevelTransition($"debug-warp:{targetMap}");
             try
@@ -481,7 +455,8 @@ public partial class ModEntry
             catch (Exception ex)
             {
                 FinishRemoteKingLevelTransition();
-                Logger.Warning(ex, "[DebugWarp] Host LevelTransition failed for {Map}", targetMap);
+                if(freeExit is {} pending && pending.Session==n && pending.Destination==targetMap)freeExit=null;
+                Logger.Warning(ex,"[DebugWarp] LevelTransition failed for {Map}", targetMap);
                 MultiplayerUI.PushSystemMessage($"传送 {TravelName(targetMap)} 失败", 5.0, 1.0);
             }
             return;
@@ -489,7 +464,7 @@ public partial class ModEntry
 
         // Solo debug warp
         Logger.Information("[DebugWarp] Solo warping {From} -> {To}", DebugArea, targetMap);
-        MultiplayerUI.PushSystemMessage($"Debug 传送 → {TravelName(targetMap)}", 3.5, 1.0);
+        MultiplayerUI.PushSystemMessage($"Debug 传送至{TravelName(targetMap)}", 3.5, 1.0);
         try
         {
             _ = new dc.cine.LevelTransition(targetMap.AsHaxeString(), null, null, null, Ref<bool>.Null);
@@ -523,11 +498,12 @@ public partial class ModEntry
     {
         Hook_DefaultPause.onDispose += (orig, ui) =>
         {
-            if (ui == travelMenu)
+            if (SameNativeProxy(ui, travelMenu))
             {
                 ClearPauseOverlay();
                 travelMenu = null;
                 CloseTradePanel();
+                heldPanel=false;
                 debugPanelExpanded=false;debugConfirmMap=null;
             }
             orig(ui);
@@ -544,31 +520,49 @@ public partial class ModEntry
                 var n = _net;
                 bool inCoop = n is { IsAlive: true } && LobbySession._inActualRun;
                 long now = Environment.TickCount64;
+                // The native pause screen hides the combat HUD on entry. On a
+                // guest the still-running world can show it again (e.g. at
+                // the end of a transition). Restore the screen's own state
+                // only when it changed. Native disposal still owns showing it.
+                if (inCoop && ui.showHUDonClose &&
+                    actor._level.game?.hud is {isHidden:false} hud)
+                    hud.hide(true);
+
+                // The simulation keeps ticking. Don't leak the menu's jump/attack
+                // inputs through to the local hero, or unlock a native cutscene.
+                if (inCoop && !_localFakeDead && !actor.controlsLocked(Ref<bool>.Null))
+                    actor.lockControlsS(0.12);
 
                 // F9 quick toggle for Debug drawer while ESC is open
                 if (travelMenu == ui && !typing && CanOpenDebugControls(n) && SafeKeyPressed(120)) // F9 opens the drawer, not a warp.
                 {
-                    debugPanelExpanded = !debugPanelExpanded;
-                    debugConfirmMap=null;
+                    ToggleDebugDrawer();
                     pauseUiRebuildRequested = true;
                 }
 
-                string sig = BuildPauseUiSignature(n, inCoop, now);
-                bool needBuild = travelMenu != ui || pauseUiRebuildRequested ||
-                    (now - lastPauseMenuRefreshAt >= 450 && !string.Equals(sig, lastPauseMenuSignature, StringComparison.Ordinal));
-
-                if (needBuild)
+                bool firstOpen = travelMenu != ui;
+                var stamp=DisplayStamp.Read(ui.root.getScene());
+                if (!stamp.Valid) return;
+                if (stamp!=pauseDisplay)
                 {
-                    bool firstOpen = travelMenu != ui;
-                    travelMenu = ui;
-                    if (firstOpen)
-                        menuOpened = now;
-                    pauseUiRebuildRequested = false;
+                    pauseDisplay=stamp;
+                    pauseUiRebuildRequested=true;
+                }
+                if (firstOpen || pauseUiRebuildRequested || now - lastPauseMenuRefreshAt >= 450)
+                {
                     lastPauseMenuRefreshAt = now;
-                    lastPauseMenuSignature = sig;
-                    BuildBeautifiedPauseOverlay(ui, n, inCoop, now);
-                    if (firstOpen)
-                        Logger.Information("[Travel] ESC menu rows={Rows} debug={Debug}", menuPlayers.Count, debugPanelExpanded);
+                    string sig = BuildPauseUiSignature(n, inCoop, now);
+                    if (firstOpen || pauseUiRebuildRequested || sig != lastPauseMenuSignature)
+                    {
+                        travelMenu = ui;
+                        if (firstOpen) menuOpened = now;
+                        pauseUiRebuildRequested = false;
+                        BuildBeautifiedPauseOverlay(ui, n, inCoop, now);
+                        // Build clears the previous overlay, including its signature.
+                        lastPauseMenuSignature = sig;
+                        if (firstOpen)
+                            Logger.Information("[Travel] ESC menu rows={Rows} debug={Debug}", menuPlayers.Count, debugPanelExpanded);
+                    }
                 }
 
                 if (inCoop)
@@ -605,6 +599,14 @@ public partial class ModEntry
         catch { return false; }
     }
 
+    private void ToggleDebugDrawer()
+    {
+        debugPanelExpanded=!debugPanelExpanded;
+        debugConfirmMap=null;
+        if(debugPanelExpanded){heldPanel=false;tradeDrawerOpen=false;}
+        pauseUiRebuildRequested=true;
+    }
+
     private void ClearPauseOverlay()
     {
         if (pauseOverlayRoot != null)
@@ -618,21 +620,46 @@ public partial class ModEntry
     private string BuildPauseUiSignature(NetNode? n, bool inCoop, long now)
     {
         var sb = new System.Text.StringBuilder(128);
-        sb.Append(DebugArea).Append('|').Append(ManualRecoveryInProgress(n)?'R':'-').Append('|').Append(travelMenu?.root?.getScene()?.width??0).Append('|').Append(debugPanelExpanded ? '1' : '0')
+        sb.Append(DebugArea).Append('|').Append(actorEpoch).Append('|').Append(ManualRecoveryInProgress(n)?'R':'-').Append('|').Append(travelMenu?.root?.getScene()?.width??0).Append('x').Append(travelMenu?.root?.getScene()?.height??0).Append('|').Append(debugPanelExpanded ? '1' : '0')
           .Append('|').Append(debugCategoryIndex).Append('|').Append(debugPageIndex).Append('|').Append(debugConfirmMap)
-          .Append('|').Append(CanExecuteDebugWarp(n)).Append('|').Append(debugActionTab)
+          .Append('|').Append(CanOpenDebugControls(n)).Append('|').Append(CanExecuteDebugWarp(n)).Append('|').Append(debugActionTab)
           .Append('|').Append(tradeDrawerOpen).Append('|').Append(tradeUi).Append('|').Append(tradeTarget).Append('|').Append(tradeSelected);
         if (inCoop && n != null)
         {
+            if(n.IsHost)
+                for(int peer=2;peer<=4;peer++)
+                    sb.Append('|').Append(n.CombatPlayerLease(peer)).Append('/').Append(n.DebugAccess.Revision(peer));
+            sb.Append('|').Append(FreeRoutes).Append('|').Append(lastCard)
+              .Append('|').Append(FriendlyEnabled(n,now)).Append('|').Append(fireRule.Percent)
+              .Append('|').Append(focusAwards).Append('/').Append(assistAwards).Append('/').Append(finishAwards)
+              .Append('|').Append(CanAskManualRecovery(n)).Append('|').Append(IsRecoveryBarrierBlocking(n));
+            if (n.TryGetRemoteHpSnapshots(out var lives))
+            {
+                try { foreach (var h in lives) sb.Append('/').Append(h.Id).Append('=').Append(h.Life).Append('/').Append(h.MaxLife); }
+                finally { NetNode.ReleaseConsumedList(lives); }
+            }
             foreach (var (id, loc) in locations.OrderBy(e => e.Key))
             {
                 if (id == n.id || now - loc.Seen >= TeammateTravelPolicy.MaxVisualRosterAgeMs) continue;
                 int curse = GetRemoteCurseCount(id);
                 sb.Append(';').Append(id).Append(':').Append(loc.Map).Append(':').Append(loc.Branch)
-                  .Append(':').Append(curse).Append(':').Append((int)TeammateAvailability(n,id,now,forMenu:true));
+                  .Append(':').Append(curse).Append(':').Append((int)TeammateAvailability(n,id,now,forMenu:true))
+                  .Append(':').Append(RecentCard(id,now)).Append(':').Append(IsInMenu(id)).Append(':').Append(loc.Ready)
+                  .Append(':').Append(n.TryGetRemoteUsername(id,out var label)?label:"");
             }
         }
         return sb.ToString();
+    }
+
+    private static string StatusLine(TeamStatus card)
+    {
+        string hits = card.Damage switch
+        {
+            >= 100000000 => $"{card.Damage / 100000000d:0.#}亿",
+            >= 10000 => $"{card.Damage / 10000d:0.#}万",
+            _ => card.Damage.ToString()
+        };
+        return $"伤 {hits}  药 {(card.Flasks < 0 ? "–" : card.Flasks.ToString())}  救 {card.Rescues}  赠 {card.Gifts}";
     }
 
     private void BuildBeautifiedPauseOverlay(DefaultPause ui, NetNode? n, bool inCoop, long now)
@@ -662,95 +689,150 @@ public partial class ModEntry
             }
         }
 
-        var root = new dc.h2d.Object(ui.root);
+        // h2d.Layers.addChild always inserts at zero, under inventory
+        // captions. Keep the pause as the owner but draw over its cards.
+        var root = new dc.h2d.Object(null);
+        ui.root.addChildAt(root,32);
         pauseOverlayRoot = root;
-        if(inCoop && n!=null && ui.root.getScene() is {} scene)
+        double sceneW = pauseDisplay.Width, sceneH = pauseDisplay.Height;
+        var layout = PartyPanelLayout.Measure(sceneW, sceneH, menuPlayers.Count);
+        const double headerH = 26;
+        const double rowH = 51;
+        const double gap = PartyPanelLayout.Gutter;
+        double mainW = layout.LeftWidth;
+        const double mainH = PartyPanelLayout.Height;
+        bool debug = CanOpenDebugControls(n);
+
+        dc.h2d.Object TeamContainer(double x)
         {
-            const double buttonWidth=126;
-            var pt=new dc.h2d.col.Point(Ref<double>.Null,Ref<double>.Null){x=scene.width-14-buttonWidth,y=14};
-            root.globalToLocal(pt);
-            bool unavailable=ManualRecoveryInProgress(n) || !CanAskManualRecovery(n);
-            var restore=AddInteractivePillButton(root,System.Math.Max(14,pt.x),System.Math.Max(8,pt.y),buttonWidth,26,
+            var box=HudLayout.Place(root,x,layout.Margin,layout.Scale);
+            box.visible=inCoop;
+            return box;
+        }
+
+        var mainContainer = TeamContainer(layout.Margin);
+        var side = TeamContainer(layout.RightX);
+        if (inCoop && n != null)
+        {
+            var plate = new Graphics(side);
+            DrawGothicPanel(plate, layout.RightWidth, mainH, headerH, accentColor:0x77AEC4);
+            DrawDiamond(plate, 14, 16, 4, 0x91C4DE);
+            bool showMap=MultiplayerSettingsStorage.ShowPartyMap;
+            double restoreW=layout.RightWidth>=500?116:83;
+            double cornerW=layout.RightWidth>=500?120:92;
+            double restoreX=layout.RightWidth-gap-restoreW;
+            double cornerX=restoreX-6-cornerW;
+            string caption = (layout.RightWidth>=500?"位置 · ":"") + TravelName(Area);
+            var place = dc.Assets.Class.makeText(caption.AsHaxeString(), 0xC7E7F7, false, side);
+            HudLayout.CenterLine(place,24,0,cornerX-31,headerH,25,0,false);
+            var corner=AddPauseButton(side,cornerX,3,cornerW,21,
+                showMap?"小地图  开":"小地图  关",
+                showMap?0x163B3B:0x273041,0x32576A,showMap?0x7DDDC3:0x778395,
+                showMap?0xBCFFE5:0xD4DDE7,.53,()=>{
+                    if(ui.destroyed || ui!=travelMenu || _net!=n || !n.IsAlive)return;
+                    MultiplayerSettingsStorage.ShowPartyMap=!MultiplayerSettingsStorage.ShowPartyMap;
+                    pauseUiRebuildRequested=true;
+                });
+            bool unavailable = ManualRecoveryInProgress(n) || !CanAskManualRecovery(n);
+            var restore = AddPauseButton(side,restoreX,3,restoreW,21,
                 ManualRecoveryInProgress(n)?"恢复中…":"手动恢复",
                 unavailable?0x292B35:0x263347,0x3A506F,unavailable?0x686970:0xCFA054,
-                unavailable?0xA1A7B8:0xF5DFAB,0.70,()=>AskManualWorldRecovery(ui));
+                unavailable?0xA1A7B8:0xF5DFAB,0.55,()=>AskManualWorldRecovery(ui));
 #if TOGETHER_QA
+            Qa651UiControl("corner-toggle",corner);
             Qa6413RememberRecoveryButton(restore,unavailable);
 #endif
         }
 #if TOGETHER_QA
         else if(!inCoop)Qa6413SoloPauseWitness(ui);
 #endif
-
-        const double mainX = 14.0;
-        const double mainY = 14.0;
-        double sceneW=ui.root.getScene()?.width??1280;
-        double mainW=Math.Min(406,Math.Max(286,sceneW-28));
-        const double headerH = 34.0;
-        const double rowH = 70.0;
-        const double rowGap = 7.0;
-
-        double bodyH = menuPlayers.Count > 0
-            ? 8.0 + menuPlayers.Count * (rowH + rowGap) + 4.0
-            : 34.0;
-        double mainH = headerH + bodyH + (inCoop?54.0:0.0);
-
-        var mainContainer = new dc.h2d.Object(root);
-        mainContainer.x = mainX;
-        mainContainer.y = mainY;
-        // On narrow windows, allow the intentionally opened developer drawer to
-        // take this corner instead of drawing two overlapping hit targets.
-        mainContainer.visible=inCoop &&
-            !(debugPanelExpanded && CanOpenDebugControls(n) && sceneW<816);
-
         var bg = new Graphics(mainContainer);
         DrawGothicPanel(bg, mainW, mainH, headerH, accentColor: 0xCFA054);
 
         // Header emblem + title
         DrawDiamond(bg, 14.0, 15.0, 4.0, 0xF5D276);
         var title = dc.Assets.Class.makeText(
-            (inCoop ? "联机队友 · 传送到队友" : "共生 · 单人模式").AsHaxeString(),
+            (inCoop ? FreeRoutes ? "队伍 · 自由分队" : "队伍 · 共同出发" : "共生 · 单人模式").AsHaxeString(),
             0xF6DC8C,
             false,
             mainContainer);
-        title.customScale = 0.68;
-        title.onResize();
-        title.x = 24.0;
-        title.y = 7.0;
+        HudLayout.CenterLine(title,24,0,Math.Min(224,mainW*.49),headerH,25,0,false);
+        if (inCoop && lastCard is {} own)
+        {
+            string mine = $"我  {StatusLine(own)}";
+            if (sceneW >= 1200 && mainW >= 535 && focusAwards + assistAwards + finishAwards > 0)
+                mine += $"  集火 {focusAwards}  助 {assistAwards}  终 {finishAwards}";
+            var ownText = dc.Assets.Class.makeText(mine.AsHaxeString(),0xF6DC8C,false,mainContainer);
+            double start=36+SafeTextWidth(title,"队伍 · 自由分队");
+            HudLayout.CenterLine(ownText,start,0,mainW-start-12,headerH,22,0);
+            ownText.x=mainW-12-SafeTextWidth(ownText,mine);
+        }
 
-        if(CanOpenDebugControls(n) && ui.root.getScene() is {} debugScene)
+        if(CanOpenDebugControls(n))
         {
             const double w=126;
-            var buttonP=new dc.h2d.col.Point(Ref<double>.Null,Ref<double>.Null)
-                {x=Math.Max(12,debugScene.width-14-w),y=inCoop?45:14};
-            root.globalToLocal(buttonP);
-            var debugToggle=AddInteractivePillButton(root,buttonP.x,buttonP.y,w,24,
+            var viewport=pauseDisplay.View;
+            var dock=viewport.DockRight(w,28,viewport.Edge);
+            var buttonParent=inCoop?side:HudLayout.Place(root,dock.X,dock.Y,dock.Scale);
+            var debugToggle=AddPauseButton(buttonParent,
+                inCoop ? layout.RightWidth-gap-w : 0, inCoop ? 56 : 0, w, inCoop ? 24 : 28,
                 debugPanelExpanded?"收起开发工具":"开发工具 [F9]",
-                0x263448,0x364968,0x55708D,0xCFDCEF,.58,()=>
-                {debugPanelExpanded=!debugPanelExpanded;debugConfirmMap=null;pauseUiRebuildRequested=true;});
+                0x263448,0x364968,0x55708D,0xCFDCEF,.53,ToggleDebugDrawer);
 #if TOGETHER_QA
             Qa651UiControl("debug-toggle",debugToggle);
 #endif
             if(debugPanelExpanded)
             {
-                double drawerX=Math.Max(8,debugScene.width-14-372);
-                double drawerY=inCoop?75:44;
-                var drawerP=new dc.h2d.col.Point(Ref<double>.Null,Ref<double>.Null){x=drawerX,y=drawerY};
-                root.globalToLocal(drawerP);
-                if(debugActionTab==0)BuildDebugWarpDrawer(root,ui,drawerP.x,drawerP.y);
-                else BuildDebugActionDrawer(root,ui,drawerP.x,drawerP.y);
+                double top=(inCoop?layout.Bottom:dock.Y+28*dock.Scale)+viewport.Edge;
+                // Reserve the tallest map page. Switching to a shorter tab
+                // must not change font size or move the right-hand anchor.
+                var bounds=viewport.DockRight(372,368,top);
+                var dockRoot=HudLayout.Place(root,bounds.X,bounds.Y,bounds.Scale);
+                if(debugActionTab==4 && n is {IsAlive:true,IsHost:true})BuildDebugAccess(dockRoot,ui,n);
+                else if(debugActionTab is 0 or 4)BuildDebugWarpDrawer(dockRoot,ui,0,0);
+                else BuildDebugActionDrawer(dockRoot,ui,0,0);
             }
         }
 
         if(inCoop)
         {
-            if(n!=null)BuildTradeUi(root,mainContainer,n,ui,mainW,mainH,mainX,mainY);
+            double top=layout.Bottom+pauseDisplay.View.Edge;
+            if(n!=null)BuildTradeUi(root,side,n,ui,layout.ActionsX,layout.CardWidth-(debug?134:0),top);
             bool held=IsRecoveryBarrierBlocking(n);
-            var rallyButton=AddInteractivePillButton(mainContainer,x:9.0,y:mainH-26.0,w:mainW-18.0,h:19.0,
-                label:held?"正在核验世界 · 稍后可再次传送":"发送集合信号 [G] · 不会自动传送队友",
-                baseBg:0x24321F,hoverBg:0x35482D,border:0x829257,textColor:0xEBF5BD,scale:0.50,
-                onClick:()=>{SendRallySignal();});
+            if(n!=null && heldCount>0)
+            {
+                var heldToggle=AddPauseButton(side,layout.ActionsX+layout.CardWidth-137,29,137,24,$"待领卷轴 {heldCount}",
+                    0x342E51,0x56437E,0x917CBD,0xE5D4FF,.52,()=>
+                    {
+                        heldPanel=!heldPanel;tradeDrawerOpen=debugPanelExpanded=false;
+                        pauseUiRebuildRequested=true;
+                    });
 #if TOGETHER_QA
+                Qa651UiControl("held-toggle",heldToggle);
+#endif
+                BuildHeldPanel(root,n,top);
+            }
+            double width=layout.CardWidth-(heldCount>0?145:0);
+            double fireWidth=Math.Clamp(width*.43,80,128);
+            double rallyWidth=width-fireWidth-6;
+            long fireNow=Environment.TickCount64;
+            bool enabled=FriendlyEnabled(n,fireNow);
+            var fireButton=AddPauseButton(side,layout.ActionsX+rallyWidth+6,29,fireWidth,24,
+                enabled?$"友伤 {fireRule.Percent}%":"友伤  关",
+                enabled?0x50242C:0x273041,0x573641,enabled?0xED927D:0x778395,
+                enabled?0xFFDBAC:0xD4DDE7,.53,()=>
+                {
+                    if(ui.destroyed || ui!=travelMenu || n!=_net)return;
+                    MultiplayerUI.PushSystemMessage("本局规则已锁定，房主可在准备游戏时调整。",3,1);
+                });
+            bool recoverArena=!held && CanOfferArena() && !menuPlayers.Any(id=>CanOfferArena(id));
+            var rallyButton=AddPauseButton(side,x:layout.ActionsX,y:29,w:rallyWidth,h:24,
+                label:recoverArena?(arenaWantsJoin?"取消增援":"加入首领战"):
+                    held?(rallyWidth<138?"核验中":"正在核验世界 · 请稍候"):rallyWidth<138?"集合 [G]":"集合 [G] · 发信号",
+                baseBg:0x24321F,hoverBg:0x35482D,border:0x829257,textColor:0xEBF5BD,scale:0.54,
+                onClick:()=>{if(recoverArena)SelectArenaFromMenu(ui);else SendRallySignal();});
+#if TOGETHER_QA
+            Qa651UiControl("friendly-toggle",fireButton);
             Qa6412RememberRallyNativeButton(rallyButton);
 #endif
         }
@@ -761,10 +843,7 @@ public partial class ModEntry
                 0x8FA2C2,
                 false,
                 mainContainer);
-            hint.customScale = 0.56;
-            hint.onResize();
-            hint.x = 12.0;
-            hint.y = headerH + 9.0;
+            HudLayout.CenterLine(hint,12,headerH,mainW-24,rowH,22,0,false);
         }
         else
         {
@@ -773,10 +852,8 @@ public partial class ModEntry
             {
                 int id = menuPlayers[i];
                 var loc = locations[id];
-                string rawName = n != null && n.TryGetRemoteUsername(id, out var user) && !string.IsNullOrWhiteSpace(user)
-                    ? TogetherRules.Clean(user, 10)
-                    : (id == 1 ? "房主" : $"玩家{id}");
-                string roleTag = id == 1 ? "房主" : "队友";
+                string rawName = TogetherRules.Clean(
+                    n?.PartyLabel(id,"队友",showSeat:true) ?? $"P{id} 队友", 10);
                 string mapLabel = TravelName(loc.Map);
                 bool sameMap = string.Equals(loc.Map, localMap, StringComparison.Ordinal);
                 bool inSub = loc.Branch != 0;
@@ -785,16 +862,21 @@ public partial class ModEntry
                 int safeMax = System.Math.Max(1, hp.MaxLife);
                 int safeLife = hp.MaxLife > 0 ? System.Math.Clamp(hp.Life, 0, safeMax) : 0;
                 bool hasHp = hp.MaxLife > 0;
-                bool downed = hasHp && safeLife <= 0;
+                var card = RecentCard(id,now);
+                bool downed = card?.Down > 0 || IsRemotePlayerDowned(id) || hasHp && safeLife <= 0;
+                bool inMenu = IsInMenu(id) || card?.Activity.HasFlag(PlayerActivity.Menu) == true;
+                if (downed) safeLife = 0;
 
-                double ry = headerH + 8.0 + i * (rowH + rowGap);
-                var rowObj = new dc.h2d.Object(mainContainer);
-                rowObj.x = 8.0;
-                rowObj.y = ry;
-                double rw = mainW - 16.0;
-                double actionW = mainW >= 370 ? 146.0 : 126.0;
-                double actionX = rw-actionW-8.0;
-                const double barX = 12.0, barY = 55.0, barW = 98.0, barH = 7.0;
+                var rowObj = new dc.h2d.Object(i<2 ? mainContainer : side);
+                double rw = layout.CardWidth;
+                rowObj.x = gap + (i==1 ? rw+gap : 0);
+                rowObj.y = headerH + 3;
+                bool compactCard=rw<330;
+                double actionW = compactCard ? 71 : rw >= 470 ? 139 : 108;
+                double actionX = rw-actionW-6;
+                double vitalsX=actionX-(rw >= 470 ? 129 : 86);
+                double mapW=compactCard?109:rw >= 470 ? 221 : 151;
+                double barX=vitalsX,barY=23,barH=3,barW=actionX-vitalsX-8;
 
                 var rowBg = new Graphics(rowObj);
                 void RedrawRow(bool hovered)
@@ -827,27 +909,24 @@ public partial class ModEntry
                 RedrawRow(false);
 
                 var keyTxt = dc.Assets.Class.makeText($"{i + 1}".AsHaxeString(), 0xF6D986, false, rowObj);
-                keyTxt.customScale = 0.56;
-                keyTxt.onResize();
-                keyTxt.x = 16.0;
-                keyTxt.y = 8.0;
+                HudLayout.CenterLine(keyTxt,6,0,27,26,23,1);
 
-                var nameTxt = dc.Assets.Class.makeText($"{rawName} ({roleTag})".AsHaxeString(), 0xF5E9CE, false, rowObj);
-                nameTxt.customScale = 0.62;
-                nameTxt.onResize();
-                nameTxt.x = 36.0;
-                nameTxt.y = 3.0;
+                bool admin=n is {IsHost:true} && n.DebugAccess.Allowed(true,id,actorEpoch,n.CombatPlayerLease(id),now);
+                var nameTxt = dc.Assets.Class.makeText((id==1?rawName+" (房主)":admin?rawName+" (管理员)":rawName).AsHaxeString(), 0xF5E9CE, false, rowObj);
+                HudLayout.CenterLine(nameTxt,34,1,vitalsX-38,25,24,0,false);
 
                 var availability=TeammateAvailability(n,id,now,forMenu:true);
+                bool joinArena=CanOfferArena(id);
                 bool mayTravel=availability==TeammateTravelState.Ready;
                 string locLabel = sameMap
                     ? (loc.Branch==localBranch?"同区":"同图 · 不同区域")
-                    : TrimLabel(mapLabel,mainW>=370?10:6)+(inSub?" · 子区":"");
-                var mapTxt = dc.Assets.Class.makeText(locLabel.AsHaxeString(), sameMap ? 0x8DE8B0 : 0x88D4F5, false, rowObj);
-                mapTxt.customScale = 0.54;
-                mapTxt.onResize();
-                mapTxt.x = 12.0;
-                mapTxt.y = 26.0;
+                    : TrimLabel(mapLabel,10)+(inSub?" · 子区":"");
+                if (arenaView is {Done:false} pit && pit.Includes(id) && CanDisplayArena(now))
+                    locLabel=downed?"首领战 · 待救援":pit.Fighting(id)?(inMenu?"首领战 · 暂停":"首领战中"):"进入首领战";
+                else if(ArenaMemberLabel(id,loc.Map,now) is {} label)locLabel=label;
+                else if (!downed) locLabel += inMenu ? " · "+MenuLabel(id) : !loc.Ready ? " · 忙碌" : "";
+                var mapTxt = dc.Assets.Class.makeText(locLabel.AsHaxeString(), inMenu ? 0xF3C674 : sameMap ? 0x8DE8B0 : 0x88D4F5, false, rowObj);
+                HudLayout.CenterLine(mapTxt,10,26,mapW,24,23,0,false);
 
                 string statusStr = downed
                     ? "已倒地"
@@ -858,29 +937,37 @@ public partial class ModEntry
                             : (sameMap ? "同图" : "跨图");
                 int statusColor = downed ? 0xFF8A8A : curse > 0 ? 0xD8A3FF : 0xB8C9E0;
                 var subTxt = dc.Assets.Class.makeText(statusStr.AsHaxeString(), statusColor, false, rowObj);
-                subTxt.customScale = 0.45;
-                subTxt.onResize();
-                subTxt.x = 118.0;
-                subTxt.y = 46.0;
-                if(mainW<346 && hasHp && !downed && curse==0)
-                    subTxt.visible=false;
+                HudLayout.CenterLine(subTxt,vitalsX,0,barW,23,23,0);
+                if (card is {} actual)
+                {
+                    string stats = StatusLine(actual);
+                    var line = dc.Assets.Class.makeText(stats.AsHaxeString(),0xB8CBE9,false,rowObj);
+                    HudLayout.CenterLine(line,15+mapW,26,rw-mapW-21,24,24,1);
+                }
 
-                string actionText=mayTravel?"传送到此队友":TeammateTravelPolicy.Text(availability);
-                if(mayTravel)
+                bool separate=!sameMap || loc.Branch!=localBranch;
+                string actionText=joinArena?(arenaWantsJoin?(compactCard?"取消":"取消增援"):(compactCard?"增援":"加入首领战")):
+                    mayTravel?(compactCard?"传送":separate?"传送会合":"传送至队友"):
+                    separate?RescueGuidance.Meet(availability,downed,sameMap,true):
+                    downed && availability==TeammateTravelState.PeerDown?"靠近救援":TeammateTravelPolicy.Text(availability);
+                if(joinArena || mayTravel)
                 {
                     int capturedId=id;
-                    var teammateAction=AddInteractivePillButton(rowObj,actionX,18,actionW,32,actionText,
-                        0x263348,0x385779,0xA78656,0xFFE8BA,.52,()=>SelectTraveler(ui,capturedId));
+                    var teammateAction=AddPauseButton(rowObj,actionX,2,actionW,23,actionText,
+                        0x263348,0x385779,0xA78656,0xFFE8BA,.52,()=>
+                        {
+                            if(!joinArena){SelectTraveler(ui,capturedId);return;}
+                            if(CanOfferArena(capturedId))SelectArenaFromMenu(ui);
+                        });
 #if TOGETHER_QA
                     Qa651UiControl("teammate-"+capturedId,teammateAction);
 #endif
                 }
                 else
                 {
-                    string shown=TrimLabel(actionText,10);
+                    string shown=actionText;
                     var goTxt=dc.Assets.Class.makeText(shown.AsHaxeString(),0x9DA8B9,false,rowObj);
-                    goTxt.customScale=.47;goTxt.onResize();
-                    goTxt.x=actionX+Math.Max(3.0,(actionW-SafeTextWidth(goTxt,shown))/2);goTxt.y=22;
+                    HudLayout.CenterLine(goTxt,actionX,2,actionW,23,21,3);
                 }
             }
         }
@@ -911,7 +998,7 @@ public partial class ModEntry
         double tabsH = 28.0;
         double gridH = rows * 29.0 + 6.0;
         double pagerH = totalPages > 1 ? 28.0 : 4.0;
-        double panelH = headerH + 8.0 + nextSectionH + 8.0 + tabsH + 6.0 + gridH + pagerH + 6.0;
+        double panelH = debugConfirmMap!=null ? 99 : headerH + 8.0 + nextSectionH + 8.0 + tabsH + 6.0 + gridH + pagerH + 6.0;
 
         var drawer = new dc.h2d.Object(root);
         drawer.x = x;
@@ -921,32 +1008,35 @@ public partial class ModEntry
         DrawGothicPanel(bg, panelW, panelH, headerH, accentColor: 0xE3B254);
 
         DrawDiamond(bg, 14.0, 15.0, 4.0, 0xFFCF66);
-        var hdr = dc.Assets.Class.makeText("Debug 传送控制台".AsHaxeString(), 0xFFE494, false, drawer);
-        hdr.customScale = 0.68;
-        hdr.onResize();
-        hdr.x = 24.0;
-        hdr.y = 7.0;
-
-        string curTag = $"当前: {TravelName(DebugArea)}";
-        var curTxt = dc.Assets.Class.makeText(curTag.AsHaxeString(), 0x9BC2E8, false, drawer);
-        curTxt.customScale = 0.54;
-        curTxt.onResize();
-        curTxt.x = System.Math.Max(160.0, panelW - SafeTextWidth(curTxt, curTag) - 10.0);
-        curTxt.y = 9.0;
-
-        AddInteractivePillButton(drawer,136,4,108,22,"刷怪 / 发道具",0x253048,0x364868,0x6D8199,0xE2EBFF,.53,
+        var hdr = dc.Assets.Class.makeText("地图传送".AsHaxeString(), 0xFFE494, false, drawer);
+        HudLayout.CenterLine(hdr,24,0,98,headerH,21,0,false);
+        if(_net is {IsAlive:true,IsHost:true})
+        {
+            var adminButton=AddPauseButton(drawer,245,4,115,22,"管理员",0x324236,0x365A48,0x629E93,0xFFF0BE,.53,
+                ()=>{debugActionTab=4;debugConfirmMap=null;pauseUiRebuildRequested=true;});
+#if TOGETHER_QA
+            Qa651UiControl("debug-admin",adminButton);
+#endif
+        }
+        else
+        {
+            string curTag=TravelName(DebugArea);
+            var curTxt=dc.Assets.Class.makeText(curTag.AsHaxeString(),0x9BC2E8,false,drawer);
+            HudLayout.CenterLine(curTxt,245,0,panelW-253,headerH,18,0);
+        }
+        AddPauseButton(drawer,124,4,114,22,"怪物 / 卷轴 / 装备",0x253048,0x364868,0x6D8199,0xE2EBFF,.53,
             ()=>{debugActionTab=1;debugConfirmMap=null;pauseUiRebuildRequested=true;});
         double cursorY = headerH + 8.0;
         if(debugConfirmMap is {} selected)
         {
-            string audience=_net is {IsAlive:true,IsHost:true}?"全队":"自己";
+            string audience=_net is {IsAlive:true} && !FreeRoutes?"全队":"自己";
             bool canGo=CanExecuteDebugWarp(_net);
             var info=dc.Assets.Class.makeText(($"目标：{TravelName(selected)} · 影响{audience}").AsHaxeString(),0xFFE4A8,false,drawer);
-            info.customScale=.58;info.onResize();info.x=12;info.y=cursorY;
-            var cancelDebug=AddInteractivePillButton(drawer,12,cursorY+26,102,24,"返回选择",
+            HudLayout.CenterLine(info,12,cursorY,panelW-24,24,20,0,false);
+            var cancelDebug=AddPauseButton(drawer,12,cursorY+26,102,24,"返回选择",
                 0x1A263A,0x263856,0x5B769D,0xBFD4EC,.55,
                 ()=>{debugConfirmMap=null;pauseUiRebuildRequested=true;});
-            var confirmDebug=AddInteractivePillButton(drawer,122,cursorY+26,panelW-134,24,
+            var confirmDebug=AddPauseButton(drawer,122,cursorY+26,panelW-134,24,
                 canGo?$"确认传送{audience}":"当前不能传送",
                 0x3A301D,0x57472D,0xBC995F,0xF5E0B1,.58,()=>ConfirmDebugDestination(ui));
 #if TOGETHER_QA
@@ -957,13 +1047,13 @@ public partial class ModEntry
 
         // No invented next level at a terminal arena.
         string? primaryNext = nextTargets.FirstOrDefault();
-        var selectDebug=AddInteractivePillButton(
+        var selectDebug=AddPauseButton(
             drawer,
             x: 10.0,
             y: cursorY,
             w: panelW - 20.0,
             h: 28.0,
-            label: primaryNext==null?"此处无已知下一关":$"选择下一关 → {TravelName(primaryNext)}",
+            label: primaryNext==null?"此处无已知下一关":$"下一关  {TravelName(primaryNext)}",
             baseBg: 0x3D2D12,
             hoverBg: 0x5B431A,
             border: 0xE8B959,
@@ -983,13 +1073,13 @@ public partial class ModEntry
             for (int b = 0; b < branchCount; b++)
             {
                 string branchMap = nextTargets[b];
-                AddInteractivePillButton(
+                AddPauseButton(
                     drawer,
                     x: 10.0 + b * (bw + gap),
                     y: cursorY,
                     w: bw,
                     h: 22.0,
-                    label: $"→ {TrimLabel(TravelName(branchMap), 8)}",
+                    label: TrimLabel(TravelName(branchMap).Replace("过渡·", ""), 8),
                     baseBg: 0x1A253B,
                     hoverBg: 0x2A3D61,
                     border: 0x4E6E9E,
@@ -1011,7 +1101,7 @@ public partial class ModEntry
         {
             int catIdx = c;
             bool active = c == debugCategoryIndex;
-            AddInteractivePillButton(
+            AddPauseButton(
                 drawer,
                 x: 10.0 + c * (tabW + tabGap),
                 y: cursorY,
@@ -1045,13 +1135,13 @@ public partial class ModEntry
             double bx = 10.0 + col * (colW + colGap);
             double by = cursorY + row * 29.0;
 
-            AddInteractivePillButton(
+            AddPauseButton(
                 drawer,
                 x: bx,
                 y: by,
                 w: colW,
                 h: 24.0,
-                label: isCurrent ? $"● {entry.Label}" : entry.Label,
+                label: isCurrent ? $"当前 {entry.Label}" : entry.Label,
                 baseBg: isCurrent ? 0x1A332B : 0x141B2B,
                 hoverBg: isCurrent ? 0x24473C : 0x243352,
                 border: isCurrent ? 0x52C782 : 0x2C3854,
@@ -1064,13 +1154,13 @@ public partial class ModEntry
         // Pagination controls
         if (totalPages > 1)
         {
-            AddInteractivePillButton(
+            AddPauseButton(
                 drawer,
                 x: 10.0,
                 y: cursorY,
                 w: 88.0,
                 h: 22.0,
-                label: "◀ 上一页",
+                label: "上一页",
                 baseBg: 0x182034,
                 hoverBg: 0x283657,
                 border: 0x455880,
@@ -1084,18 +1174,15 @@ public partial class ModEntry
 
             string pageLabel = $"第 {debugPageIndex + 1} / {totalPages} 页";
             var pgTxt = dc.Assets.Class.makeText(pageLabel.AsHaxeString(), 0xB8C7DE, false, drawer);
-            pgTxt.customScale = 0.54;
-            pgTxt.onResize();
-            pgTxt.x = (panelW - SafeTextWidth(pgTxt, pageLabel)) * 0.5;
-            pgTxt.y = cursorY + 4.0;
+            HudLayout.CenterLine(pgTxt,100,cursorY,panelW-200,22,18,0);
 
-            AddInteractivePillButton(
+            AddPauseButton(
                 drawer,
                 x: panelW - 98.0,
                 y: cursorY,
                 w: 88.0,
                 h: 22.0,
-                label: "下一页 ▶",
+                label: "下一页",
                 baseBg: 0x182034,
                 hoverBg: 0x283657,
                 border: 0x455880,
@@ -1150,6 +1237,21 @@ public partial class ModEntry
         g.endFill();
     }
 
+    // Heaps may dispatch a queued pointer event after a drawer was
+    // replaced or closed. Its callbacks must still own this exact view.
+    private Interactive AddPauseButton(dc.h2d.Object parent,double x,double y,double w,double h,
+        string label,int baseBg,int hoverBg,int border,int textColor,double scale,Action onClick)
+    {
+        var overlay=pauseOverlayRoot;
+        var menu=travelMenu;
+        var session=_net;
+        long actor=actorEpoch;
+        bool Current()=>overlay!=null && ReferenceEquals(overlay,pauseOverlayRoot) &&
+            ReferenceEquals(menu,travelMenu) && ReferenceEquals(session,_net) &&
+            actor==actorEpoch && !pauseUiRebuildRequested && menu is {destroyed:false,shouldClose:false};
+        return AddInteractivePillButton(parent,x,y,w,h,label,baseBg,hoverBg,border,textColor,scale,onClick,Current);
+    }
+
     private static Interactive AddInteractivePillButton(
         dc.h2d.Object parent,
         double x,
@@ -1162,7 +1264,8 @@ public partial class ModEntry
         int border,
         int textColor,
         double scale,
-        Action onClick)
+        Action onClick,
+        Func<bool>? current=null)
     {
         var holder = new dc.h2d.Object(parent);
         holder.x = x;
@@ -1179,16 +1282,13 @@ public partial class ModEntry
         Render(false);
 
         var txt = dc.Assets.Class.makeText(label.AsHaxeString(), textColor, false, holder);
-        txt.customScale = scale;
-        txt.onResize();
-        double tw = SafeTextWidth(txt, label);
-        txt.x = System.Math.Max(4.0, (w - tw) * 0.5);
-        txt.y = System.Math.Max(2.0, (h - 14.0 * scale) * 0.5 - 1.5);
+        double line=Math.Min(h-2,scale*(h>=28?45:41));
+        HudLayout.CenterLine(txt,0,0,w,h,line);
 
         var hit = new Interactive(w, h, holder, null);
-        hit.onOver = new HlAction<dc.hxd.Event>(_ => Render(true));
-        hit.onOut = new HlAction<dc.hxd.Event>(_ => Render(false));
-        hit.onClick = new HlAction<dc.hxd.Event>(_ => onClick());
+        hit.onOver = new HlAction<dc.hxd.Event>(_ => { if(current?.Invoke()!=false)Render(true); });
+        hit.onOut = new HlAction<dc.hxd.Event>(_ => { if(current?.Invoke()!=false)Render(false); });
+        hit.onClick = new HlAction<dc.hxd.Event>(_ => { if(current?.Invoke()!=false)onClick(); });
         return hit;
     }
 

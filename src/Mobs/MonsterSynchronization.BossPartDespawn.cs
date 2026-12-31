@@ -144,7 +144,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             s_hostBossPartDespawnSendIdScratch.Clear();
         }
 
-        private static bool IsBossOwnedTransientPart(Mob mob)
+        internal static bool IsBossOwnedTransientPart(Mob mob)
         {
             if (mob == null)
                 return false;

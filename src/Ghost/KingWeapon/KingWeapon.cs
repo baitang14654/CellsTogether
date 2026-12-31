@@ -45,7 +45,9 @@ namespace DeadCellsMultiplayerMod.Ghost
             if(cinf == null)
                 return;
 
-            if(!disableSounds && !customSoundManagement)
+            // Live peers send their own native release event, with position
+            // and variant. A ghost cannot also play it as the local hero.
+            if(ModEntry._net?.IsAlive!=true && !disableSounds && !customSoundManagement)
             {
                 playReleaseSfx(null, null, Ref<bool>.Null, null, null);
             }
@@ -196,7 +198,7 @@ namespace DeadCellsMultiplayerMod.Ghost
             object? raw;
             try
             {
-                raw = HaxeProxyHelper.GetFieldById<object>((HaxeProxyBase)(object)a, "animSpd", ref _cachedAnimSpd);
+                raw = ProxyField.Read((HaxeProxyBase)(object)a, "animSpd", ref _cachedAnimSpd);
             }
             catch
             {
@@ -215,7 +217,7 @@ namespace DeadCellsMultiplayerMod.Ghost
             if(a == null) return null;
             try
             {
-                var raw = HaxeProxyHelper.GetFieldById<object>((HaxeProxyBase)(object)a, "animId", ref _cachedAnimId);
+                var raw = ProxyField.Read((HaxeProxyBase)(object)a, "animId", ref _cachedAnimId);
                 if(raw == null) return null;
                 if(raw is dc.String hs) return hs;
                 if(raw is string s) return s.AsHaxeString();
@@ -232,7 +234,7 @@ namespace DeadCellsMultiplayerMod.Ghost
             if(a == null) return null;
             try
             {
-                var raw = HaxeProxyHelper.GetFieldById<object>((HaxeProxyBase)(object)a, "fxId", ref _cachedFxId);
+                var raw = ProxyField.Read((HaxeProxyBase)(object)a, "fxId", ref _cachedFxId);
                 if(raw == null) return null;
                 if(raw is dc.String hs) return hs;
                 if(raw is string s) return s.AsHaxeString();
@@ -249,11 +251,11 @@ namespace DeadCellsMultiplayerMod.Ghost
             if(a == null) return null;
             try
             {
-                var rawProps = HaxeProxyHelper.GetFieldById<object>((HaxeProxyBase)(object)a, "props", ref _cachedProps);
+                var rawProps = ProxyField.Read((HaxeProxyBase)(object)a, "props", ref _cachedProps);
                 if(rawProps == null) return null;
                 var propsBase = rawProps as HaxeProxyBase;
                 if(propsBase == null) return null;
-                var raw = HaxeProxyHelper.GetFieldById<object>(propsBase, "altAnim", ref _cachedAltAnim);
+                var raw = ProxyField.Read(propsBase, "altAnim", ref _cachedAltAnim);
                 if(raw == null) return null;
                 if(raw is dc.String hs) return hs;
                 if(raw is string s) return s.AsHaxeString();

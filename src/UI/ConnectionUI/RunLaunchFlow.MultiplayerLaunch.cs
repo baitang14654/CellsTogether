@@ -157,7 +157,7 @@ namespace DeadCellsMultiplayerMod
 
         internal static string GetModeLabel(bool isCustom)
         {
-            return isCustom ? "Custom Mode" : "Normal Mode";
+            return Localize(isCustom ? "Custom Mode" : "Normal Mode");
         }
 
         internal static bool ResolveCurrentSaveIsCustom(TitleScreen? screen)
@@ -180,9 +180,7 @@ namespace DeadCellsMultiplayerMod
 
         internal static string GetContinueButtonLabel(TitleScreen? screen)
         {
-            return string.Create(
-                System.Globalization.CultureInfo.InvariantCulture,
-                $"Continue ({GetModeLabel(ResolveCurrentSaveIsCustom(screen))})");
+            return FormatLocalized("Continue ({0})", GetModeLabel(ResolveCurrentSaveIsCustom(screen)));
         }
 
         internal static string GetStartNormalModeButtonLabel()
@@ -201,6 +199,12 @@ namespace DeadCellsMultiplayerMod
             }
 
             if(NetRef is not {IsAlive:true,IsHost:true})StartHostServerOnly();
+            if(NetRef is {IsAlive:true,IsHost:true} session && MUser.GetCurrentCoopId() is {} world &&
+               ModEntry.SavedRoomContent(world) is {} mask && session.CommitContent(mask)<0)
+            {
+                ShowConnectionErrorPopup(screen,"无法继续此存档","请确认全队都安装了 "+RoomDlc.Describe(mask),()=>ShowHostStatusMenu(screen));
+                return;
+            }
             ClearAuthoritativePendingNewGameLaunch();
             TrySendContinueLaunchPrerequisites(screen);
             RememberPendingLaunch(

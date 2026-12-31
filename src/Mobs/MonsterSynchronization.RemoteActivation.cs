@@ -42,9 +42,9 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
         /// the second player is in weapon range, narrow enough that the host is not forced to run
         /// the whole level.
         /// </summary>
-        private const double HostRemoteActivationRangeXPx = 24.0 * 32.0;
+        private const double HostRemoteActivationRangeXPx = RemoteViewport.X;
 
-        private const double HostRemoteActivationRangeYPx = 24.0 * 18.0;
+        private const double HostRemoteActivationRangeYPx = RemoteViewport.Y;
 
         /// <summary>Tracked mobs examined per frame. The cursor wraps, so every mob is revisited.</summary>
         private const int HostRemoteActivationScanBudgetPerFrame = 96;
@@ -55,20 +55,56 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
         private static long s_hostRemoteActivationLastLogMs;
         private sealed class RemoteInterest {internal long Until;}
         private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Mob,RemoteInterest> remoteInterest=new();
+        private static NetNode? viewportNetwork;
+        private static long viewportAt;
+        private static int viewportHold=400;
+        private static bool CurrentRemoteView(Entity e)
+        {
+            var n=LobbySession.NetRef;
+            return n is {IsAlive:true,LeadsEnemyActions:true} && viewportNetwork==n &&
+                Environment.TickCount64-viewportAt<=400 && s_hostRemoteActivationPlayers.Count>0 &&
+                !e.destroyed && SameNativeMobLevel(e._level,currentLevel) &&
+                SameNativeMobLevel(ModEntry.me?._level,currentLevel) && !IsSyncQuiescedForTransition() &&
+                MultiplayerSettingsStorage.EnableMobsSync && !ModEntry.IsRecoveryBarrierBlocking(n);
+        }
+
+        private static bool NearRemoteView(Entity e,bool pickup)
+        {
+            if(!CurrentRemoteView(e))return false;
+            double x=GetWorldX(e),y=GetWorldY(e);
+            foreach(var player in s_hostRemoteActivationPlayers)
+                if(!player.destroyed && SameNativeMobLevel(player._level,currentLevel) &&
+                   RemoteViewport.Covers(GetWorldX(player)-x,GetWorldY(player)-y,pickup))return true;
+            return false;
+        }
+
         private static bool KeepRemoteSimulation(Entity entity)
         {
-            if(entity is dc.en.inter.EliteShrine {used:true,destroyed:false} shrine && IsHost(LobbySession.NetRef)
-               && SameNativeMobLevel(shrine._level,currentLevel) && SameNativeMobLevel(ModEntry.me?._level,currentLevel) && !IsSyncQuiescedForTransition())
+            // #908 calls #1789 when a newly spawned bullet fails the
+            // camera test. By the next update it has already vanished.
+            // Include enemy projectiles here, before that callback. Leave
+            // local weapons, reflected shots and unconfirmed fuses alone.
+            if(entity is Bullet bullet)
+                return (bullet.atk?.source is Mob || bullet.atk?.source==null && bullet.parent is Mob)
+                    && NearRemoteView(entity,false);
+            if(entity is dc.en.gr.EnemyGrenade)
+                return NearRemoteView(entity,false);
+            if(entity is dc.en.inter.ItemDrop or dc.en.loot.PreciousItem)
+                return NearRemoteView(entity,true);
+            if(entity is dc.en.inter.EliteShrine {used:true} shrine && IsHost(LobbySession.NetRef) && CurrentRemoteView(shrine))
                 return s_hostRemoteActivationPlayers.Any(p=>!p.destroyed && SameNativeMobLevel(p._level,currentLevel) &&
                     System.Math.Abs(p.cx-shrine.cx)<=18 && System.Math.Abs(p.cy-shrine.cy)<=10);
-            if(entity is (dc.en.inter.WallEgg or dc.en.CrowManager or dc.en.AmazonManager or dc.en.DookuManager) && !entity.destroyed && IsHost(LobbySession.NetRef)
-               && SameNativeMobLevel(entity._level,currentLevel) && SameNativeMobLevel(ModEntry.me?._level,currentLevel) && !IsSyncQuiescedForTransition())
-                return entity is (dc.en.AmazonManager or dc.en.DookuManager) ||
-                    s_hostRemoteActivationPlayers.Any(p=>!p.destroyed && SameNativeMobLevel(p._level,currentLevel) &&
+            if(entity is (dc.en.inter.WallEgg or dc.en.CrowManager) && IsHost(LobbySession.NetRef) && CurrentRemoteView(entity))
+                return s_hostRemoteActivationPlayers.Any(p=>!p.destroyed && SameNativeMobLevel(p._level,currentLevel) &&
                     System.Math.Abs(p.cx-entity.cx)<=22 && System.Math.Abs(p.cy-entity.cy)<=14);
+            if(entity is (dc.en.AmazonManager or dc.en.DookuManager) && !entity.destroyed && IsHost(LobbySession.NetRef))
+                return SameNativeMobLevel(entity._level,currentLevel) && SameNativeMobLevel(ModEntry.me?._level,currentLevel) &&
+                    !IsSyncQuiescedForTransition();
             if(entity is not Mob m || !remoteInterest.TryGetValue(m,out var lease) || lease.Until<Environment.TickCount64)
                 return false;
-            return IsHost(LobbySession.NetRef) && !m.destroyed && m.life>0 && SameNativeMobLevel(m._level,currentLevel) &&
+            return LobbySession.NetRef is {IsAlive:true,LeadsEnemyActions:true} driver &&
+                (!driver.LeadsResidentMotion || HasVerifiedResidentMob(m)) && !m.destroyed && m.life>0 &&
+                SameNativeMobLevel(m._level,currentLevel) &&
                 SameNativeMobLevel(ModEntry.me?._level,currentLevel) && MultiplayerSettingsStorage.EnableMobsSync &&
                 !IsSyncQuiescedForTransition();
         }
@@ -176,7 +212,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             }
         }
 
-        private static bool TryCollectLivingRemotePlayers(List<Entity> destination)
+        private static bool TryCollectLivingRemotePlayers(NetNode n,List<Entity> destination)
         {
             destination.Clear();
 
@@ -199,8 +235,12 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                 // the downed state and the "is this entity even on our level" identity check.
                 try
                 {
-                    if (IsHardInvalidPlayerTargetEntity(client))
-                        continue;
+                    int id=clientIds[i];
+                    if(IsHardInvalidPlayerTargetEntity(client) ||
+                        !RemoteViewport.Admits(true,n.LeadsResidentMotion
+                            ? n.LocalSeat?.World.SameGrid(residentPresentationWorld)==true
+                            : ModEntry.Instance?.IsActiveCombatPeerOnCurrentGrid(n,id)==true,
+                            n.MobLease(id),id,n.id,n.LocalSeat))continue;
                 }
                 catch
                 {
@@ -230,12 +270,11 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
         /// </summary>
         private static void RunHostRemotePlayerActivationPass(NetNode net)
         {
-            if (!IsHost(net) || IsSyncQuiescedForTransition())
-                return;
-            if (!IsIncomingMobIdentityReady())
-                return;
-            if (!TryCollectLivingRemotePlayers(s_hostRemoteActivationPlayers))
-                return;
+            viewportNetwork=null;
+            if (!net.LeadsEnemyActions || IsSyncQuiescedForTransition() || !IsIncomingMobIdentityReady() ||
+                !TryCollectLivingRemotePlayers(net,s_hostRemoteActivationPlayers))return;
+            viewportNetwork=net;
+            viewportAt=Environment.TickCount64;
 
             lock (Sync)
             {
@@ -252,6 +291,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
 
                 s_hostRemoteActivationMobs.Clear();
                 var budget = System.Math.Min(HostRemoteActivationScanBudgetPerFrame, total);
+                viewportHold=RemoteViewport.HoldMs(total,budget);
                 for (var scanned = 0; scanned < budget; scanned++)
                 {
                     var mob = trackedMobs[s_hostRemoteActivationCursor];
@@ -308,12 +348,17 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                 return false;
             }
 
-            if (!IsMobNearAnyRemotePlayer(mob, s_hostRemoteActivationPlayers))
+            bool motionOnly=LobbySession.NetRef?.LeadsResidentMotion==true;
+            if (!IsMobNearAnyRemotePlayer(mob, s_hostRemoteActivationPlayers) ||
+                motionOnly && !HasVerifiedResidentMob(mob))
                 return false;
 
             // Entity.updateCulling re-evaluates _isOutOfGame before Mob.preUpdate.
             // Hold simulation through that native pass without moving the camera.
-            remoteInterest.GetOrCreateValue(mob).Until=Environment.TickCount64+400;
+            var interest = remoteInterest.GetOrCreateValue(mob);
+            var now = Environment.TickCount64;
+            bool newlyActive = interest.Until <= now;
+            interest.Until = now + viewportHold;
             if (wasDormant)
             {
                 // Bring the mob back into vanilla simulation so its own behaviour tree runs. The
@@ -323,10 +368,16 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
 
                 // A mob that was dormant has streamed nothing for a while; make sure the replica
                 // receives a full authoritative state rather than waiting for the next keyframe.
-                QueueHostMobDirty(mob, HostMobDirtyFlags.State | HostMobDirtyFlags.ForceState);
+                if (newlyActive && !motionOnly)
+                    QueueHostMobDirty(mob, HostMobDirtyFlags.State | HostMobDirtyFlags.ForceState);
             }
 
-            if (mob is dc.en.mob.Shield shield && LobbySession.NetRef is {IsHost:true} n) PublishGuard(shield,n);
+            if(motionOnly)
+            {
+                if(wasDormant)RefreshBranchTarget(mob);
+                return wasDormant;
+            }
+            if (mob is dc.en.mob.Shield shield && LobbySession.NetRef is {DrivesCombat:true} n) PublishGuard(shield,n);
             // Reevaluate candidates between skills, respecting the same locks and cooldown.
             RunNativeHostDecision(mob, () =>
             {

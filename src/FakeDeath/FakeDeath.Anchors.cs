@@ -14,42 +14,48 @@ namespace DeadCellsMultiplayerMod
         // which was too short for many off-map deaths.
         private const int SafeReviveAnchorHistorySize = 96;
         private const double SafeReviveAnchorSampleSeconds = 0.12;
-        private const double SafeReviveAnchorPreferredAgeSeconds = 0.75;
-        private const double SafeReviveAnchorMaxAgeSeconds = 12.0;
         private const double EnvironmentalDamageContextSeconds = 2.5;
         // A sample recorded immediately before or during contact with spikes/lava is not safe.
         // Quarantine new samples briefly after environmental damage and remove the recent tail.
         private const double SafeAnchorEnvironmentalQuarantineSeconds = 2.5;
         private const double SafeAnchorEnvironmentalPurgeSeconds = 2.25;
-        // Downed bodies should never remain at the lethal coordinate. Prefer an older point far
-        // enough away to be outside even a wide spike strip, then fall back to the oldest valid
-        // same-room anchor rather than the death position.
-        private const double HazardRecoveryPreferredAgeSeconds = 1.25;
-        private const double HazardRecoveryFallbackAgeSeconds = 2.25;
-        private const double HazardRecoveryMinDistancePx = 144.0;
-        private const double HazardRecoveryMinDistanceSq = HazardRecoveryMinDistancePx * HazardRecoveryMinDistancePx;
+        // Keep no native Level alive. The same pointer can be recycled and a
+        // second level can deliberately have the same map, seed and layout.
+        private ReviveAnchorScope _safeReviveScope;
+        private WeakReference<NetNode>? _safeReviveNet;
 
-        private readonly struct SafeReviveAnchorSample
+        private bool BindReviveAnchorScope(Hero hero)
         {
-            public readonly double X;
-            public readonly double Y;
-            public readonly long Ticks;
-            public readonly string LevelId;
-
-            public SafeReviveAnchorSample(double x, double y, long ticks, string levelId)
+            try
             {
-                X = x;
-                Y = y;
-                Ticks = ticks;
-                LevelId = levelId ?? string.Empty;
+                if (_net is {IsAlive:true} net &&
+                    hero._level is {destroyed:false,map:{} map} level &&
+                    SameNativeProxy(level.game?.curLevel,level))
+                {
+                    var current = new ReviveAnchorScope(((HaxeProxy.Runtime.HaxeProxyBase)level).HashlinkPointer,
+                        level.__uid,CurrentNativeWorld(level),map.wid,map.hei);
+                    if (current.Valid)
+                    {
+                        if (_safeReviveNet==null || !_safeReviveNet.TryGetTarget(out var old) ||
+                            !ReferenceEquals(old,net) || !_safeReviveScope.Matches(current))
+                        {
+                            ResetSafeReviveAnchorHistory(current.World.Map);
+                            _safeReviveScope=current;
+                            _safeReviveNet=new(net);
+                        }
+                        return true;
+                    }
+                }
             }
+            catch { } // A native proxy can expire between a load and its final hero callback.
+            if (_safeReviveNet!=null)ResetSafeReviveAnchorHistory(string.Empty);
+            return false;
         }
 
         private readonly SafeReviveAnchorSample[] _safeReviveAnchors = new SafeReviveAnchorSample[SafeReviveAnchorHistorySize];
         private int _safeReviveAnchorCount;
         private int _safeReviveAnchorWriteIndex;
         private long _nextSafeReviveAnchorSampleTicks;
-        private string _safeReviveAnchorLevelId = string.Empty;
         private bool _hasSafeAnchorMotionProbe;
         private double _lastSafeAnchorMotionProbeY;
         private string _safeAnchorMotionProbeLevelId = string.Empty;
@@ -128,24 +134,23 @@ namespace DeadCellsMultiplayerMod
                 return;
             }
 
-            var level = GetCurrentLevelId();
-            if (string.IsNullOrWhiteSpace(level))
-                return;
-            if (!string.Equals(_safeReviveAnchorLevelId, level, StringComparison.Ordinal))
-                ResetSafeReviveAnchorHistory(level);
-
             var now = Stopwatch.GetTimestamp();
+            if (_nextSafeReviveAnchorSampleTicks != 0 && now < _nextSafeReviveAnchorSampleTicks)
+                return;
+            bool bound=BindReviveAnchorScope(hero);
+            _nextSafeReviveAnchorSampleTicks = now +
+                (long)(Stopwatch.Frequency * SafeReviveAnchorSampleSeconds);
+            if (!bound || _net is not {} net || !LobbySession._inActualRun || !MayMergeNativeWorld(net) ||
+                IsRecoveryBarrierBlocking(net) || IsJoinPlacementPending(net) || ResumingLevel || passageFrames>0 ||
+                following!=0 || !net.IsHost && net.LocalSeat is {} seat && !seat.World.SameGrid(_safeReviveScope.World))
+                return;
+            var level = _safeReviveScope.World.Map;
             if (_lastLocalDamageWasEnvironmental && _lastLocalDamageContextTicks > 0 &&
                 now - _lastLocalDamageContextTicks <
                 (long)(Stopwatch.Frequency * SafeAnchorEnvironmentalQuarantineSeconds))
             {
                 return;
             }
-
-            if (_nextSafeReviveAnchorSampleTicks != 0 && now < _nextSafeReviveAnchorSampleTicks)
-                return;
-            _nextSafeReviveAnchorSampleTicks = now +
-                (long)(Stopwatch.Frequency * SafeReviveAnchorSampleSeconds);
 
             try
             {
@@ -157,31 +162,14 @@ namespace DeadCellsMultiplayerMod
             {
             }
 
-            double x;
-            double y;
-            if (!TryGetHeroLogicalPixelPosition(hero, out x, out y))
+            // A sprite can still be at its initialization pivot. Only logical
+            // feet within this native map can become a historical anchor.
+            if (!TryGetHeroLogicalPixelPosition(hero, out var x, out var y) ||
+                !TryProjectHeroPositionToSafeGround(hero, x, y, out var safeX, out var safeY))
             {
-                try
-                {
-                    x = hero.get_targetSprPosX();
-                    y = hero.get_targetSprPosY();
-                }
-                catch
-                {
-                    try
-                    {
-                        x = hero.spr?.x ?? 0.0;
-                        y = hero.spr?.y ?? 0.0;
-                    }
-                    catch
-                    {
-                        return;
-                    }
-                }
-            }
-
-            if (!TryProjectHeroPositionToSafeGround(hero, x, y, out var safeX, out var safeY))
+                _hasSafeAnchorMotionProbe=false;
                 return;
+            }
 
             // Do not certify positions while a platform/elevator is carrying the hero vertically.
             // Hero.dy can remain near zero on moving platforms, so compare logical floor Y across
@@ -202,7 +190,7 @@ namespace DeadCellsMultiplayerMod
                 return;
 
             _safeReviveAnchors[_safeReviveAnchorWriteIndex] =
-                new SafeReviveAnchorSample(safeX, safeY, now, level);
+                new SafeReviveAnchorSample(safeX, safeY, now, _safeReviveScope);
             _safeReviveAnchorWriteIndex = (_safeReviveAnchorWriteIndex + 1) % SafeReviveAnchorHistorySize;
             if (_safeReviveAnchorCount < SafeReviveAnchorHistorySize)
                 _safeReviveAnchorCount++;
@@ -214,122 +202,14 @@ namespace DeadCellsMultiplayerMod
             _safeReviveAnchorCount = 0;
             _safeReviveAnchorWriteIndex = 0;
             _nextSafeReviveAnchorSampleTicks = 0;
-            _safeReviveAnchorLevelId = levelId ?? string.Empty;
+            _safeReviveScope = default;
+            _safeReviveNet = null;
             _hasSafeAnchorMotionProbe = false;
             _lastSafeAnchorMotionProbeY = 0.0;
             _safeAnchorMotionProbeLevelId = levelId ?? string.Empty;
         }
 
-        private bool TryGetSafeReviveAnchor(string levelId, long now, bool preferOlderSample, out double x, out double y)
-        {
-            x = 0.0;
-            y = 0.0;
-            if (_safeReviveAnchorCount <= 0 || string.IsNullOrWhiteSpace(levelId))
-                return false;
-
-            SafeReviveAnchorSample? newestValid = null;
-            for (var i = 0; i < _safeReviveAnchorCount; i++)
-            {
-                var index = (_safeReviveAnchorWriteIndex - 1 - i + SafeReviveAnchorHistorySize) %
-                            SafeReviveAnchorHistorySize;
-                var sample = _safeReviveAnchors[index];
-                if (sample.Ticks <= 0 ||
-                    !string.Equals(sample.LevelId, levelId, StringComparison.Ordinal))
-                {
-                    continue;
-                }
-
-                var ageSeconds = (now - sample.Ticks) / (double)Stopwatch.Frequency;
-                if (ageSeconds < 0.0 || ageSeconds > SafeReviveAnchorMaxAgeSeconds)
-                    continue;
-
-                newestValid ??= sample;
-                if (!preferOlderSample || ageSeconds >= SafeReviveAnchorPreferredAgeSeconds)
-                {
-                    x = sample.X;
-                    y = sample.Y;
-                    return true;
-                }
-            }
-
-            if (newestValid.HasValue)
-            {
-                x = newestValid.Value.X;
-                y = newestValid.Value.Y;
-                return true;
-            }
-
-            return false;
-        }
-
-        private bool TryGetHazardRecoveryAnchor(
-            string levelId,
-            long now,
-            double deathX,
-            double deathY,
-            out double x,
-            out double y)
-        {
-            x = 0.0;
-            y = 0.0;
-            if (_safeReviveAnchorCount <= 0 || string.IsNullOrWhiteSpace(levelId))
-                return false;
-
-            SafeReviveAnchorSample? agedFallback = null;
-            SafeReviveAnchorSample? oldestValid = null;
-            var hasFiniteDeathPosition = double.IsFinite(deathX) && double.IsFinite(deathY);
-
-            // Search from newest to oldest. Prefer a point that is both old enough to pre-date the
-            // hazard contact and far enough away that it is unlikely to still be inside the same
-            // spike bed, pit edge, lava strip, or trap volume.
-            for (var i = 0; i < _safeReviveAnchorCount; i++)
-            {
-                var index = (_safeReviveAnchorWriteIndex - 1 - i + SafeReviveAnchorHistorySize) %
-                            SafeReviveAnchorHistorySize;
-                var sample = _safeReviveAnchors[index];
-                if (sample.Ticks <= 0 ||
-                    !string.Equals(sample.LevelId, levelId, StringComparison.Ordinal))
-                {
-                    continue;
-                }
-
-                var ageSeconds = (now - sample.Ticks) / (double)Stopwatch.Frequency;
-                if (ageSeconds < 0.0 || ageSeconds > SafeReviveAnchorMaxAgeSeconds)
-                    continue;
-
-                oldestValid = sample;
-                if (!agedFallback.HasValue && ageSeconds >= HazardRecoveryFallbackAgeSeconds)
-                    agedFallback = sample;
-
-                var separatedFromDeath = true;
-                if (hasFiniteDeathPosition)
-                {
-                    var dx = sample.X - deathX;
-                    var dy = sample.Y - deathY;
-                    separatedFromDeath = dx * dx + dy * dy >= HazardRecoveryMinDistanceSq;
-                }
-
-                if (ageSeconds >= HazardRecoveryPreferredAgeSeconds && separatedFromDeath)
-                {
-                    x = sample.X;
-                    y = sample.Y;
-                    return true;
-                }
-            }
-
-            // A player can die while almost stationary on a trap, so distance may not produce a
-            // candidate. In that case use an older grounded sample rather than leaving the corpse
-            // in the hazard. The final fallback is the oldest still-valid same-room sample.
-            var fallback = oldestValid ?? agedFallback;
-            if (!fallback.HasValue)
-                return false;
-
-            x = fallback.Value.X;
-            y = fallback.Value.Y;
-            return true;
-        }
-
-        private bool TryGetLivingTeammateSafeAnchor(Hero hero, out double x, out double y)
+        private bool TryGetLivingTeammateSafeAnchor(Hero hero, Func<double,double,bool> canStand, out double x, out double y)
         {
             x = 0.0;
             y = 0.0;
@@ -344,10 +224,16 @@ namespace DeadCellsMultiplayerMod
                 if (client == null)
                     continue;
 
+                int width,height;
                 try
                 {
-                    if (client.destroyed || client._level == null || client.spr == null)
+                    if (client.destroyed || client._level == null || client.spr == null ||
+                        hero._level is not {destroyed:false,map:{} map} active ||
+                        !SameNativeProxy(active,client._level))
                         continue;
+                    width=map.wid;
+                    height=map.hei;
+                    if (!TeammateTravelPolicy.InInterior(client.cx,client.cy,width,height))continue;
                 }
                 catch
                 {
@@ -356,6 +242,10 @@ namespace DeadCellsMultiplayerMod
 
                 var remoteId = clientIds[i];
                 if (remoteId <= 0 || (localId > 0 && remoteId == localId) || IsRemotePlayerDowned(remoteId))
+                    continue;
+
+                if (FreeRoutes && arenaView is {Done:false} arena &&
+                    (localArenaGate!=null ? !arena.Fighting(remoteId) : arena.Includes(remoteId)))
                     continue;
 
                 double remoteX;
@@ -381,10 +271,10 @@ namespace DeadCellsMultiplayerMod
                     }
                 }
 
-                if (double.IsFinite(remoteX) && double.IsFinite(remoteY))
+                if (ReviveAnchorScope.Inside(remoteX,remoteY,width,height) && canStand(remoteX,remoteY))
                 {
                     x = remoteX;
-                    y = remoteY;
+                    y = Math.Round(remoteY/24.0)*24.0;
                     return true;
                 }
             }
@@ -434,11 +324,18 @@ namespace DeadCellsMultiplayerMod
             }
         }
 
-        // Do not call LevelMap.getGroundYr from the managed per-frame update path. On the current
-        // DCCM/GameProxy combination that native bridge can receive the wrong HashLink receiver and
-        // terminate the game with "Can't cast tool.CPoint to level.LevelMap". Safe anchors are
-        // therefore selected only from finite, alive, same-level positions with low vertical motion.
-        // The history itself provides the ground/reachability guarantee without touching LevelMap.
+        // Never call getGroundYr via DCCM. #3183 uses integer foot cells.
+        private static bool HasStableReviveFloor(dc.level.LevelMap map,int x,int y)
+        {
+            int index=x+(y+1)*map.wid;
+            var collisions=map.collisions;
+            if(collisions==null || (uint)index>=(uint)collisions.length)return false;
+            if(collisions.getDyn(index) is int flags)return ReviveAnchorScope.PermanentGround(flags);
+            // Bindings with a non-int boxed value still have the integer ground
+            // query. The entity snapshot also excludes lifts on final selection.
+            return map.getGroundY(x,y)==y;
+        }
+
         private static bool TryProjectHeroPositionToSafeGround(Hero hero, double x, double y, out double safeX, out double safeY)
         {
             safeX = x;
@@ -448,8 +345,11 @@ namespace DeadCellsMultiplayerMod
 
             try
             {
-                if (hero.destroyed || hero._level == null || hero.spr == null || hero.isOutOfGame)
-                    return false;
+                if (hero.destroyed || hero._level is not {destroyed:false,map:{} map} || hero.spr == null ||
+                    hero.isOutOfGame || !TeammateTravelPolicy.InInterior(hero.cx,hero.cy,map.wid,map.hei) ||
+                    !ReviveAnchorScope.TryFloorCell(x,y,map.wid,map.hei,out int cx,out int cy) ||
+                    !HasStableReviveFloor(map,cx,cy))return false;
+                safeY=(cy+1)*24.0;
 
                 var verticalMotion = Math.Abs(hero.dy) + Math.Abs(hero.bdy);
                 if (!double.IsFinite(verticalMotion) || verticalMotion > 0.45)
@@ -499,19 +399,49 @@ namespace DeadCellsMultiplayerMod
             _localDownedUsesRecoveryAnchor = false;
 
             var now = Stopwatch.GetTimestamp();
-            var level = GetCurrentLevelId();
+            // A death can arrive before the first regular sample after a reload.
+            BindReviveAnchorScope(hero);
+            StandBlock[]? blocks=null;
+            bool CanStand(double x,double y)
+            {
+                try
+                {
+                    if(hero._level is not {destroyed:false,map:{} map} level ||
+                       !ReviveAnchorScope.TryFloorCell(x,y,map.wid,map.hei,out int cx,out int cy) ||
+                       !HasStableReviveFloor(map,cx,cy))return false;
+                    blocks??=StandBlocks(level).ToArray();
+                    return IsNativeTeammateStand(level,cx,cy,null,blocks) && ArenaReviveFloor(level,cx,cy);
+                }
+                catch { return false; }
+            }
             var recentEnvironmentalDamage = _lastLocalDamageWasEnvironmental &&
                 _lastLocalDamageContextTicks > 0 &&
                 now - _lastLocalDamageContextTicks <=
                 (long)(Stopwatch.Frequency * EnvironmentalDamageContextSeconds);
             var unsafePosition = IsUnsafeLocalDeathPosition(hero, deathX, deathY);
 
-            // Always prefer a confirmed earlier anchor. This is deliberately not limited to
-            // deaths that were correctly classified as environmental: some spike/pit kill paths
-            // bypass onDamage and only reach Hero.kill/onDie, which previously left the body at
-            // the lethal coordinate. The history selection requires age and separation first,
-            // then uses the oldest valid same-room sample as a guaranteed reachable fallback.
-            if (TryGetHazardRecoveryAnchor(level, now, deathX, deathY, out var safeX, out var safeY))
+            // A stationary ordinary fall has a confirmed local floor. A distant
+            // sample can be from the far side of the most recent teleport.
+            // Keep the older separated fallback for hazards, gaps, and kill
+            // callbacks that bypassed onDamage without a stable landing.
+            if (!recentEnvironmentalDamage && !unsafePosition &&
+                (FreeRoutes && localArenaGate!=null && arenaView is {Done:false,Health:not null} ||
+                 SafeReviveAnchorSample.HeldFloor(_safeReviveAnchors, _safeReviveAnchorWriteIndex,
+                    _safeReviveAnchorCount, _safeReviveScope, now, deathX, deathY)) &&
+                TryProjectHeroPositionToSafeGround(hero, deathX, deathY, out var hereX, out var hereY) &&
+                CanStand(hereX, hereY))
+            {
+                downedX = hereX;
+                downedY = hereY;
+                _localDownedUsesRecoveryAnchor = true;
+#if TOGETHER_QA
+                Logger.Information(
+                    "[NetMod][ReviveAnchor] selected local safe downed anchor environmental={Environmental} unsafe={Unsafe} deathX={DeathX:0.0} deathY={DeathY:0.0} safeX={SafeX:0.0} safeY={SafeY:0.0}",
+                    recentEnvironmentalDamage, unsafePosition, deathX, deathY, downedX, downedY);
+#endif
+            }
+            else if (SafeReviveAnchorSample.TryRecover(_safeReviveAnchors,_safeReviveAnchorWriteIndex,
+                _safeReviveAnchorCount,_safeReviveScope,now,deathX,deathY,out var safeX,out var safeY,CanStand))
             {
                 downedX = safeX;
                 downedY = safeY;
@@ -525,7 +455,7 @@ namespace DeadCellsMultiplayerMod
                     downedX,
                     downedY);
             }
-            else if (TryGetLivingTeammateSafeAnchor(hero, out safeX, out safeY))
+            else if (TryGetLivingTeammateSafeAnchor(hero, CanStand, out safeX, out safeY))
             {
                 // Very early room deaths can occur before the local history contains a sample.
                 // A living teammate is then the only known reachable in-room location.
@@ -539,17 +469,19 @@ namespace DeadCellsMultiplayerMod
             }
             else if (!recentEnvironmentalDamage &&
                      !unsafePosition &&
-                     TryProjectHeroPositionToSafeGround(hero, deathX, deathY, out var groundX, out var groundY))
+                     TryProjectHeroPositionToSafeGround(hero, deathX, deathY, out var groundX, out var groundY) &&
+                     CanStand(groundX,groundY))
             {
                 // Last-resort only: no history and no living teammate. Keep a normal non-hazard
                 // death where it occurred rather than manufacturing an unverified coordinate.
                 downedX = groundX;
                 downedY = groundY;
             }
-            else if (TryGetSafeReviveAnchor(level, now, preferOlderSample: true, out safeX, out safeY))
+            else if (hero.lastStablePt is {} pt && Math.Abs((pt.cx+0.5)*24-deathX)<=240 &&
+                     Math.Abs((pt.cy+1.0)*24-deathY)<=240 && CanStand((pt.cx+0.5)*24,(pt.cy+1.0)*24))
             {
-                downedX = safeX;
-                downedY = safeY;
+                downedX = (pt.cx+0.5)*24;
+                downedY = (pt.cy+1.0)*24;
                 _localDownedUsesRecoveryAnchor = true;
             }
 

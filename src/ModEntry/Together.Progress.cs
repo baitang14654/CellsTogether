@@ -5,13 +5,12 @@ using dc.en.loot;
 using dc.tool;
 using dc.ui;
 using ModCore.Utilities;
-using System.Globalization;
 
 namespace DeadCellsMultiplayerMod;
 
 public partial class ModEntry
 {
-    private readonly Dictionary<int,long> shopUsers=[];
+    private readonly CollectorVisitors shopUsers=new();
     private readonly Dictionary<int,int> shopReceiptSeq=[];
     private int shopSerial;
     private long shopInvestSerial,nextShopInvestSend,sharedResourceSaveAt;
@@ -19,12 +18,11 @@ public partial class ModEntry
     private readonly CellReceipts sharedCellReceipts=new();
     private ForgeLegendary? activeForge;
     private long nextShopReport;
-    private string collectorScope="";
+    private bool refreshPanelRequested;
+    private (CollectorPanel Ui,string Project,int Index)? rebuildChoice;
     private CollectorPanelNpc? explicitlyRequestedShop;
     private CollectorPanel? authorizedCollectorPanel;
     private bool rejectingCollectorPanel;
-    private long explicitlyRequestedUntil;
-    [ThreadStatic] private static int collectorInputDepth;
     internal bool UsingCollector=>panel is {destroyed:false};
 
     private void ClearPanelRound()
@@ -32,8 +30,13 @@ public partial class ModEntry
         panel=null;
         authorizedCollectorPanel=null;
         explicitlyRequestedShop=null;
-        explicitlyRequestedUntil=nextShopReport=0;
-        collectorScope="";
+        nextShopReport=0;
+        refreshPanelRequested=false;
+        rebuildChoice=null;
+        stationSeat=nextStationReport=0;
+        stationReports.Clear();
+        seenPlans.Clear();pendingPlans.Clear();submittedPlans.Clear();nextPlanRetry=0;
+        investingPanel=null;
         shopUsers.Clear();
         shopReceiptSeq.Clear();
         pendingShopInvest=null;
@@ -44,48 +47,62 @@ public partial class ModEntry
 
     private bool CollectorLive => _net is {IsAlive:true} && LobbySession._inActualRun;
 
+    private int? nativeInteractFrame;
+
     private void InstallSharedProgress()
     {
+#if TOGETHER_QA
+        if(Environment.GetEnvironmentVariable("QA_MAPS")=="coopAidEdge")EdgeHook();
+#endif
+        // v35's onFocus builds the "Talk" prompt. Let the native NPC run
+        // focus, greet, dialogue, cooldown and activation. Scope permission
+        // to the local player's call so a later frame cannot reuse it.
         Hook_Hero.activateFocus+=(orig,hero,held)=>
         {
-            if(hero!=me || !CollectorLive) {orig(hero,held);return;}
-            collectorInputDepth++;
-            try
-            {
-                if(hero.focused is CollectorPanelNpc collector && !collector.destroyed)
-                    OpenLocalCollector(collector,hero);
-                else orig(hero,held);
-            }
-            finally {collectorInputDepth--;}
-        };
-        Hook_CollectorPanelNpc.onFocus+=(orig,npc)=>
-        {
-            // Its native focus callback can directly construct the panel (some versions
-            // bypass openPanel). In co-op, only the explicit activation below may open it.
-            if(!CollectorLive) orig(npc);
-        };
-        Hook_CollectorPanelNpc.onActivate+=(orig,npc,hero,held)=>
-        {
-            if(!CollectorLive) {orig(npc,hero,held);return;}
-            if(hero!=null && collectorInputDepth>0) OpenLocalCollector(npc,hero);
+            // #2062 clears focus before onActivate. A prompt can appear
+            // and be consumed between two rescue updates. Bind this use
+            // of R to the same hxd input frame as #6545 (Key.isPressed).
+            if(hero.focused!=null && me!=null && SameNativeProxy(hero,me) &&
+               dc.hxd.Key.Class.isPressed(RescueBinding.DefaultKey))
+                nativeInteractFrame=dc.hxd.Timer.Class.frameCount;
+#if TOGETHER_QA
+            if(qaTierDrop!=null && hero.focused is {} focus)QaScrollFocus(hero,focus,"focus");
+            if(edgeSeat!=null)EdgeNative(hero,held);
+            if(aiSeat!=null)AiFocusCallback(hero,held);
+            if(scMode!="")ScActivated(hero,held);
+#endif
+            if(!CollectorLive || hero!=me || hero.focused is not CollectorPanelNpc npc)
+            {orig(hero,held);return;}
+            if(npc.destroyed || npc._level!=hero._level || _localFakeDead || UsingCollector ||
+               IsRemoteKingTransitionActive || hero._level?.game?.curCine is {destroyed:false} ||
+               !npc.canBeActivated(hero))return;
+            explicitlyRequestedShop=npc;
+            try {orig(hero,held);}
+            finally {explicitlyRequestedShop=null;}
         };
         Hook_CollectorPanelNpc.openPanel+=(orig,npc)=>
         {
             if(!CollectorLive) {orig(npc);return;}
-            if(UsingCollector || _localFakeDead || explicitlyRequestedShop!=npc ||
-               Environment.TickCount64>explicitlyRequestedUntil || npc._level!=me?._level) return;
+            if(UsingCollector || _localFakeDead || !SameNativeProxy(explicitlyRequestedShop,npc) ||
+               npc._level!=me?._level) return;
             orig(npc);
         };
         Hook__CollectorPanel.__constructor__+=(orig,ui,npc)=>
         {
             if(!CollectorLive || npc==null) {orig(ui,npc!);return;}
-            bool authorized=explicitlyRequestedShop==npc && Environment.TickCount64<=explicitlyRequestedUntil &&
+            bool authorized=SameNativeProxy(explicitlyRequestedShop,npc) && !UsingCollector &&
                 !_localFakeDead && npc._level==me?._level;
             if(authorized)
             {
                 authorizedCollectorPanel=ui;
                 explicitlyRequestedShop=null;
-                orig(ui,npc);
+                try {orig(ui,npc);}
+                catch
+                {
+                    if(SameNativeProxy(authorizedCollectorPanel,ui))authorizedCollectorPanel=null;
+                    if(SameNativeProxy(panel,ui)){panel=null;ReportPanel(false);}
+                    throw;
+                }
                 return;
             }
             // Reference builds can directly construct the panel from fixedUpdate; the
@@ -97,14 +114,18 @@ public partial class ModEntry
         {
             if(!CollectorLive || ui.collectorNpc==null || me?._level?.game?.user?.itemMeta is not {} meta ||
                _net is not {} n) return orig(ui);
+            if(ui.destroyed || !SameNativeProxy(authorizedCollectorPanel,ui) || _localFakeDead ||
+               IsRemoteKingTransitionActive || !SameNativeProxy(ui.collectorNpc._level,me._level))return 0;
             string id=SelectedProject(ui);
-            var item=id.Length>0 && cellPrices.ContainsKey(id)?meta.getItemProgress(id.AsHaxeString()):null;
+            var item=id.Length>0 && cellPrices.ContainsKey(id) && meta.hasRevealedItem(id.AsHaxeString())
+                ?meta.getItemProgress(id.AsHaxeString()):null;
             if(!n.IsHost)
             {
                 if(item==null || item.unlocked || me.cells<=0 || !meta.canInvestOnItem(id.AsHaxeString()) ||
                     pendingShopInvest!=null || IsRemoteKingTransitionActive ||
                     CurrentWorldScope is not {Length:>0} guestScope) return 0;
                 shopInvestSerial=Math.Max(shopInvestSerial+1,DateTime.UtcNow.Ticks);
+                investingPanel=ui;
                 pendingShopInvest=(guestScope,shopInvestSerial,id);
                 nextShopInvestSend=0;
                 SendCollectorInvestment(n);
@@ -117,6 +138,11 @@ public partial class ModEntry
             if(item!=null && (item.investedCells!=before || item.unlocked!=owned || me.cells<cells))
                 PublishCollectorInvestment(n,n.id,id,item,cells-me.cells);
             return result;
+        };
+        Hook_ForgeLegendary.initLegendaryForge+=(orig,ui)=>
+        {
+            orig(ui);
+            if(CollectorLive)activeForge=ui;
         };
         Hook_ForgeLegendary.onTryToInvest+=(orig,ui,tier)=>
         {
@@ -131,6 +157,7 @@ public partial class ModEntry
                me._level?.game?.user?.itemMeta?.f_canInvestOn(tier)!=true ||
                CurrentWorldScope is not {Length:>0} scope)return false;
             activeForge=ui;
+            investingPanel=null;
             shopInvestSerial=Math.Max(shopInvestSerial+1,DateTime.UtcNow.Ticks);
             pendingShopInvest=(scope,shopInvestSerial,$"forge_{tier}");
             nextShopInvestSend=0;
@@ -142,28 +169,38 @@ public partial class ModEntry
             if(SameNativeProxy(ui,activeForge))activeForge=null;
             orig(ui);
         };
+        dc.en.loot.Hook_Blueprint.pickUp+=(orig,plan,hero)=>
+        {
+            if(CollectorLive && SameNativeProxy(hero,me) && _net is {DrivesCombat:true,IsHost:false} n &&
+               n.LocalSeat is {Delegated:true} group && group.Owner==n.id &&
+               group.World.SameGrid(CurrentNativeWorld(hero._level)))ReportPlan(n,group,plan);
+            orig(plan,hero);
+        };
         Hook_Hero.pickBlueprint+=(orig,hero,key)=>
         {
-            bool ours=hero==me && CollectorLive && LobbySession.IsRoomResourceId(key?.ToString());
-            bool added=orig(hero,key!);
-            if(!ours || !added || CurrentWorldScope is not {Length:>0} scope || _net is not {} n) return added;
+            if(!SameNativeProxy(hero,me) || !CollectorLive || _net is not {} n ||
+               key?.ToString() is not {} project || !LobbySession.IsRoomResourceId(project) ||
+               hero._level is not {destroyed:false} level || CurrentWorldScope is not {Length:>0} scope)
+                return orig(hero,key!);
+
+            // The pickup may run other callbacks, including a warp. Keep its original location.
+            int x=hero.cx,y=hero.cy;
+            bool added=orig(hero,key);
+            if(!added || _net!=n || !CollectorLive || !SameNativeProxy(hero,me) ||
+               !SameNativeProxy(level,hero._level) || !CoopWorldScope.Matches(CurrentWorldScope,scope))return added;
             if(n.IsHost) MarkSharedResourcesChanged();
-            else n.SendTogether($"roomBlueprint|{scope}|{key}|{hero.cx}|{hero.cy}");
+            else n.SendTogether(CollectorWire.Plan(scope,project,x,y));
             return added;
         };
     }
 
+#if TOGETHER_QA
     private void OpenLocalCollector(CollectorPanelNpc npc,Hero hero)
     {
-        if(hero!=me || _localFakeDead || npc._level!=hero._level ||
-           IsRemoteKingTransitionActive || UsingCollector || !npc.canBeActivated(hero)) return;
-        explicitlyRequestedShop=npc;
-        explicitlyRequestedUntil=Environment.TickCount64+1700;
-#if TOGETHER_QA
-        Logger.Debug("[ROOM647][COLLECTOR] accepted explicit native activation role={Role}",_net?.IsHost==true?"host":"guest");
-#endif
-        npc.openPanel();
+        hero.setFocus(npc);
+        hero.activateFocus(false);
     }
+#endif
 
     private void RejectUnrequestedCollector(CollectorPanel ui)
     {
@@ -184,19 +221,7 @@ public partial class ModEntry
     {
         if(pendingShopInvest is not {} pending || Environment.TickCount64<nextShopInvestSend) return;
         nextShopInvestSend=Environment.TickCount64+550;
-        n.SendTogether($"collectorInvest|{pending.Scope}|{pending.Id}|{pending.Project}");
-    }
-
-    private bool CanRemoteInvest(int peer,bool forge)
-    {
-        if(me?._level?.entities is not {} entities || me._level.game?.user?.itemMeta==null ||
-           !locations.TryGetValue(peer,out var loc) || loc.Map!=Area ||
-           Environment.TickCount64-loc.Seen>3000 || loc.Branch!=ComputeCanonicalBranchToken(me._level) ||
-           !forge && (!shopUsers.TryGetValue(peer,out long openUntil) || Environment.TickCount64>=openUntil)) return false;
-        for(int i=0;i<entities.length;i++)
-            if(entities.getDyn(i) is dc.Entity {destroyed:false} npc && (forge?npc is Blacksmith:npc is CollectorPanelNpc) &&
-               Math.Abs(npc.cx-loc.X)<=12 && Math.Abs(npc.cy-loc.Y)<=7) return true;
-        return false;
+        n.SendTogether(CollectorWire.Invest(pending.Scope,pending.Id,pending.Project));
     }
 
     private ItemProgress? InvestRemoteCell(string id)
@@ -204,20 +229,22 @@ public partial class ModEntry
         if(me?._level?.game?.user?.itemMeta is not {} meta ||
            !cellPrices.TryGetValue(id,out int cost) || cost<=0) return null;
         var key=id.AsHaxeString();
-        if(meta.getItemProgress(key) is not {} row || row.unlocked || row.investedCells>=cost ||
+        if(!meta.hasRevealedItem(key) || meta.getItemProgress(key) is not {} row || row.unlocked || row.investedCells>=cost ||
            !meta.canInvestOnItem(key)) return null;
         int before=row.investedCells;
         meta.investOnItemProgress(key);
         if(!row.unlocked && row.investedCells>=cost) meta.unlockItem(key);
         if(row.investedCells==before && !row.unlocked) return null;
+        if(row.unlocked)meta.revealAllBaseItems();
         return row;
     }
 
-    private void PublishCollectorInvestment(NetNode n,int peer,string id,ItemProgress item,int spent)
+    private void PublishCollectorInvestment(NetNode n,int peer,string id,ItemProgress item,int spent,string? source=null)
     {
         MarkSharedResourcesChanged();
-        if(CurrentWorldScope is not {Length:>0} scope) return;
-        var receipt=$"collectorReceipt|{scope}|{peer}|{++shopSerial}|{id}|{item.investedCells}|{(item.unlocked?1:0)}|{Math.Clamp(spent,0,10000)}";
+        string scope=source??CurrentWorldScope;
+        if(scope.Length==0)return;
+        var receipt=CollectorWire.Receipt(scope,peer,++shopSerial,id,item.investedCells,item.unlocked,spent);
         RecordCollectorReceipt(peer,receipt.Split('|'));
         n.SendTogether(receipt);
         RefreshCollector();
@@ -233,7 +260,57 @@ public partial class ModEntry
                 forge.count?.setValue(me.cells,ref animate);
                 forge.updateChoice();
             }
-            if(panel?.metaList?.isBatchProcessingDone!=true || IsRemoteKingTransitionActive) return;
+            if(panel is not {destroyed:false,metaList:{} list} || IsRemoteKingTransitionActive)return;
+            refreshPanelRequested=!list.isBatchProcessingDone;
+            if(refreshPanelRequested)return;
+            // #14846 copies a sorted, filtered snapshot once. A new blueprint or a
+            // locally revealed ItemProgress replaced by the host needs a new list.
+            // Keep the live panel (and any outstanding payment) attached.
+            if(list.parentFlow!=null && me?._level?.game?.user?.itemMeta?.itemProgress is {} catalog &&
+               list.metaItems is {} snapshot)
+            {
+                var known=new Dictionary<string,ItemProgress>(StringComparer.Ordinal);
+                for(int i=0;i<snapshot.length;i++)
+                    if(snapshot.getDyn(i) is ItemProgress row && row.itemId?.ToString() is {} key)known[key]=row;
+                for(int i=0;i<catalog.length;i++)
+                {
+                    if(catalog.getDyn(i) is not ItemProgress live || live.itemId?.ToString() is not {} key ||
+                       known.TryGetValue(key,out var old) && SameNativeProxy(old,live) || !panel.baseFilter(live))continue;
+                    var fresh=new dc.ui._CollectorPanel.MetaList(list.parentFlow,list.baseFilter,list.userFilter,
+                        panel.getEmptyStr(),panel.collectorNpc);
+                    fresh.onBatchDone=list.onBatchDone;
+                    fresh.onAllBatchesDone=list.onAllBatchesDone;
+                    rebuildChoice=(panel,SelectedProject(panel),list.selIndex);
+                    panel.metaList=fresh;
+                    list.remove();
+                    refreshPanelRequested=true;
+                    return;
+                }
+            }
+            // #14807 only redraws existing bars. Re-evaluate #14800 dependency
+            // predicates first and move the cursor only when its row disappears.
+            if(list.entries is {length:>0} rows)
+            {
+                int cursor=list.selIndex;
+                if(rebuildChoice is {} restore && SameNativeProxy(restore.Ui,panel))
+                {
+                    cursor=restore.Index;
+                    for(int i=0;i<rows.length;i++)
+                        if(rows.getDyn(i) is ListEntry row && row.data?.itemId?.ToString()==restore.Project)
+                        {cursor=i;break;}
+                }
+                rebuildChoice=null;
+                list.filterEntries(panel.filterEntries,null!);
+                int best=-1;
+                for(int i=0;i<rows.length;i++)
+                    if(rows.getDyn(i) is ListEntry {visible:true} &&
+                       (best<0 || Math.Abs(i-cursor)<Math.Abs(best-cursor)))best=i;
+                if(best>=0 && best!=list.selIndex)
+                {
+                    bool instant=true,scroll=true;
+                    list.select(best,ref instant,ref scroll,null!);
+                }
+            }
             panel.updateEntries();
             panel.updateItemDesc();
             panel.cellCount?.update();
@@ -273,21 +350,16 @@ public partial class ModEntry
     private void ReportPanel(bool open)
     {
         if (_net is {IsAlive:true} n && CurrentWorldScope is {Length:>0} scope)
-            n.SendTogether($"collectorPresence|{scope}|{n.id}|{(open?1:0)}");
+            n.SendTogether(CollectorWire.Presence(scope,n.id,open));
         nextShopReport=Environment.TickCount64+600;
     }
 
     private bool RecordCollectorReceipt(int peer,string[] words)
     {
-        if(words.Length!=8 || !int.TryParse(words[3],NumberStyles.None,CultureInfo.InvariantCulture,out int seq) ||
-            seq<=shopReceiptSeq.GetValueOrDefault(peer) || words[4].Length is <1 or >100 ||
-            !words[4].All(c=>char.IsAsciiLetterOrDigit(c) || c=='_') || !cellPrices.ContainsKey(words[4]) ||
-            !int.TryParse(words[5],out int total) || total is <-2 or >10000000 ||
-            words[6] is not ("0" or "1") || !int.TryParse(words[7],out int spent) || spent is <0 or >10000) return false;
-        shopReceiptSeq[peer]=seq;
+        if(!CollectorWire.Record(words,peer,cellPrices,shopReceiptSeq,out int total,out int spent))return false;
         Logger.Information("[Together][Collector] receipt peer={Peer} project={Project} investment={Total} unlocked={Unlock} spent={Spent}",
             peer,words[4],total,words[6]=="1",spent);
-        if(peer!=_net?.id && words[6]=="1")
+        if(peer!=_net?.id && words[6]=="1" && ModCore.Modules.GetText.Instance!=null)
             MultiplayerModUI.lifeUI.MultiplayerUI.PushSystemMessage(LobbySession.FormatLocalized(
                 "Player {0} unlocked {1} for the room at the Collector.",peer,ProjectDisplayName(words[4])));
         return true;
@@ -308,67 +380,67 @@ public partial class ModEntry
     private bool ReceiveSharedProgress(NetNode n,int sender,string[] p)
     {
         if (PersonalSaveBoundary.IsLegacyProgressAction(p[0]) || p[0] is "visit" or "shop" or "shopping") return true;
+        if(p[0]=="planSeen"){ObservePlan(n,sender,p);return true;}
+        if(p[0]=="station"){ReceiveStation(n,sender,p);return true;}
         if(p[0] is not ("collectorPresence" or "collectorReceipt" or "collectorInvest" or "collectorResult" or "roomBlueprint")) return false;
         if(p.Length<4)return true;
         if(p[0]=="roomBlueprint")
         {
-            if(n.IsHost && sender is >=2 and <=4 && p.Length==5 && cellPrices.ContainsKey(p[2]) &&
-               int.TryParse(p[3],out int x) && int.TryParse(p[4],out int y) && TryGetAuthorityPeer(n,sender,out var world,out int px,out int py,false) &&
-               FingerprintScope(world)==p[1] && Math.Abs((long)px-x)<=9 && Math.Abs((long)py-y)<=6 &&
-               FindAuthoritativeLevel(world,true)?.entities is {} list)
-                for(int i=0;i<list.length;i++)
-                    if(list.getDyn(i) is dc.en.loot.Blueprint loot && !loot.destroyed && loot.itemId?.ToString()==p[2] &&
-                       DynamicDrop.InRange(loot.cx,loot.cy,x,y))
-                    {
-                        if (me.pickBlueprint(loot.itemId))
-                        {
-                            loot.destroy();
-                            MarkSharedResourcesChanged();
-                        }
-                        break;
-                    }
+            ClaimPlan(n,sender,p);
             return true;
         }
         if(p[0]=="collectorResult")
         {
-            if(!n.IsHost && sender==1 && p.Length==5 && int.TryParse(p[2],out int recipient) && recipient==n.id &&
-                long.TryParse(p[3],out long serial) && InvestmentResult.Settle(ref pendingShopInvest,p[1],serial,p[4]))
-            {
-                if(me is {cells:>0})me.substractCells(1,Ref<bool>.Null);
-                RefreshCollector();
-                personalNextSend=0;
-            }
+            SettleInvestment(n,sender,p);
             return true;
         }
         if(p[0]=="collectorInvest")
         {
-            if(n.IsHost && sender is >=2 and <=4 && p.Length==4 && long.TryParse(p[2],out long serial))
+            if(CollectorWire.Request(p,n.IsHost,sender,out long serial))
             {
                 ItemProgress? changed=null;
                 bool forged=false;
-                bool accepted=sharedCellReceipts.Apply(sender,serial,p[3],()=>
+                long lease=n.CombatPlayerLease(sender);
+                var decision=sharedCellReceipts.Decide(sender,lease,p[1],serial,p[3],()=>
                 {
                     bool forge=p[3].StartsWith("forge_",StringComparison.Ordinal);
-                    if(!CoopWorldScope.Matches(CurrentWorldScope,p[1]) || IsRemoteKingTransitionActive ||
-                       !CanRemoteInvest(sender,forge))return false;
-                    if(!forge)return (changed=InvestRemoteCell(p[3]))!=null;
-                    return forged=int.TryParse(p[3].AsSpan(6),out int tier) && tier is >=1 and <=3 &&
-                        me?._level?.game?.user?.itemMeta?.f_investOn(tier)==true;
+                    if(IsRemoteKingTransitionActive || !CanRemoteInvest(n,sender,lease,p[1],forge))return default;
+                    if(!forge)
+                    {
+                        changed=InvestRemoteCell(p[3]);
+                        return new(changed!=null,changed?.unlocked==true);
+                    }
+                    forged=int.TryParse(p[3].AsSpan(6),out int tier) && tier is >=1 and <=3 &&
+                        me?._level?.game?.user?.itemMeta?.f_canInvestOn(tier)==true &&
+                        me._level.game.user.itemMeta.f_investOn(tier);
+                    return new(forged);
                 });
-                if(changed!=null)PublishCollectorInvestment(n,sender,p[3],changed,1);
-                if(forged)MarkSharedResourcesChanged();
-                n.SendTogetherTo(sender,$"collectorResult|{p[1]}|{sender}|{serial}|{(accepted?1:0)}");
+                if(lease>0 && n.CombatPlayerLease(sender)==lease)
+                    n.SendTogetherTo(sender,CollectorWire.Result(p[1],sender,serial,decision.Accepted,decision.Unlock?p[3]:null));
+                if(changed!=null)PublishCollectorInvestment(n,sender,p[3],changed,1,p[1]);
+                if(forged){MarkSharedResourcesChanged();RefreshCollector();}
             }
             return true;
         }
-        if(!CoopWorldScope.Matches(CurrentWorldScope,p[1]) || IsRemoteKingTransitionActive)return true;
-        if(!int.TryParse(p[2],out int peer) || peer is <1 or >4 ||
-            (n.IsHost ? sender!=peer || sender==1 || p[0]=="collectorReceipt" : sender!=1)) return true;
-        if(p[0]=="collectorPresence" && p.Length==4 && p[3] is "0" or "1")
+        string expected=CurrentWorldScope;
+        if(n.IsHost)
         {
-            if(p[3]=="1") shopUsers[peer]=Environment.TickCount64+3000;
-            else shopUsers.Remove(peer);
-            if(n.IsHost) n.SendTogether(string.Join('|',p));
+            if(!TryGetAuthorityPeer(n,sender,out var visitor,out _,out _,false))return true;
+            expected=FingerprintScope(visitor);
+        }
+        if(IsRemoteKingTransitionActive ||
+           !CollectorWire.PanelPeer(p,n.IsHost,sender,expected,out int peer))return true;
+        if(p[0]=="collectorPresence")
+        {
+            if(n.IsHost && p[3]=="1" && IsKnownPeerWorldDivergent(n,sender))return true;
+            bool open=p[3]=="1";
+            long lease=n.CombatPlayerLease(sender),now=Environment.TickCount64;
+            if(n.IsHost && open && !shopUsers.Open(peer,lease,now,p[1]))submittedPlans.RemoveWhere(s=>s.Peer==peer);
+            if(shopUsers.Observe(peer,lease,open,now,p[1]) && n.IsHost)
+            {
+                DeliverSharedPlans(n,peer,p[1],open);
+                n.SendTogether(string.Join('|',p));
+            }
         }
         else if(p[0]=="collectorReceipt") RecordCollectorReceipt(peer,p);
         return true;
@@ -382,14 +454,10 @@ public partial class ModEntry
 
     private void TickSharedProgress(NetNode n)
     {
-        string scope=CurrentWorldScope;
-        if(collectorScope!=scope)
-        {
-            collectorScope=scope;
-            shopUsers.Clear();
-            shopReceiptSeq.Clear();
-        }
         long now=Environment.TickCount64;
+        ReportStations(n,now);
+        if(n.IsHost)RetryPlans(n,now);
+        if(refreshPanelRequested && panel?.metaList?.isBatchProcessingDone==true)RefreshCollector();
         if (panel is {destroyed:true}) { panel=null; ReportPanel(false); }
         if (UsingCollector && now>=nextShopReport) ReportPanel(true);
         if(!n.IsHost) SendCollectorInvestment(n);
@@ -407,6 +475,10 @@ public partial class ModEntry
     internal bool WaitingForPanels(NetNode n)
     {
         RefreshOnline(n);
-        return pendingShopInvest!=null || UsingCollector || shopUsers.Any(entry=>entry.Value>Environment.TickCount64 && online.Contains(entry.Key));
+        if(pendingShopInvest!=null || UsingCollector)return true;
+        long now=Environment.TickCount64;
+        for(int id=1;id<=4;id++)
+            if(online.Contains(id) && shopUsers.Open(id,n.CombatPlayerLease(n.IsHost?id:1),now,CurrentWorldScope))return true;
+        return false;
     }
 }

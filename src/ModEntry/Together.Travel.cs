@@ -13,7 +13,6 @@ public partial class ModEntry
     private sealed record ManualTeammateIntent(NetNode Session,int Id,string Map,int Branch,long HostLease);
     private ManualTeammateIntent? manualTeammateIntent;
     private (NetNode Net,string Map,int MapSeed,int RunSeed,long Until)? expectedFollowSeed;
-    private sealed record Passage(string From,string To,long Start);
     private readonly Dictionary<int,Location> locations = new();
     private readonly HashSet<int> travelers = new();
     private NetNode? travelSession;
@@ -31,7 +30,7 @@ public partial class ModEntry
         MultiplayerUI.PushSystemMessage(message,5,1);
     }
     private string loadingMap="";
-    private (string Door,long Until)? waitingDoor;
+    private SpectatorDoor? waitingDoor;
     private string usedDoor="";
     private long usedAt;
     private bool replayDoor;
@@ -69,6 +68,7 @@ public partial class ModEntry
     {
         if (travelSession==n) return;
         travelSession=n;
+        AbandonEnding();
         saveTravelAt=0;
         expectedFollowSeed=null;
         lastMapRequest.Clear();
@@ -83,7 +83,7 @@ public partial class ModEntry
         following=0;
         manualTeammateIntent=null;
         usedDoor=loadingMap="";
-        ResetCurseStatusSync();
+        ResetTeamRun();
     }
 
     private void InstallTravel()
@@ -99,9 +99,14 @@ public partial class ModEntry
         if(RecoveryBlocksManualGameplay || !MayMergeNativeWorld(n) || ManualRecoveryInProgress(n))return TeammateTravelState.Recovering;
         if(_localFakeDead || me?.life<=0)return TeammateTravelState.LocalDown;
         if(following!=0 && forMenu || DoingLocalTravelBlockingAction())return TeammateTravelState.LocalBusy;
+        // A stale view or a pending entry grant is not an exit from a sealed arena.
+        if(FreeRoutes && arenaView is not {Done:true} && (localArenaGate!=null || arenaView?.Includes(n.id)==true) &&
+            arenaWorld.SameGrid(CurrentNativeWorld(me?._level)))return TeammateTravelState.LocalBusy;
         if(!TeammateTravelPolicy.PositionFresh(now-target.Seen))return TeammateTravelState.Stale;
-        if(IsRemotePlayerDowned(id))return TeammateTravelState.PeerDown;
-        if(!target.Ready)return TeammateTravelState.PeerBusy;
+        // The team card can arrive one or more frames before the corpse.
+        // Never accept a travel request based on the preceding live position.
+        if(IsRemotePlayerDowned(id) || RecentCard(id,now)?.Down>0)return TeammateTravelState.PeerDown;
+        if(!target.Ready || MenuIndicator(id))return TeammateTravelState.PeerBusy;
         if(!TryGetCurrentVisibilityContext(out var local,out var branch))return TeammateTravelState.LocalBusy;
         if(local!=target.Map)
         {
@@ -121,10 +126,21 @@ public partial class ModEntry
         IsRemoteKingTransitionActive || me?._level?.game is not {} g ||
         g.curCine is {destroyed:false};
 
+    private void SelectArenaFromMenu(DefaultPause ui)
+    {
+        if(travelMenu!=ui || ui.shouldClose || !RequestArenaJoin(true))return;
+        pauseUiRebuildRequested=true;
+        if(arenaWantsJoin)ui.shouldClose=true;
+    }
+
     private void SelectTraveler(DefaultPause ui,int id)
     {
         if(travelMenu!=ui || ui.shouldClose)return;
+        if(CanOfferArena(id)){SelectArenaFromMenu(ui);return;}
         var state=TeammateAvailability(_net,id,Environment.TickCount64,forMenu:true);
+#if TOGETHER_QA
+        if(ResumeVariant=="splitReunionAid")QaReunionChoice(id,state);
+#endif
         if(state!=TeammateTravelState.Ready || _net is not {} n || !locations.TryGetValue(id,out var target))
         { MultiplayerUI.PushSystemMessage(TeammateTravelPolicy.Text(state),4,1);return; }
         ui.shouldClose=true;
@@ -158,22 +174,14 @@ public partial class ModEntry
         TravelStatus("正在确认队友位置");
     }
 
-    internal void WatchCrossing(string from,string to)
-    {
-#if TOGETHER_QA
-        if(Environment.GetEnvironmentVariable("QA_MAPS")=="manual") return;
-#endif
-        if (from!=to) crossing=new(from,to,Environment.TickCount64);
-    }
-
     private string? DescribeDoor(ZDoor? door)
     {
         if (replayDoor || door==null || door.destMap?.id==null || !TryGetCurrentVisibilityContext(out var map,out var branch)) return null;
         var source=CurrentNativeWorld(me?._level);
         var destination=NativeLayoutFingerprint(door.destMap);
         if(!source.IsValid || destination==0)return null;
-        return FormattableString.Invariant(
-            $"{map}|{branch}|{door.cx}|{door.cy}|{door.destMap.id}|{door.GetType().Name}|{source.Run}|{source.Seed}|{source.Generation}|{source.Layout}|{door.destMap.seed}|{destination}");
+        return SpectatorDoor.Key(map,branch,door.cx,door.cy,door.destMap.id.ToString(),door.GetType().Name,
+            source,door.destMap.seed,destination);
     }
 
     private void PublishDoor(string key)
@@ -182,7 +190,7 @@ public partial class ModEntry
         usedAt=Environment.TickCount64;
         nextBeacon=0;
         if (waitingDoor?.Door==key) waitingDoor=null;
-        _net?.SendTogether("door|"+key);
+        _net?.SendTogether(SpectatorDoor.Send(key));
     }
 
     private bool ReceiveTravel(NetNode n,int sender,string[] p)
@@ -197,44 +205,26 @@ public partial class ModEntry
             bool stands=p.Length is (8 or 10) && p[^1]=="1";
             var hadPrior=locations.TryGetValue(id,out var priorLoc);
             locations[id]=new(p[2],branch,x,y,p[6]=="1",now,seed,seed.HasValue?int.Parse(p[8]):0,stands);
-            if(n.IsHost && (!hadPrior || priorLoc!.Map!=p[2] || priorLoc.Branch!=branch))
-                Mobs.MobsSynchronization.MobsSynchronization.NotifyPeerChangedCombatBranch();
-            if (n.IsHost && (p[2]==Area || n.HasTravelMap(p[2]))) n.SendTogether(string.Join('|',p));
+            if(!hadPrior || priorLoc!.Map!=p[2] || priorLoc.Branch!=branch)
+            {
+                if(hadPrior)ForgetSignal(id);
+                if(n.IsHost)Mobs.MobsSynchronization.MobsSynchronization.NotifyPeerChangedCombatBranch();
+            }
+            if (n.IsHost && (FreeRoutes || p[2]==Area || n.HasTravelMap(p[2]))) n.SendTogether(string.Join('|',p));
             return true;
         }
-        if (p[0]=="catchup")
-        {
-#if TOGETHER_QA
-            if(p.Length==4 && Qa6412DeferNormalDoor(n,p[2],p[3]))return true;
-#endif
-            if (!n.IsHost && sender==1 && p.Length==4 && p[1]==n.id.ToString() && Area==p[2] && !IsJoinPlacementPending(n) &&
-                MultiplayerModUI.LevelExit.LevelExitSync.Active?.IsWaitingOnNativePassage(n,p[3])!=true &&
-                following==0 && locations.TryGetValue(1,out var host) && host.Map==p[3]) Follow(1,true);
-            return true;
-        }
+        if(p[0]=="catchup")return true; // legacy broad follow requests are retired
         if (p[0]!="door") return false;
         // A native ZDoor is not a whole-level passage. Living teammates stay in
         // their own branch unless they explicitly select Follow; only a fallen
         // spectator needs the native door replay to keep their living partner in view.
-        if(!_localFakeDead)return true;
-        if(p.Length!=13 || p[1]!=Area || !int.TryParse(p[2],out var doorBranch) ||
-            !int.TryParse(p[3],out _) || !int.TryParse(p[4],out _) ||
-            !int.TryParse(p[7],out var doorRun) || !int.TryParse(p[8],out var doorSeed) ||
-            !int.TryParse(p[9],out var doorGen) || !ulong.TryParse(p[10],out var doorLayout) ||
-            !int.TryParse(p[11],out _) || !ulong.TryParse(p[12],out _) || (!n.IsHost && sender!=1))return true;
-        if (crossing != null) return true;
-        var current=CurrentNativeWorld(me?._level);
-        var declared=new NativeWorldWitness(doorRun,p[1],doorSeed,doorBranch,doorGen,doorLayout);
-        if(!current.SameGrid(declared))
-        {
-            if(!n.IsHost && current.Map==declared.Map && current.Branch==declared.Branch)
-                WithholdDivergentDoor(n,"native sublevel entrance does not match the host source");
-            return true;
-        }
-        var key=string.Join('|',p,1,12);
-        // Prevent bouncing if local player already entered this door (or another ZDoor just now).
-        if ((key==usedDoor && now-usedAt<4000) || now-usedAt<2500) return true;
-        waitingDoor=(key,now+10000);
+        if(!_localFakeDead || _localFakeDeadStartedTicks<=0 || sender!=_spectatedRemoteCameraId ||
+           sender==n.id || sender is <1 or >4 || actorEpoch<=0 || IsRemotePlayerDowned(sender))return true;
+        if(crossing!=null || p.Length!=13 || p[1]!=Area ||
+           !SpectatorDoor.Notice(p,n.IsHost,sender,CurrentNativeWorld(me?._level),out var key) ||
+           !SpectatorDoor.MayFollow(key,usedDoor,usedAt,now))return true;
+        long lease=n.IsHost?n.CombatPlayerLease(sender):actorEpoch;
+        if(lease>0)waitingDoor=new(key,actorEpoch,_localFakeDeadStartedTicks,sender,lease,now+10000);
         return true;
     }
 
@@ -296,7 +286,19 @@ public partial class ModEntry
     private void TickTravel(NetNode n,bool recoveryOnly=false)
     {
         long now=Environment.TickCount64;
-        if(!recoveryOnly)TickCurseStatusSync(n);
+        if(!recoveryOnly)
+        {
+            TickArenaInvite(n,now);
+            TickBossFocus(n,now);
+            TickDeathCast(n,now);
+            TickDrain(now);
+            TickQueenHand(now);
+            TickTeamStrike(n,now);
+            TickTeamStatus(n,now);
+            TickSoloRescue(n,now);
+            UpdateSoloMeter(now);
+            TickDistantRescue(n,now);
+        }
         if(now>=nextBeacon && TryGetCurrentVisibilityContext(out var map,out int branch))
         {
             nextBeacon=now+600;
@@ -306,27 +308,7 @@ public partial class ModEntry
                 travelers.Clear();
                 n.CopyConnectedClientIdsTo(travelers);
                 foreach(var id in locations.Keys.Where(k=>!travelers.Contains(k)).ToArray()) locations.Remove(id);
-                if(crossing is {} c)
-                {
-                    if(now-c.Start>45000 || Area==c.To && travelers.Count>0 &&
-                        travelers.All(i=>locations.TryGetValue(i,out var l) && l.Map==c.To && (l.Ready || IsRemotePlayerDowned(i)) && l.Seen>c.Start))
-                    {
-                        Logger.Information("[Travel] Passage {Map} acknowledged={Ack}",c.To,now-c.Start<=45000);
-                        crossing=null;
-                    }
-                    else if(Area==c.To && now-c.Start>6000 && now>=nextCheck && (TravelReady || DownedWorldReady))
-                    {
-                        nextCheck=now+3500;
-                        foreach(var id in travelers)
-                            if(locations.TryGetValue(id,out var l) &&
-                               (TogetherRules.MayRecoverPassage(c.From,l.Map,c.Start,l.Seen,now) ||
-                                (l.Map!=c.To && l.Map.Length>0 && now-l.Seen<=4000 && l.Seen>c.Start)))
-                            {
-                                Logger.Warning("[Travel] Retrying passage to {Map} for {Id} (peerMap={PeerMap})",c.To,id,l.Map);
-                                n.SendTogether($"catchup|{id}|{l.Map}|{c.To}");
-                            }
-                    }
-                }
+                if(crossing is {} c)TickPassage(n,c,now);
             }
         }
         var replayDoorNow=true;
@@ -339,8 +321,11 @@ public partial class ModEntry
             me?._level is not {} recoveringLevel || RecoveryIsActivatingNativeLevel(recoveringLevel,now)))return;
         if (!recoveryOnly && replayDoorNow && waitingDoor is {} door)
         {
-            if(now>door.Until) waitingDoor=null;
-            else if ((TravelReady || DownedWorldReady) && now>=nextAttempt)
+            long lease=n.IsHost?n.CombatPlayerLease(door.Target):actorEpoch;
+            if(!_localFakeDead || !n.HasRemote || !door.Applies(actorEpoch,_localFakeDeadStartedTicks,
+                _spectatedRemoteCameraId,lease,now) || IsRemotePlayerDowned(door.Target))
+                waitingDoor=null;
+            else if (DownedWorldReady && now>=nextAttempt)
             {
                 nextAttempt=now+250;
                 var list=me._level.entities;
@@ -350,7 +335,6 @@ public partial class ModEntry
                     waitingDoor=null;
                     usedDoor=door.Door;usedAt=now;
                     Logger.Information("[Travel] Following door {Key} local link={Link}",usedDoor,z.linkId);
-                    if(n.IsHost) n.SendTogether("door|"+usedDoor);
                     ReplayTravelDoor(z);
                     nextAttempt=now+1400;
                     return;
@@ -368,7 +352,7 @@ public partial class ModEntry
             TickApprovedDebugFollow(n,now);
         }
         if(following==0 || now<nextAttempt) return;
-        if(recoveryOnly && manualTeammateIntent!=null)
+        if(manualTeammateIntent!=null && (recoveryOnly || !MayMergeNativeWorld(n) || ManualRecoveryInProgress(n)))
         {
             CancelManualTeammateTravel(TeammateTravelState.Recovering);
             return;
@@ -384,7 +368,8 @@ public partial class ModEntry
         bool reviveOnPassage=automaticPassage && _localFakeDead && !_allDownedRestartQueued && !AwaitingScroll &&
             !IsRemoteKingTransitionActive && me._level.game.curCine==null;
         if(me is not {destroyed:false} travelHero || travelHero._level is not {destroyed:false} activeLevel)return;
-        if (!TravelReady && !reviveOnPassage) { TravelStatus("等待本地剧情、菜单或加载结束"); return; }
+        if ((!TravelReady && !reviveOnPassage) || (manualTeammateIntent!=null && DoingLocalTravelBlockingAction()))
+        { TravelStatus("等待本地剧情、菜单或加载结束"); return; }
         if(manualTeammateIntent is {} outstanding && (outstanding.Session!=n || outstanding.Id!=following ||
            (n.IsHost && (outstanding.HostLease==0 || outstanding.HostLease!=n.CombatPlayerLease(following))) ||
            !locations.ContainsKey(following)))
@@ -393,10 +378,12 @@ public partial class ModEntry
         { TravelStatus("等待队友重新上报位置"); return; }
         if(manualTeammateIntent is {} manual)
         {
-            if(IsRemotePlayerDowned(following))
+            // The target may open a menu or go down between the click and the next loc.
+            if(DownIndicator(following))
             {CancelManualTeammateTravel(TeammateTravelState.PeerDown);return;}
             if(!TeammateTravelPolicy.IsSameDestination(target.Map,target.Branch,manual.Map,manual.Branch))
             {CancelManualTeammateTravel(TeammateTravelState.TargetMoved);return;}
+            if(MenuIndicator(following)){TravelStatus(TeammateTravelPolicy.Text(TeammateTravelState.PeerBusy));return;}
         }
         if (!target.Ready) { TravelStatus("等待队友结束剧情、选择或加载"); return; }
         if (!TryGetCurrentVisibilityContext(out string here,out int localBranch)) return;
@@ -556,6 +543,7 @@ public partial class ModEntry
             if(localWitness.IsValid && localWitness.SameGrid(activeHost))FinishJoinPassage();
             return;
         }
+        if(RouteArenaArrival(n,following,activeLevel))return;
         var terrain=activeLevel.map;
         if (terrain == null || target.X < 0 || target.Y < 0 || target.X >= terrain.wid || target.Y >= terrain.hei)
             return;
@@ -593,6 +581,7 @@ public partial class ModEntry
             if (!foundRoom && (arriveX < 1 || arriveY < 1 || arriveX >= terrain.wid - 1 || arriveY >= terrain.hei - 1))
                 return;
         }
+        travelHero.stopClimbing();
         try { travelHero.cancelVelocities(); } catch { }
         ResetFatalFall(travelHero);
         travelHero.setPosCase(arriveX,arriveY,null,null);
@@ -601,7 +590,6 @@ public partial class ModEntry
         MarkDiveNetGuardAfterSpawnOrRoomChange();
         SendCurrentRoomTarget(force:true);
         MainThreadPump.EnqueueMainThreadCoalesced("ghost:receive-coords", ReceiveGhostCoords);
-        if (n.IsHost) BroadcastHostGameTime(n, force: true);
         Logger.Information("[Travel] Arrived {Map} branch={Branch} at {X},{Y}",here,localBranch,arriveX,arriveY);
         TravelStatus("已传送至队友身边");
         if(!n.IsHost && loadingMap==here) saveTravelAt=now+1200;

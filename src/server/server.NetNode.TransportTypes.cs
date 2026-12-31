@@ -8,6 +8,11 @@ public sealed partial class NetNode
 {
     private sealed class ClientConnection : IDisposable
     {
+        private readonly CancellationTokenSource _stopWrites = new();
+        private int _closed;
+        // Cache the token before publication. Late senders may still have a
+        // snapshot of this object after the source itself has been disposed.
+        public CancellationToken Lifetime { get; }
         public TcpClient Client { get; }
         public NetworkStream Stream { get; }
         public SemaphoreSlim SendLock { get; } = new(1, 1);
@@ -18,6 +23,7 @@ public sealed partial class NetNode
 
         public ClientConnection(TcpClient client, int assignedId)
         {
+            Lifetime = _stopWrites.Token;
             Client = client;
             Stream = client.GetStream();
             AssignedId = assignedId;
@@ -27,9 +33,13 @@ public sealed partial class NetNode
 
         public void Dispose()
         {
+            if (Interlocked.Exchange(ref _closed, 1) != 0) return;
+            try { _stopWrites.Cancel(); } catch { }
             try { Stream.Close(); } catch { }
             try { Client.Close(); } catch { }
-            try { SendLock.Dispose(); } catch { }
+            _stopWrites.Dispose();
+            // No WaitHandle is used. As for NetNode._sendLock, disposing
+            // SemaphoreSlim while writers wait can strand those writers.
         }
     }
 
@@ -43,6 +53,9 @@ public sealed partial class NetNode
         private readonly object _initialStateSync = new();
         private DateTime _lastInitialStateSentUtc = DateTime.MinValue;
         private long _lastPacketReceivedTicks;
+        private int _closing;
+        public bool Closing => Volatile.Read(ref _closing) != 0;
+        public bool TryBeginClose() => Interlocked.CompareExchange(ref _closing, 1, 0) == 0;
 
         public SteamClientConnection(CSteamID steamId, int assignedId)
         {

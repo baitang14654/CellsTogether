@@ -60,11 +60,18 @@ internal static partial class LobbySession
     /// </summary>
     internal static void NotifyClientLaunchPrerequisiteProgress()
     {
-        lock (Sync)
+        // LGRAPH can arrive on the socket reader. The graph cache and its
+        // Monitor pulse must stay there, but checking the guest slot may
+        // dereference dc.Main and File.PATH. Re-evaluate current lobby state
+        // on the game thread. No old payload or decision crosses sessions.
+        MainThreadPump.EnqueueCriticalMainThreadCoalesced("game:client-launch-prerequisites", static () =>
         {
-            if (_role == NetRole.Client && !_inActualRun)
-                SignalClientLaunchProgressLocked();
-        }
+            lock (Sync)
+            {
+                if (_role == NetRole.Client && !_inActualRun)
+                    SignalClientLaunchProgressLocked();
+            }
+        });
     }
 
     internal static void ReevaluateClientLaunchArmLocked()

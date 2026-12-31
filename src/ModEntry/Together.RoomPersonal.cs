@@ -3,8 +3,6 @@ using DeadCellsMultiplayerMod.MultiplayerModUI.lifeUI;
 using dc.tool;
 using HaxeProxy.Runtime;
 using ModCore.Utilities;
-using System.Security.Cryptography;
-using System.Text;
 using System.Text.Json;
 using File=System.IO.File;
 using Path=System.IO.Path;
@@ -13,10 +11,40 @@ namespace DeadCellsMultiplayerMod;
 
 public partial class ModEntry
 {
-    private sealed record PersonalGear(string Id,int Level,int Slot,bool Backpack,string[] Affixes);
-    private sealed record PersonalRun(int Gold,PersonalGear[] Gear,JoinReturnPoint? ReturnPoint=null,PersonalTierSnapshot? Tiers=null,string? TradeMark=null,int Cells=0);
     private sealed record PersonalRoomFile(int Format,string World,int Seed,Dictionary<string,PersonalRun> Players,int NativeAttempt=0,
-        WorldPickups.Save? Pickups=null,HostTradeJournal? HostTrade=null);
+        WorldPickups.Save? Pickups=null,HostTradeJournal? HostTrade=null,
+        int? SharedContent=null,FloorProgress.MapSave[]? Floors=null,SoloUse[]? SelfRescues=null,
+        DeferredScrollBook.Entry[]? HeldScrolls=null,ChestBook.Entry[]? Chests=null,bool InventoryTiers=false,
+        PersonalRun? UnassignedTrade=null,Dictionary<string,double>? Clocks=null,Dictionary<string,string>? Cooldowns=null);
+    private byte[] EncodeRoom(Dictionary<string,PersonalRun> profiles)
+    {
+        var state=new PersonalRoomFile(2,personalRoomWorld,personalRoomSeed,profiles,personalNativeAttempt,
+            worldPickups.Capture(),hostTradeRecovery,personalNet?.SharedContent,floorProgress.Capture(),soloUsed.ToArray(),scrollBank.Capture(),chestBook.Capture(),InventoryTiers:true,UnassignedTrade:unassignedTrade,Clocks:guestClocks,Cooldowns:guestCooldowns);
+        byte[] bytes=JsonSerializer.SerializeToUtf8Bytes(state);
+        if(bytes.Length>PersonalAssembly.MaxRoomBytes)
+            bytes=JsonSerializer.SerializeToUtf8Bytes(state with {Floors=null});
+        if(bytes.Length>PersonalAssembly.MaxRoomBytes)
+            bytes=JsonSerializer.SerializeToUtf8Bytes(state with {Floors=null,Chests=null});
+        if(bytes.Length>PersonalAssembly.MaxRoomBytes)throw new System.IO.InvalidDataException("Co-op profile limit exceeded.");
+        return bytes;
+    }
+
+    internal static int? SavedRoomContent(string world)
+    {
+        try
+        {
+            int slot=LobbySession.ResolveSaveSlotNumber(null);
+            var path=LobbySession.GetAbsoluteSavePath($"MSave/player_states_{slot}.json");
+            if(new FileInfo(path) is {Exists:true,Length:>0 and <=PersonalAssembly.MaxRoomBytes} &&
+               JsonSerializer.Deserialize<PersonalRoomFile>(File.ReadAllBytes(path)) is {Format:2,SharedContent:int mask} saved &&
+               saved.World==world && RoomDlc.IsMask(mask))return mask;
+        }
+        catch(System.IO.IOException) {}
+        catch(System.UnauthorizedAccessException) {}
+        catch(JsonException) {}
+        return null;
+    }
+
     private string personalRoomWorld="";
     private int personalRoomSeed,personalRoomSlot=-1;
     private NetNode? personalNet,pendingFreshPersonalNet;
@@ -37,17 +65,25 @@ public partial class ModEntry
     private readonly Dictionary<int,PersonalAssembly> personalUploads=[];
     private readonly PersonalAssembly personalDownload=new();
     private Dictionary<string,PersonalRun> personalProfiles=new(StringComparer.Ordinal);
+    private PersonalRun? unassignedTrade;
+    private readonly Dictionary<string,GuestSessionState> guestSessions=new(StringComparer.Ordinal);
 
-    private string PersonalRoomPath()=>LobbySession.GetAbsoluteSavePath($"MSave/player_states_{personalRoomSlot}.json");
+    private bool personalRush;
+    private string PersonalRoomPath()=>LobbySession.GetAbsoluteSavePath(
+        personalRush ? $"MSave/rush_states_{personalRoomSlot}.json" : $"MSave/player_states_{personalRoomSlot}.json");
 
     private bool SyncPersonalRoom(NetNode n)
     {
-        if(me?._level?.game is not {user.mainGameData:{gameSeed:>0} run} native ||
+        if(me?._level?.game is not {user:{} user,data:{} active} native ||
            MUser.GetCurrentCoopId() is not {} world) return false;
+        // Boss Rush is a separate native Game. mainGameData is the
+        // suspended story run on the host and may be null for a guest.
+        bool rush=native.isBossRush();
+        if((rush?active:user.mainGameData) is not {gameSeed:>0} run)return false;
         int slot=LobbySession.ResolveSaveSlotNumber(null);
-        if(personalNet==n && personalRoomWorld==world && personalRoomSeed==run.gameSeed && personalRoomSlot==slot &&
+        if(personalNet==n && personalRush==rush && personalRoomWorld==world && personalRoomSeed==run.gameSeed && personalRoomSlot==slot &&
            (n.IsHost ? personalNativeAttempt==run.curRunId &&
-                (pendingFreshPersonalNet!=n || personalRoomGame==native) : personalRoomGame==native))
+                (pendingFreshPersonalNet!=n || SameNativeProxy(personalRoomGame,native)) : SameNativeProxy(personalRoomGame,native)))
         {
             personalRoomGame=native;
             return pendingFreshPersonalNet!=n;
@@ -55,9 +91,14 @@ public partial class ModEntry
         bool fresh=n.IsHost && pendingFreshPersonalNet==n;
         if(fresh)pendingFreshPersonalNet=null;
         personalRoomGame=native;
+        personalRush=rush;
         personalNativeAttempt=run.curRunId;
+        ResetFloorProgress();
+        ResetChests();
+        ResetTeamRun();
         actorEpoch=n.IsHost?NextPersonalSerial():0;
         personalTierFloor=null;
+        restoredPersonalTier=null;
         personalNet=n;
         personalRoomWorld=world;
         personalRoomSeed=run.gameSeed;
@@ -66,15 +107,25 @@ public partial class ModEntry
         lastPersonalSent="";
         pendingPersonalSave=null;
         pendingPersonalRestore=null;
+        pendingArenaReturn=null;
+        receivedArenaReturn=0;
         personalRestoreFailedSeed=0;
         personalRestored=personalLookupFinished=false;
         personalResumePoint=personalSafePoint=null;
         personalNextPointAt=0;
         personalPeers.Clear();
+        guestSessions.Clear();
+        guestClocks.Clear();
+        guestCooldowns.Clear();
+        lastClockSkills=null;
+        lastClockUpload=-1;
+        nextClockAt=nextClockSave=0;
+        dirtyClocks=false;
         personalUploads.Clear();
         personalCommittedSerial.Clear();
         personalDownload.Reset();
         personalProfiles=new(StringComparer.Ordinal);
+        unassignedTrade=null;
         ResetWorldPickups();
         ResetTradeRoom();
         if(n.IsHost && !fresh)
@@ -88,11 +139,37 @@ public partial class ModEntry
                     saved.World==world && saved.Seed==run.gameSeed && (saved.Format==1 || saved.NativeAttempt==run.curRunId))
                 {
                     worldPickups.Restore(saved.Pickups);
+                if(saved.SharedContent==n.SharedContent)
+                {
+                    floorProgress.Restore(run.gameSeed,saved.Floors);
+                    chestBook.Restore(run.gameSeed,saved.Chests);
+                    if(saved.SelfRescues is {Length:<=256} spent)
+                        foreach(var use in spent)
+                            if(use.Floor.IsValid && use.Floor.Run==run.gameSeed && IsPersonalKey(use.Key))
+                                soloUsed.Add(use);
+                }
                     if(saved.HostTrade is {BeforeLength:64} journal && ValidPersonalRun(journal.Plan))
-                        hostTradeRecovery=journal;
+                        hostTradeRecovery=saved.InventoryTiers?journal:journal with {Plan=ImportDisplayedTiers(journal.Plan)};
                     foreach(var (key,profile) in saved.Players)
-                        if(IsPersonalKey(key) && ValidPersonalRun(profile))
-                            personalProfiles[key]=profile.ReturnPoint?.ValidFor(run.gameSeed)==true?profile:profile with {ReturnPoint=null};
+                    {
+                        if(!IsPersonalKey(key) || !ValidPersonalRun(profile))continue;
+                        if(saved.Clocks?.TryGetValue(key,out var seconds)==true && PresenceWire.ValidTime(seconds))guestClocks[key]=seconds;
+                        if(guestClocks.ContainsKey(key)&&saved.Cooldowns?.TryGetValue(key,out var timers)==true&&
+                           timers!=null&&ActiveCooldown.Read(timers,out _))guestCooldowns[key]=timers;
+                        var restored=saved.InventoryTiers?profile:ImportDisplayedTiers(profile);
+                        personalProfiles[key]=restored.ReturnPoint?.ValidFor(run.gameSeed)==true?restored:restored with {ReturnPoint=null};
+                    }
+                    if(saved.UnassignedTrade is {TradeMark:not null,ReturnPoint:null} withheld && ValidPersonalRun(withheld))
+                        unassignedTrade=saved.InventoryTiers?withheld:ImportDisplayedTiers(withheld);
+                    if(LobbySession.GetRoomPersonalKey(world) is {} hostKey)
+                    {
+                        if(RoomIdentity.RestoreGuestRoster(personalProfiles,hostKey,run.gameSeed,ref unassignedTrade))
+                            Logger.Information("[Relay] Restored the guest profile from a shared local installation");
+                        if(unassignedTrade!=null)
+                            Logger.Information("[Relay] Preserved an unassigned legacy trade outside the guest roster");
+                    }
+                    scrollBank.Restore(saved.HeldScrolls,worldPickups);
+                    if(!saved.InventoryTiers)scrollBank.ImportLegacyResults(personalProfiles);
                 }
             }
             catch(Exception e) { Logger.Warning(e,"[Together][RoomSave] Could not read host's per-player records"); }
@@ -100,13 +177,8 @@ public partial class ModEntry
         return true;
     }
 
-    private static bool IsPersonalKey(string? key) =>
-        key is {Length:40} && key.All(char.IsAsciiHexDigit);
-    private static bool ValidPersonalRun(PersonalRun? p) => p is {Cells:>=0 and <=100000000,Gold:>=0 and <=100000000,Gear:{Length:<=8}} &&
-        (p.Tiers==null || p.Tiers.IsValid) &&
-        (p.TradeMark==null || p.TradeMark.Length==32 && p.TradeMark.All(char.IsAsciiHexDigit)) &&
-        p.Gear.All(g=>g is {Level:>=0 and <=200,Slot:>=-16 and <=64,Affixes:{Length:<=16}} &&
-            LobbySession.IsRoomResourceId(g.Id) && g.Affixes.All(LobbySession.IsRoomResourceId));
+    private static bool IsPersonalKey(string? key) => PersonalChannel.Hex(key,40);
+    private static bool ValidPersonalRun(PersonalRun? p) => PersonalProfile.Valid(p);
 
     private PersonalRun? CapturePersonalRun()
     {
@@ -122,10 +194,10 @@ public partial class ModEntry
                     affixes.Add(affix);
             gear.Add(new(id,item.getRawItemLevel(),item.posID,SameNativeProxy(backpack,item),affixes.ToArray()));
         }
-        // Hero owns the live combat stats. GameData is the serialization backing
-        // copy and can lag a native TierSelect until a later checkpoint.
-        var stats=new PersonalTierSnapshot(me.brutalityTier,me.tacticTier,me.survivalTier);
-        return new(System.Math.Clamp(game.money,0,100000000),gear.OrderBy(g=>g.Slot).ToArray(),Tiers:stats.IsValid?stats:null,TradeMark:localTradeMark,Cells:Math.Clamp(me.cells,0,100000000));
+        var stats=ScrollTiers(me.inventory);
+        return new(System.Math.Clamp(game.money,0,100000000),gear.OrderBy(g=>g.Slot).ToArray(),Tiers:stats.IsValid?stats:null,TradeMark:localTradeMark,Cells:Math.Clamp(me.cells,0,100000000),Flask:ReadStock(),
+            Fragments:Math.Clamp(me.inventory.countItemKind("QuarterUp".AsHaxeString()),0,3),PendingTier:PendingPersonalTier(),
+            Talisman:CaptureTalisman(me.inventory.getTalisman()));
     }
 
     // A late join is created at the entrance, then moved straight to the host.
@@ -136,9 +208,83 @@ public partial class ModEntry
         starterAdded=false;
         var own=saved??CapturePersonalRun();
         if(own==null || !ValidPersonalRun(own))return false;
-        bool late=Area is not ("" or "PrisonStart");
+        bool late=Area is not ("" or "PrisonStart" or "BossRushHUB");
         if(saved==null && !late)return true;
         return RestorePersonalRun(own,late,out starterAdded);
+    }
+
+    // The native constructor throws on unknown ids. A missing item or
+    // affix must not interrupt a trade or write scrolls into a gear slot.
+    private static InventItem? CreateProfileGear(PersonalGear gear)
+    {
+        if(!LobbySession.IsRoomResourceId(gear.Id) ||
+           dc.Data.Class.item?.byId?.get(gear.Id.AsHaxeString())==null ||
+           gear.Affixes.Any(a=>!LobbySession.IsRoomResourceId(a) ||
+               dc.Data.Class.affix?.byId?.get(a.AsHaxeString())==null))return null;
+        var item=InventItem.Class.fromItem(gear.Id.AsHaxeString(),null);
+        return item?.kind is InventItemKind.Weapon or InventItemKind.Active ? item:null;
+    }
+
+    private static PersonalTalisman? CaptureTalisman(InventItem? item)
+    {
+        if(item?.getItemKind()?.ToString() is not {} id || !PersonalTalisman.Ordinary(id))return null;
+        static string[] Read(dc.hl.types.ArrayObj? values)
+        {
+            if(values==null)return [];
+            var ids=new string[Math.Min(17,values.length)];
+            for(int i=0;i<ids.Length;i++)ids[i]=((object?)values.getDyn(i))?.ToString()??"";
+            return ids;
+        }
+        return new(id,item.getRawItemLevel(),Read(item.affixes),Read(item.inactiveAffixes));
+    }
+
+    private static bool StageTalisman(Inventory staged,PersonalTalisman? saved)
+    {
+        // Legacy profiles do not describe an amulet. A quest can also own
+        // the slot. In either case leave that native item in place.
+        if(saved==null)return true;
+        var prior=staged.getTalisman();
+        var current=CaptureTalisman(prior);
+        if(prior!=null && current==null || PersonalTalisman.Same(current,saved))return true;
+        if(!saved.Valid(LobbySession.IsRoomResourceId) ||
+            dc.Data.Class.item?.byId?.get(saved.Id.AsHaxeString())==null ||
+            saved.Affixes.Concat(saved.Inactive).Any(a=>dc.Data.Class.affix?.byId?.get(a.AsHaxeString())==null))
+            return false;
+        var amulet=InventItem.Class.fromItem(saved.Id.AsHaxeString(),null);
+        if(amulet?.kind is not InventItemKind.Talisman || amulet._itemData==null)return false;
+        amulet.setItemLevel(saved.Level);
+        foreach(var a in saved.Affixes)amulet.addAffix(a.AsHaxeString(),Ref<bool>.Null);
+        foreach(var a in saved.Inactive)amulet.addInactiveAffix(a.AsHaxeString());
+        if(!PersonalTalisman.Same(saved,CaptureTalisman(amulet)))return false;
+        // Inventory.add throws if even one talisman remains. This operation
+        // is performed only on the detached inventory, before commit.
+        if(prior!=null)staged.remove(prior);
+        if(staged.hasTalisman())return false;
+        staged.add(amulet);
+        return PersonalTalisman.Same(saved,CaptureTalisman(staged.getTalisman()));
+    }
+
+    private static bool IsDualHand(InventItem item) =>
+        item.kind is InventItemKind.Weapon && (item.hasTag("DualWeaponBase".AsHaxeString()) ||
+            item.hasTag("DualWeaponOffhand".AsHaxeString()));
+
+    private static bool RestoreHandLinks(Inventory staged)
+    {
+        if(staged.nbWeapons!=2 || staged.getEquippedWeaponOn(0) is not {} a ||
+           staged.getEquippedWeaponOn(1) is not {} b || a.pairedItem!=null || b.pairedItem!=null ||
+           a.altItem!=null || b.altItem!=null || !IsDualHand(a) || !IsDualHand(b))return true;
+
+        static PersonalHand Read(InventItem i)=>new(Kind(i)??"",i.posID,
+            i.hasTag("DualWeaponBase".AsHaxeString()),i.hasTag("DualWeaponOffhand".AsHaxeString()),
+            i._itemData?.commonProps?.item?.ToString());
+        var left=Read(a);
+        var right=Read(b);
+        if(!left.NeedsPairWith(right) && !right.NeedsPairWith(left))return true;
+        // Link the two detached originals. createPairedItem() instead would
+        // allocate a third, unequipped object with no restored affixes.
+        a.setPairedItem(b);
+        b.setPairedItem(a);
+        return SameNativeProxy(a.pairedItem,b) && SameNativeProxy(b.pairedItem,a);
     }
 
     private bool RestorePersonalRun(PersonalRun p) => RestorePersonalRun(p,false,out _);
@@ -152,7 +298,7 @@ public partial class ModEntry
     private bool TryStagePersonalRun(PersonalRun p,bool ensureWeapon,out bool starterAdded,out Inventory? result)
     {
         starterAdded=false; result=null;
-        if(!ValidPersonalRun(p) || me?._level?.game?.data is null || me.inventory is not {} bag) return false;
+        if(!ValidPersonalRun(p) || p.Tiers is {FromInventory:false} || me?._level?.game?.data is null || me.inventory is not {} bag) return false;
         var equipment=new List<(PersonalGear Slot,InventItem Item)>();
         PersonalGear? backpack=null;
         foreach(var row in p.Gear)
@@ -168,11 +314,17 @@ public partial class ModEntry
                 }
                 backpack=row;
             }
-            var item=InventItem.Class.fromItem(row.Id.AsHaxeString(),null);
+            var item=CreateProfileGear(row);
             if(item?._itemData==null || TogetherRules.Keys.Contains(row.Id) || TogetherRules.SharedRune(row.Id)) return false;
             item.setItemLevel(row.Level);
             foreach(var modifier in row.Affixes)
                 item.addAffix(modifier.AsHaxeString(),Ref<bool>.Null);
+            // Native addAffix may reject an incompatible modifier without
+            // throwing. Reject the detached bag instead of silently taking
+            // quality, legendary or special affixes off a real weapon.
+            if((item.affixes?.length??0)!=row.Affixes.Length)return false;
+            for(int a=0;a<row.Affixes.Length;a++)
+                if(((object?)item.affixes!.getDyn(a))?.ToString()!=row.Affixes[a])return false;
             equipment.Add((row,item));
         }
         if(ensureWeapon && !equipment.Any(x=>!x.Slot.Backpack && x.Item.getWeaponData()!=null))
@@ -200,7 +352,7 @@ public partial class ModEntry
         staged.nbWeapons=bag.nbWeapons;
         staged.nbActives=bag.nbActives;
         // A legacy bag may contain two clones of the same backpack slot.
-        // Leave perks, talismans, scrolls and non-equipped gear untouched.
+        // Stage the amulet and scroll counters separately after both hands.
         foreach(var old in EquippedSlots(staged))staged.remove(old);
         if(staged.getBackpackWeapon() is {} duplicate)staged.remove(duplicate);
         foreach(var (slot,item) in equipment.OrderBy(v=>v.Slot.Backpack).ThenBy(v=>v.Slot.Slot))
@@ -214,7 +366,13 @@ public partial class ModEntry
             }
             else
             {
-                if(slot.Slot is <0 or >1 && item.getWeaponData()!=null)return false;
+                // Inventory.add immediately calls equip. With a third hand
+                // or active, HashLink throws before the post-add check runs.
+                // An occupied or out-of-bounds destination cannot be staged.
+                bool weapon=item.kind is InventItemKind.Weapon;
+                if(slot.Slot<0 || slot.Slot>=(weapon?staged.nbWeapons:staged.nbActives) ||
+                   weapon && slot.Slot>1 || (weapon?staged.getEquippedWeaponOn(slot.Slot):
+                       staged.getActiveOn(slot.Slot))!=null)return false;
                 staged.add(item);
                 if(!staged.isEquiped(item))
                 {
@@ -225,7 +383,9 @@ public partial class ModEntry
             }
         }
         if(equipment.Any(x=>x.Slot.Backpack ? !SameNativeProxy(staged.getBackpackWeapon(),x.Item) : !staged.isEquiped(x.Item)))return false;
+        if(!RestoreHandLinks(staged) || !StageTalisman(staged,p.Talisman))return false;
         if(p.Tiers is {IsValid:true} stats && !RestoreScrollTokens(staged,stats))return false;
+        if(!SetScrollTokens(staged,"QuarterUp",p.Fragments))return false;
         result=staged;
         return true;
     }
@@ -239,36 +399,109 @@ public partial class ModEntry
         return gear;
     }
 
-    private bool CommitStagedPersonalRun(PersonalRun p,Inventory staged)
+    private dc.tool.mainSkills.Heal? HealingSkill =>
+        me?.mainSkillsManager?.getMainSkill(dc.tool.mainSkills.Heal.Class) as dc.tool.mainSkills.Heal;
+
+    private FlaskStock? ReadStock()
     {
-        if(me?._level?.game?.data is not {} game || me.inventory is not {} bag)return false;
-        foreach(var old in EquippedSlots(bag))old.posID=-1;
-        bag.items=staged.items;
-        localTradeMark=p.TradeMark;
-        game.money=p.Gold;
-        me.hudSetMoney(p.Gold);
-        me.cells=p.Cells;
+        if(HealingSkill is not {} skill)return null;
+        var stock=new FlaskStock(skill.get_healings(),skill.get_maxHealings());
+        return stock.Valid?stock:null;
+    }
+
+    private bool ApplyStock(FlaskStock stock)
+    {
+        if(!stock.Valid || HealingSkill is not {} skill || skill.get_maxHealings() is not (>=0 and <=99))return false;
+        int max=skill.get_maxHealings();
+        int wanted=Math.Min(stock.Count,max);
+        if(skill.get_healings()==wanted)return true;
+        skill.set_healings(wanted);
+        skill.setFlaskGlow();
+        dc.ui.HUD.Class.ME?.setHealings(wanted,max);
+        return skill.get_healings()==wanted;
+    }
+
+    private static void RefreshEquippedItems(Hero hero,int gold)
+    {
+        hero.hudSetMoney(gold);
         var hud=dc.ui.HUD.Class.ME;
         bool updateHud=hud!=null;
-        me.onEquipedItemsChange(Ref<bool>.From(ref updateHud),Ref<bool>.Null,Ref<bool>.Null);
-        if(hud!=null)
-        {
-            me.hudSetCells(me.cells);
-            me.applyHudLockFade();
-            var slots=hud.skills;
-            for(int i=0;slots!=null && i<slots.length;i++)
-                if(slots.getDyn(i) is dc.ui.hud.Skill skill)skill.updateAmmo();
-            hud.skillBackpack?.updateAmmo();
-        }
-        if(p.Tiers is {IsValid:true} savedTiers)
-        {
-            if(!RefreshPersonalTiers(savedTiers))return false;
-            if(_net is {IsAlive:true,IsHost:false})
-                personalTierFloor=PersonalTierSnapshot.MostProgress(personalTierFloor,savedTiers);
-        }
-
-        return true;
+        hero.onEquipedItemsChange(Ref<bool>.From(ref updateHud),Ref<bool>.Null,Ref<bool>.Null);
+        if(hud==null)return;
+        hero.hudSetCells(hero.cells);
+        hero.hudUpdateKeyStock();
+        hero.applyHudLockFade();
+        var slots=hud.skills;
+        for(int i=0;slots!=null && i<slots.length;i++)
+            if(slots.getDyn(i) is dc.ui.hud.Skill skill)skill.updateAmmo();
+        hud.skillBackpack?.updateAmmo();
     }
+
+    private bool CommitStagedPersonalRun(PersonalRun p,Inventory staged)
+    {
+        var hero=me;
+        if(hero?._level?.game?.data is not {} game || hero.inventory is not {} bag ||
+           p.Tiers is {FromInventory:false})return false;
+        // Clone builds a new list but native equipment callbacks still run against
+        // the live inventory. Keep its original objects and slot IDs until success.
+        var items=bag.items;
+        var slots=EquippedSlots(bag).Select(i=>(Item:i,Slot:i.posID)).ToArray();
+        int gold=game.money,cells=hero.cells;
+        var previousTiers=p.Tiers!=null?ScrollTiers(bag):null;
+        var previousStock=p.Flask!=null?ReadStock():null;
+        bool committed=false;
+        try
+        {
+            foreach(var (item,_) in slots)item.posID=-1;
+            bag.items=staged.items;
+            game.money=p.Gold;
+            hero.cells=p.Cells;
+            RefreshEquippedItems(hero,p.Gold);
+            if(p.Tiers!=null && !RefreshPersonalTiers(p.Tiers))return false;
+            if(p.Flask!=null && HealingSkill!=null && !ApplyStock(p.Flask))return false;
+            if(p.Tiers!=null && _net is {IsAlive:true,IsHost:false})
+                personalTierFloor=PersonalTierSnapshot.MostProgress(personalTierFloor,p.Tiers);
+            localTradeMark=p.TradeMark;
+            restoredPersonalTier=p.PendingTier;
+            committed=true;
+            return true;
+        }
+        finally
+        {
+            if(!committed)
+            {
+                bag.items=items;
+                foreach(var (item,slot) in slots)item.posID=slot;
+                game.money=gold;
+                hero.cells=cells;
+                if(SameNativeProxy(me,hero))
+                {
+                    try
+                    {
+                        RefreshEquippedItems(hero,gold);
+                        if(previousTiers!=null && !RefreshPersonalTiers(previousTiers))
+                            Logger.Warning("[Together][RoomSave] Original scroll counts did not refresh after rollback");
+                        if(previousStock!=null && !ApplyStock(previousStock))
+                            Logger.Warning("[Together][RoomSave] Could not refresh flask after rollback");
+                    }
+                    catch(Exception ex)
+                    {
+                        Logger.Warning(ex,"[Together][RoomSave] Restored the original bag, but its native refresh failed");
+                    }
+                }
+            }
+        }
+    }
+
+    private static PersonalRun ImportDisplayedTiers(PersonalRun old)=>
+        old with {Tiers=old.Tiers?.FromLegacyDisplay(old.Gear)};
+
+    // Hero.computeTiers() includes weapon, skill, amulet and ColorlessUp
+    // modifiers. Only these three inventory counters survive a gear change.
+    private static PersonalTierSnapshot ScrollTiers(Inventory bag)=>new(
+        1+bag.countItemKind("BrutalityUp".AsHaxeString()),
+        1+bag.countItemKind("TacticUp".AsHaxeString()),
+        1+bag.countItemKind("SurvivalUp".AsHaxeString()));
 
     private static bool SetScrollTokens(Inventory bag,string id,int wanted)
     {
@@ -293,9 +526,13 @@ public partial class ModEntry
 
     private bool ApplyPersonalTiers(PersonalTierSnapshot wanted)
     {
-        if(!wanted.IsValid || me?.inventory is not {} own)return false;
-        if(!RestoreScrollTokens(own,wanted))return false;
-        return RefreshPersonalTiers(wanted);
+        if(!wanted.FromInventory || me?.inventory is not {} own)return false;
+        var previous=ScrollTiers(own);
+        if(!previous.FromInventory)return false;
+        if(RestoreScrollTokens(own,wanted) && RefreshPersonalTiers(wanted))return true;
+        RestoreScrollTokens(own,previous);
+        RefreshPersonalTiers(previous);
+        return false;
     }
 
     private bool RefreshPersonalTiers(PersonalTierSnapshot wanted)
@@ -304,10 +541,10 @@ public partial class ModEntry
         // The vault of earned points is the native inventory, not the HUD or
         // GameData's cached tier fields. New TierSelect pickups recompute from
         // these tokens; restoring only the displayed totals loses prior points.
-        run.brutalityTier=wanted.Brutality;
-        run.tacticTier=wanted.Tactics;
-        run.survivalTier=wanted.Survival;
         me.computeTiers();
+        run.brutalityTier=me.brutalityTier;
+        run.tacticTier=me.tacticTier;
+        run.survivalTier=me.survivalTier;
         if(dc.ui.HUD.Class.ME!=null)
         {
             bool animate=false;
@@ -321,7 +558,7 @@ public partial class ModEntry
             me.brutalityTier,me.tacticTier,me.survivalTier,bag.countItemKind("BrutalityUp".AsHaxeString()),
             bag.countItemKind("TacticUp".AsHaxeString()),bag.countItemKind("SurvivalUp".AsHaxeString()));
 #endif
-        return me.brutalityTier>=wanted.Brutality && me.tacticTier>=wanted.Tactics && me.survivalTier>=wanted.Survival;
+        return ScrollTiers(bag)==wanted;
     }
 
     private static bool SamePersonalGear(PersonalRun a,PersonalRun b) =>
@@ -338,22 +575,23 @@ public partial class ModEntry
         return backups.OrderBy(b=>b.Exists?b.LastWriteTimeUtc:DateTime.MinValue).First().FullName;
     }
 
-    private static string PersonalWire(PersonalRun? p) =>
-        p==null?"-":Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(p));
+    private PersonalChannel PersonalMessages(NetNode n)=>new(personalRoomWorld,personalRoomSeed,actorEpoch,n.IsHost);
     private long NextPersonalSerial()=>personalSerial=System.Math.Max(personalSerial+1,DateTime.UtcNow.Ticks);
     private void SendPersonalParts(NetNode n,int peer,string verb,long serial,string encoded)
     {
-        int count=(encoded.Length+PersonalAssembly.Size-1)/PersonalAssembly.Size;
+        var channel=PersonalMessages(n);
+        int count=PersonalChannel.PageCount(encoded);
         if(count is <1 or >PersonalAssembly.Limit)
         {
             Logger.Warning("[RoomSave] Invalid personal snapshot size for {Verb}: {Size}",verb,encoded.Length);
             return;
         }
+#if TOGETHER_QA
+        if(verb=="actorState")ProfileUpload(serial,count);
+#endif
         for(int i=0;i<count;i++)
         {
-            int off=i*PersonalAssembly.Size;
-            var line=$"{verb}|{personalRoomWorld}|{personalRoomSeed}|{serial}|{i}|{count}|{actorEpoch}|"+
-                encoded.Substring(off,System.Math.Min(encoded.Length-off,PersonalAssembly.Size));
+            var line=channel.Slice(verb,serial,i,count,encoded);
             if(n.IsHost) n.SendTogetherTo(peer,line);
             else n.SendTogether(line);
         }
@@ -363,7 +601,7 @@ public partial class ModEntry
     private int personalRestoreFailedSeed;
     private void TickRoomPersonal(NetNode n,bool force=false)
     {
-        if(n.IsHost || !SyncPersonalRoom(n) || (TradeFreezesWorld && !force) || IsRemoteKingTransitionActive ||
+        if(n.IsHost || !SyncPersonalRoom(n) || (TradeSealed && !force) || IsRemoteKingTransitionActive ||
            me?._level?.game is not {curCine:null} || following!=0) return;
         long now=Environment.TickCount64;
         if(!personalRestored)
@@ -375,11 +613,13 @@ public partial class ModEntry
                 pendingPersonalRestore=null;
                 try
                 {
-                    var saved=received.Body=="-"?null:JsonSerializer.Deserialize<PersonalRun>(Convert.FromBase64String(received.Body));
+                    var saved=PersonalProfile.DecodeActor(received.Body,out var session);
                     if(received.Body!="-" && !ValidPersonalRun(saved))throw new InvalidDataException("personal profile invalid");
+                    if(!RestoreJoiningActor(saved,out bool added))throw new InvalidDataException("native equipment arrangement rejected");
+                    RestorePersonalClock(saved);
+                    if(session!=null)ResumeGuestSession(session);
                     personalResumePoint=saved?.ReturnPoint?.ValidFor(personalRoomSeed)==true?saved.ReturnPoint:null;
                     personalSafePoint=personalResumePoint;
-                    if(!RestoreJoiningActor(saved,out bool added))throw new InvalidDataException("native equipment arrangement rejected");
                     actorEpoch=received.Epoch;
                     personalRestored=true;
                     lastPersonalSent=received.Body=="-"?"":received.Body;
@@ -401,7 +641,7 @@ public partial class ModEntry
                 return;
             }
             if(personalRestoreFailedSeed==personalRoomSeed)return;
-            if(now>=personalNextHello && LobbySession.GetRoomPersonalKey(personalRoomWorld) is {} token)
+            if(now>=personalNextHello && LobbySession.GetGuestRoomKey(personalRoomWorld) is {} token)
             {
                 personalNextHello=now+650;
                 n.SendTogether($"actorHello|{personalRoomWorld}|{personalRoomSeed}|{token}");
@@ -412,8 +652,8 @@ public partial class ModEntry
             // Never publish the temporary inventory of a map load, an automatic
             // entrance, or a recomposed actor that has not passed the world gate.
             if(IsJoinPlacementPending(n) || !MayMergeNativeWorld(n) || me?._level is not {destroyed:false} active ||
-               active.game?.curLevel!=active || passageFrames>0 || ResumingLevel ||
-               !TravelReady && !DownedWorldReady && !force)return;
+               !SameNativeProxy(active.game?.curLevel,active) || passageFrames>0 || ResumingLevel ||
+               !TravelReady && !DownedWorldReady && !force && personalTierDialogs.Count==0)return;
             personalNextSend=now+240;
             if(CapturePersonalRun() is not {} current || !ValidPersonalRun(current)) return;
             var confirmedTiers=PersonalTierSnapshot.MostProgress(personalTierFloor,current.Tiers);
@@ -430,7 +670,8 @@ public partial class ModEntry
                 if(TravelReady && !UsingCollector && grid.IsValid && grid.Run==personalRoomSeed && TryGetSafeJoinCell(active,out var at))
                     personalSafePoint=new(grid,at.X,at.Y);
             }
-            var encoded=PersonalWire(current with {ReturnPoint=personalSafePoint});
+            var live=new GuestSessionState(me.life,me.maxLife,confirmedDamage,rescues,gifts);
+            var encoded=PersonalProfile.Encode(current with {ReturnPoint=personalSafePoint,Session=live.Valid?live:null});
             if(encoded!=lastPersonalSent)
             {
                 lastPersonalSent=encoded;
@@ -440,29 +681,75 @@ public partial class ModEntry
         }
     }
 
+    private bool CommitGuestProfile(int sender,int seed,long serial,string token,PersonalRun? previous,PersonalRun update)
+    {
+        bool gearChanged=previous!=null && (!SamePersonalGear(previous,update) ||
+            !PersonalTalisman.Same(previous.Talisman,update.Talisman));
+        // Health and counters can change on every hit. Keep those changes
+        // in memory without replacing the room file or rotating gear.
+        if(previous!=null && !gearChanged &&
+           previous==(update with {Gear=previous.Gear,Talisman=previous.Talisman}))return true;
+        var next=new Dictionary<string,PersonalRun>(personalProfiles,StringComparer.Ordinal){[token]=update};
+        // Atomic per selected HOST slot only. Neither account's local guest files are used.
+        string dst=PersonalRoomPath(), tmp=dst+"."+Environment.ProcessId+".tmp";
+        Directory.CreateDirectory(Path.GetDirectoryName(dst)!);
+        File.WriteAllBytes(tmp,EncodeRoom(next));
+#if TOGETHER_QA
+        using var heldProfile=HoldProfile(sender,serial,dst,tmp,update);
+#endif
+        if(File.Exists(dst))File.Replace(tmp,dst,gearChanged?PreviousEquipmentPath(dst,token):null);
+        else File.Move(tmp,dst);
+#if TOGETHER_QA
+        if(heldProfile!=null){profileHeld=false;QaFail("replacement ignored read handle");return false;}
+#endif
+        if(gearChanged || previous==null)
+            Logger.Information("[Together][RoomSave] Gear committed peer={Peer} seed={Seed} items={Items} previousSaved={Backup}",
+                sender,seed,string.Join(",",update.Gear.Select(g=>$"{g.Id}:{g.Level}@{g.Slot}")),gearChanged);
+        personalProfiles=next;
+        return true;
+    }
+
+    private void ResumeGuestSession(GuestSessionState session)
+    {
+        int hp=session.LifeAt(me.maxLife);
+        if(hp<=0)throw new InvalidDataException("invalid recovered guest health");
+        // The temporary full-health hero still owns a rally ceiling. Drop
+        // it with the HP in one native update, or a hit can undo the restore.
+        me.setLifeAndRally(hp,hp);
+        confirmedDamage=session.Damage;
+        rescues=session.Rescues;
+        gifts=session.Gifts;
+        nextTeamSend=nextTeamUpdate=0;
+    }
+
     private bool ReceiveRoomPersonal(NetNode n,int sender,string[] p)
     {
         if(p[0] is not ("actorHello" or "actorState" or "actorLoad" or "actorSaved" or "actorTrade")) return false;
-        if(p.Length<4 || !SyncPersonalRoom(n) || p[1]!=personalRoomWorld ||
-           !int.TryParse(p[2],out int seed) || seed!=personalRoomSeed) return true;
+        if(p.Length<4 || !SyncPersonalRoom(n))return true;
+        var channel=PersonalMessages(n);
+        int seed=channel.Seed;
         try
         {
-            if(p[0]=="actorHello" && n.IsHost && sender is >=2 and <=4 && p.Length==4 && IsPersonalKey(p[3]))
+            if(channel.Hello(p,sender))
             {
-                var token=p[3];
+                if(LobbySession.GetRoomPersonalKey(personalRoomWorld) is not {} hostKey)return true;
+                var token=RoomIdentity.Guest(p[3],hostKey);
                 long lease=n.CombatPlayerLease(sender);
-                if(lease<=0 || personalPeers.Any(kv=>kv.Key!=sender && kv.Value.Key==token &&
-                    kv.Value.Lease==n.CombatPlayerLease(kv.Key)))return true;
+                if(!PersonalChannel.MayBind(sender,lease,token,personalPeers,n.CombatPlayerLease))return true;
                 if(personalPeers.GetValueOrDefault(sender)!=(lease,token))
                 {
+                    if(token!=p[3])Logger.Information("[Relay] Assigned a separate local guest profile to peer {Peer}",sender);
                     personalUploads.Remove(sender);
                     personalCommittedSerial.Remove(sender);
                 }
                 personalPeers[sender]=(lease,token);
-                SendPersonalParts(n,sender,"actorLoad",NextPersonalSerial(),PersonalWire(personalProfiles.GetValueOrDefault(token)));
+                var stored=personalProfiles.GetValueOrDefault(token);
+                if(stored!=null && guestSessions.TryGetValue(token,out var live))stored=stored with {Session=live};
+                if(stored!=null && guestClocks.TryGetValue(token,out double seconds))stored=stored with {ResumeSeconds=seconds,ResumeCooldowns=guestCooldowns.GetValueOrDefault(token)};
+                SendPersonalParts(n,sender,"actorLoad",NextPersonalSerial(),PersonalProfile.Encode(stored));
+                SendArenaReturn(n,sender,lease,token);
             }
-            else if(p[0]=="actorSaved" && !n.IsHost && sender==1 && p.Length==5 && p[4] is ("0" or "1") &&
-                long.TryParse(p[3],out long ack) && pendingPersonalSave is {} sent && sent.Serial==ack)
+            else if(pendingPersonalSave is {} sent && channel.Acknowledges(p,sender,sent.Serial))
             {
                 pendingPersonalSave=null;
                 if(p[4]=="0")
@@ -471,41 +758,42 @@ public partial class ModEntry
                     personalNextPointAt=Environment.TickCount64+1000;
                 }
             }
-            else if(p.Length==8 && long.TryParse(p[3],out long serial) &&
-                int.TryParse(p[4],out int num) && int.TryParse(p[5],out int count) && long.TryParse(p[6],out long epoch) && epoch>0)
+            else if(channel.Read(p,sender,out var part))
             {
-                if(p[0]=="actorLoad" && !n.IsHost && sender==1 && !personalRestored &&
-                    personalDownload.Read(epoch,serial,num,count,p[7],out string restore))
+                long serial=part.Serial,epoch=part.Epoch;
+                if(p[0]=="actorLoad" && !personalRestored && part.Append(personalDownload,out string restore))
                 {
                     if(personalRestoreFailedSeed!=seed && pendingPersonalRestore is null)
                         pendingPersonalRestore=(seed,epoch,restore);
                 }
-                else if(p[0]=="actorTrade" && !n.IsHost && sender==1 && epoch==actorEpoch && personalRestored &&
-                    serial>lastTradeWireSerial && tradeDownload.Read(epoch,serial,num,count,p[7],out var tradeWire))
+                else if(p[0]=="actorTrade" && personalRestored &&
+                    serial>lastTradeWireSerial && part.Append(tradeDownload,out var tradeWire))
                 {
                     if(JsonSerializer.Deserialize<PersonalRun>(Convert.FromBase64String(tradeWire)) is {} incoming &&
-                       ValidPersonalRun(incoming) && incoming.TradeMark is {} mark && mark!=localTradeMark &&
-                       mark==tradeSealId)
+                       MatchesApprovedTrade(incoming))
                     {
                         lastTradeWireSerial=serial;
                         incomingTradeRecovery=incoming;
                         tradeLocalSealUntil=Environment.TickCount64+30000;
                     }
                 }
-                else if(p[0]=="actorState" && n.IsHost && epoch==actorEpoch && sender is >=2 and <=4 &&
+                else if(p[0]=="actorState" &&
                     personalPeers.TryGetValue(sender,out var peer) && peer.Lease==n.CombatPlayerLease(sender))
                 {
                     var token=peer.Key;
                     var committed=personalCommittedSerial.GetValueOrDefault(sender);
                     if(serial<=committed.Serial)
                     {
-                        if(num==0) n.SendTogetherTo(sender,$"actorSaved|{personalRoomWorld}|{seed}|{serial}|{(committed.PositionAccepted?1:0)}");
+#if TOGETHER_QA
+                        if(part.Index==0)ProfileResend(serial,committed.Serial);
+#endif
+                        if(part.Index==0) n.SendTogetherTo(sender,$"actorSaved|{personalRoomWorld}|{seed}|{serial}|{(committed.PositionAccepted?1:0)}");
                         return true;
                     }
                     if(!personalUploads.TryGetValue(sender,out var partial)) personalUploads[sender]=partial=new();
-                    if(!partial.Read(epoch,serial,num,count,p[7],out string wire) ||
-                       JsonSerializer.Deserialize<PersonalRun>(Convert.FromBase64String(wire)) is not {} update ||
-                       !ValidPersonalRun(update) || (!personalProfiles.ContainsKey(token) && personalProfiles.Count>=64)) return true;
+                    if(!part.Append(partial,out string wire) ||
+                       PersonalProfile.DecodeActor(wire,out var session) is not {} update ||
+                       update.ResumeSeconds!=null || update.Tiers is {FromInventory:false} || (!personalProfiles.ContainsKey(token) && personalProfiles.Count>=64)) return true;
                     // Commit memory and acknowledgement only after the write
                     // succeeds; a failed save must not poison a rejoin response.
                     personalProfiles.TryGetValue(token,out var previous);
@@ -516,32 +804,34 @@ public partial class ModEntry
                     }
                     // The new attempt is fenced with its own epoch. Within an active
                     // attempt don't let a transient empty native inventory wipe a real one.
-                    if(previous is {Gear.Length:>0} && update.Gear.Length==0)
-                        update=update with {Gear=previous.Gear};
-                    update=update with {Tiers=PersonalTierSnapshot.MostProgress(previous?.Tiers,update.Tiers)};
                     var pointAccepted=update.ReturnPoint==null || update.ReturnPoint==previous?.ReturnPoint ||
                         update.ReturnPoint.ValidFor(seed) && worldPeerWitnesses.TryGetValue(sender,out var peerWorld) &&
                         peerWorld.World.SameGrid(update.ReturnPoint.World) && peerWorld.Ready &&
                         TeammateTravelPolicy.PositionFresh(Environment.TickCount64-peerWorld.At);
-                    if(update.ReturnPoint==null || !pointAccepted)update=update with {ReturnPoint=previous?.ReturnPoint};
-                    var next=new Dictionary<string,PersonalRun>(personalProfiles,StringComparer.Ordinal){[token]=update};
-                    // Atomic per selected HOST slot only. Neither account's local guest files are used.
-                    string dst=PersonalRoomPath(), tmp=dst+"."+Environment.ProcessId+".tmp";
-                    Directory.CreateDirectory(Path.GetDirectoryName(dst)!);
-                    File.WriteAllBytes(tmp,JsonSerializer.SerializeToUtf8Bytes(new PersonalRoomFile(2,personalRoomWorld,seed,next,personalNativeAttempt,worldPickups.Capture(),hostTradeRecovery)));
-                    bool gearChanged=previous!=null && !SamePersonalGear(previous,update);
-                    if(File.Exists(dst))File.Replace(tmp,dst,gearChanged?PreviousEquipmentPath(dst,token):null);
-                    else File.Move(tmp,dst);
-                    if(gearChanged || previous==null)
-                        Logger.Information("[Together][RoomSave] Gear committed peer={Peer} seed={Seed} items={Items} previousSaved={Backup}",
-                            sender,seed,string.Join(",",update.Gear.Select(g=>$"{g.Id}:{g.Level}@{g.Slot}")),gearChanged);
-                    personalProfiles=next;
+                    update=PersonalProfile.Merge(previous,update,pointAccepted);
+                    // Commit the live snapshot only after any required file replacement.
+                    if(!CommitGuestProfile(sender,seed,serial,token,previous,update))return true;
+                    if(session!=null)guestSessions[token]=session;
+                    else guestSessions.Remove(token);
                     personalCommittedSerial[sender]=(serial,pointAccepted);
+#if TOGETHER_QA
+                    if(OmitProfileAck(n,sender,serial))return true;
+#endif
                     n.SendTogetherTo(sender,$"actorSaved|{personalRoomWorld}|{seed}|{serial}|{(pointAccepted?1:0)}");
                     Logger.Debug("[Together][RoomSave] Saved personal room state peer={Peer} seed={Seed} gear={Count}",sender,seed,update.Gear.Length);
                 }
             }
+#if TOGETHER_QA
+            if(p[0]=="actorSaved")ProfileReceipt(sender,p);
+#endif
         }
+#if TOGETHER_QA
+        catch(IOException e) when(profileHeld && profileWrites==1 && sender==2 &&
+                                  e.HResult==unchecked((int)0x80070020))
+        {
+            ProfileDenied(e);
+        }
+#endif
         catch(Exception e) {Logger.Warning(e,"[Together][RoomSave] Personal record not accepted");}
         return true;
     }
@@ -553,6 +843,21 @@ internal static partial class LobbySession
     {
         if(string.IsNullOrWhiteSpace(_playerId)) return null;
         // Room-specific pseudonym: the installation identity is never sent or saved by the host.
-        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(world+"|"+_playerId)))[..40];
+        return RoomIdentity.Local(world,_playerId);
+    }
+
+    private static readonly LocalGuestSeat guestSeat=new();
+
+    internal static string? GetGuestRoomKey(string world)
+    {
+        var key=GetRoomPersonalKey(world);
+        if(key is null)return null;
+        try {return guestSeat.Acquire(key);}
+        catch(Exception ex) when(ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
+        {
+            // The host will still isolate one same-install client. Never invent
+            // a changing identity or let two clients share a live session.
+            return key;
+        }
     }
 }

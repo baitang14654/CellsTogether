@@ -1,4 +1,5 @@
 using System.Net.Sockets;
+using DeadCellsMultiplayerMod;
 using Steamworks;
 using DeadCellsMultiplayerMod.Network;
 
@@ -12,90 +13,10 @@ public sealed partial class NetNode
         _client = null;
     }
 
-    private static bool IsRealtimeSteamLine(string line)
-    {
-        if (string.IsNullOrWhiteSpace(line))
-            return false;
-
-        var trimmed = line.TrimStart();
-        if (trimmed.Length == 0)
-            return false;
-
-        if (IsPositionLine(trimmed))
-            return true;
-
-        return trimmed.StartsWith("ANIM|", StringComparison.OrdinalIgnoreCase) ||
-               trimmed.StartsWith("HEADANIM|", StringComparison.OrdinalIgnoreCase) ||
-               trimmed.StartsWith("HP|", StringComparison.OrdinalIgnoreCase) ||
-               trimmed.StartsWith("MOBSTATE|", StringComparison.OrdinalIgnoreCase) ||
-               trimmed.StartsWith("MOBSTATE2|", StringComparison.OrdinalIgnoreCase) ||
-               trimmed.StartsWith("MOBMOVE|", StringComparison.OrdinalIgnoreCase) ||
-               trimmed.StartsWith("MOBDRAW|", StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static bool IsDroppableTcpRealtimeLine(string line)
-    {
-        if (string.IsNullOrWhiteSpace(line))
-            return false;
-
-        var trimmed = line.TrimStart();
-        if (trimmed.Length == 0)
-            return false;
-
-        if (IsPositionLine(trimmed))
-            return true;
-
-        // A keep-alive whose predecessor is still in flight carries no information: the write that
-        // is already queued proves the same thing. Queuing another behind a wedged socket would
-        // just accumulate tasks on the send semaphore.
-        if (trimmed.StartsWith("PING", StringComparison.OrdinalIgnoreCase))
-            return true;
-
-        // Only packets that are superseded by a newer frame may be dropped when TCP is
-        // congested. Full MOBSTATE bootstrap/resync chunks, HP, hits, deaths and control
-        // messages must remain reliable and ordered.
-        return trimmed.StartsWith("ANIM|", StringComparison.OrdinalIgnoreCase) ||
-               trimmed.StartsWith("HEADANIM|", StringComparison.OrdinalIgnoreCase) ||
-               trimmed.StartsWith("MOBMOVE|", StringComparison.OrdinalIgnoreCase) ||
-               trimmed.StartsWith("MOBDRAW|", StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static bool IsPositionLine(string line)
-    {
-        if (string.IsNullOrWhiteSpace(line))
-            return false;
-
-        var separatorIndex = line.IndexOf('|');
-        if (separatorIndex <= 0)
-            return false;
-
-        for (var i = 0; i < separatorIndex; i++)
-        {
-            if (!char.IsDigit(line[i]))
-                return false;
-        }
-
-        return true;
-    }
-
-    private static EP2PSend ResolveSteamSendType(string line)
-    {
-        // Full mob tables are split into multiple chunks and form the authoritative bootstrap for
-        // a level. Sending those chunks unreliably can leave the client permanently missing a
-        // subset of enemies even though ordinary movement packets continue to arrive.
-        if (line.StartsWith("MOBEVENT|", StringComparison.OrdinalIgnoreCase) ||
-            line.StartsWith("MOBSTATE|", StringComparison.OrdinalIgnoreCase) ||
-            line.StartsWith("MOBSTATE2|", StringComparison.OrdinalIgnoreCase) ||
-            line.StartsWith("MOBREG|", StringComparison.OrdinalIgnoreCase) ||
-            line.StartsWith("MOBDIE|", StringComparison.OrdinalIgnoreCase))
-        {
-            return EP2PSend.k_EP2PSendReliable;
-        }
-
-        return IsRealtimeSteamLine(line)
-            ? EP2PSend.k_EP2PSendUnreliable
-            : EP2PSend.k_EP2PSendReliable;
-    }
+    private static bool IsRealtimeSteamLine(string line) => DeliveryPolicy.IsRealtimeSteamLine(line);
+    private static bool IsDroppableTcpRealtimeLine(string line) => DeliveryPolicy.IsDroppableTcpRealtimeLine(line);
+    private static EP2PSend ResolveSteamSendType(string line) => DeliveryPolicy.SteamUnreliable(line)
+        ? EP2PSend.k_EP2PSendUnreliable : EP2PSend.k_EP2PSendReliable;
 
     private int GetSteamOutgoingChannel()
     {
@@ -155,7 +76,26 @@ public sealed partial class NetNode
         if (!transport.HasConnection)
             return Task.CompletedTask;
 
-        if(transport.Role==NetRole.Client && SkipGridSnapshot(separateMobGrids,1,line))return Task.CompletedTask;
+        // In a free-route arena the host can join a guest's live simulation.
+        // Keep room commands on their normal path. Only scoped combat frames
+        // use the authenticated guest seat, including the host's hit intents.
+        if(transport.Role==NetRole.Host && localSeat is {HostedArena:true} arena && CombatWire.Scoped(line))
+        {
+            if(WrapCombat(arena,line) is {} packet)
+                for(int peer=2;peer<=4;peer++)
+                    if(CombatWire.Allows(arena,1,peer,line.AsSpan().TrimEnd()))SendCombatTo(peer,packet,arena);
+            return Task.CompletedTask;
+        }
+        if(transport.Role==NetRole.Client)
+        {
+            if(localSeat is {} seat && (seat.Delegated && CombatWire.Scoped(line) || seat.MotionOwner>0 && CombatWire.Motion(line)))
+            {
+                var packet=WrapCombat(seat,line);
+                if(packet==null)return Task.CompletedTask;
+                line=packet;
+            }
+            else if(SkipGridSnapshot(separateMobGrids,1,line))return Task.CompletedTask;
+        }
         if (IsDroppableTcpRealtimeLine(line) && !_realtimePacketBudget.TryConsume(line.Length))
         {
             NetTrafficDiagnostics.RecordBudgetDrop();
@@ -182,7 +122,7 @@ public sealed partial class NetNode
             {
                 steamSnapshot = new List<SteamClientConnection>(_steamClients.Count);
                 foreach (var c in _steamClients.Values)
-                    if(!SkipGridSnapshot(separateMobGrids,c.AssignedId,line))steamSnapshot.Add(c);
+                    if(!SkipRoomCombat(c.AssignedId,line))steamSnapshot.Add(c);
             }
             if (steamSnapshot.Count == 0) return;
             var sendType = ResolveSteamSendType(line);
@@ -197,7 +137,8 @@ public sealed partial class NetNode
             NetTrafficDiagnostics.RecordSent(bytes.Length);
             foreach (var client in steamSnapshot)
             {
-                _steamBridge.TrySend(client.SteamId.m_SteamID, sendType, channel, bytes, out _);
+                if (!client.Closing)
+                    _steamBridge?.TrySend(client.SteamId.m_SteamID, sendType, channel, bytes, out _);
             }
             return;
         }
@@ -207,7 +148,7 @@ public sealed partial class NetNode
         {
             snapshot = new List<ClientConnection>(_clients.Count);
             foreach (var c in _clients.Values)
-                if(!SkipGridSnapshot(separateMobGrids,c.AssignedId,line))snapshot.Add(c);
+                if(!SkipRoomCombat(c.AssignedId,line))snapshot.Add(c);
         }
         if (snapshot.Count == 0) return;
         var tasks = new Task[snapshot.Count];
@@ -250,9 +191,9 @@ public sealed partial class NetNode
         }
     }
 
-    private async Task SendLineToStreamSafe(NetworkStream? stream, SemaphoreSlim? sendLock, string line)
+    private async Task SendLineToStreamSafe(NetworkStream? stream, SemaphoreSlim? sendLock, string line, ClientConnection? peer = null)
     {
-        if (stream == null || sendLock == null || _disposed || string.IsNullOrEmpty(line))
+        if (stream == null || sendLock == null || _disposed || peer?.Lifetime.IsCancellationRequested == true || string.IsNullOrEmpty(line))
             return;
 
         var encoded = ProtocolWire.Encode(line, MaxProtocolLineChars);
@@ -265,17 +206,22 @@ public sealed partial class NetNode
         NetTrafficDiagnostics.RecordSent(bytes.Length);
 
         var realtime = IsDroppableTcpRealtimeLine(line);
-        var token = _cts?.Token ?? CancellationToken.None;
+        CancellationToken token = default;
         var locked = false;
         try
         {
+            token = peer?.Lifetime ?? _cts?.Token ?? CancellationToken.None;
             // Position and visual animation packets become obsolete immediately. If a previous TCP
             // write is still in flight, drop only those stale visual packets instead of creating an
             // unbounded chain of Tasks waiting on the send semaphore. Full mob snapshots, HP,
             // control, death and hit lines remain reliable and ordered.
             if (realtime)
             {
-                locked = await sendLock.WaitAsync(0).ConfigureAwait(false);
+                // A hit has no later frame that can replace it. Allow a
+                // short asynchronous wait for the current write, bounded
+                // independently of the socket timeout and the audio TTL.
+                int wait = line.StartsWith("CT1|sfx|",StringComparison.Ordinal) ? 40 : 0;
+                locked = await sendLock.WaitAsync(wait, token).ConfigureAwait(false);
                 if (!locked)
                     return;
             }
@@ -288,10 +234,13 @@ public sealed partial class NetNode
             await stream.WriteAsync(bytes.AsMemory(0, bytes.Length), token).ConfigureAwait(false);
             await stream.FlushAsync(token).ConfigureAwait(false);
         }
-        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception) when (token.IsCancellationRequested || _disposed) { }
         catch (ObjectDisposedException) { }
         catch (Exception ex)
         {
+            // Stop this socket's backlog on the first broken write. The
+            // receive loop still performs the single authoritative removal.
+            if (ex is System.IO.IOException or SocketException) peer?.Dispose();
             NetTrafficDiagnostics.RecordSendError();
             _log.Warning("[NetNode] send error: {msg}", ex.Message);
         }
@@ -306,7 +255,8 @@ public sealed partial class NetNode
 
     private Task SendLineToSteamClientSafe(SteamClientConnection client, string line, EP2PSend? sendType = null)
     {
-        if (_steamBridge == null)
+        var bridge = _steamBridge;
+        if (client.Closing || bridge == null)
             return Task.CompletedTask;
         var encoded = ProtocolWire.Encode(line, MaxProtocolLineChars);
         if (!encoded.Success)
@@ -317,7 +267,8 @@ public sealed partial class NetNode
         var bytes = encoded.Bytes;
         NetTrafficDiagnostics.RecordSent(bytes.Length);
         var st = sendType ?? ResolveSteamSendType(line);
-        if (!_steamBridge.TrySend(client.SteamId.m_SteamID, st, SteamP2PChannelHostToClient, bytes, out var err))
+        if (client.Closing) return Task.CompletedTask;
+        if (!bridge.TrySend(client.SteamId.m_SteamID, st, SteamP2PChannelHostToClient, bytes, out var err))
             _log.Warning("[NetNode] Steam send failed to {SteamId}: {Error}", client.SteamId.m_SteamID, err);
         return Task.CompletedTask;
     }

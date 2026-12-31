@@ -10,19 +10,40 @@ namespace DeadCellsMultiplayerMod;
 
 public partial class ModEntry
 {
-    private string? transitionItemId;
+    private string[] transitionWeapons = [];
 
-    // A client can have a different local item catalogue. At mandatory loot creation
-    // boundaries only, use a fresh instance of a valid item from this level's pool.
-    // Never reuse an equipped object or advance the shared loot RNG for this repair.
-    private InventItem? CheckGeneratedItem(InventItem? item,string step)
+    private static IEnumerable<string> FallbackWeapons(LootGen source)
+    {
+        var pool = source.weaponPool?.all;
+        if (pool == null) yield break;
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        for (int i=0; i<pool.length; i++)
+            if (pool.getDyn(i) is InventItem candidate && Kind(candidate) is { Length: >0 } id && seen.Add(id))
+                yield return id;
+    }
+
+    // A sublevel can initialize its own pool before the previous level finishes.
+    // Use the calling generator when available. Only drop initialization lacks it.
+    // Never hand out the pool object or draw another value from the shared loot RNG.
+    private InventItem? CheckGeneratedItem(InventItem? item,string step,LootGen? source=null)
     {
         if (_net is not {IsAlive:true, IsHost:false} || item != null) return item;
-        Logger.Warning("[Together] Missing item before {Step}, fallback available={Available}",
-            step,transitionItemId != null);
-        if (transitionItemId == null) return item;
-        var fresh = InventItem.Class.fromItem(transitionItemId.AsHaxeString(),null);
-        return fresh?._itemData != null ? fresh : item;
+        Logger.Warning("[Together] Missing item before {Step}, checking the local pool",step);
+        foreach (string id in source == null ? transitionWeapons : FallbackWeapons(source))
+        {
+            try
+            {
+                var fresh = InventItem.Class.fromItem(id.AsHaxeString(),null);
+                if (fresh != null && string.Equals(Kind(fresh),id,StringComparison.Ordinal)) return fresh;
+            }
+            catch (Exception ex)
+            {
+                // #552 can reject a catalog entry before creating an item.
+                Logger.Warning(ex,"[Together] Cannot build local weapon {Kind} before {Step}",id,step);
+            }
+        }
+        Logger.Warning("[Together] No usable local equipment before {Step}",step);
+        return null;
     }
 
     private void InstallLootChecks()
@@ -30,13 +51,10 @@ public partial class ModEntry
         Hook_LootGen.initPools += (orig,gen) =>
         {
             if (_net is not {IsAlive:true, IsHost:false}) { orig(gen); return; }
-            transitionItemId = null;
+            transitionWeapons = [];
             orig(gen);
+            transitionWeapons = FallbackWeapons(gen).ToArray();
             var pool = gen.weaponPool?.all;
-            if (pool != null)
-                for (int i = 0; i < pool.length; i++)
-                    if (pool.getDyn(i) is InventItem candidate && Kind(candidate) is { Length: >0 } id)
-                    { transitionItemId = id; break; }
             Logger.Information("[Together] Client loot pools ready, equipment={Count}, active={Active}",
                 pool?.length ?? 0,gen.activePool?.all?.length ?? 0);
         };
@@ -47,10 +65,10 @@ public partial class ModEntry
                 Logger.Information("[Together] Client loot generation finished");
         };
         Hook_LootGen.finalizeItem += (orig,gen,item,tier,flag,room,tags) =>
-            orig(gen,CheckGeneratedItem(item,"loot finalization")!,tier,flag,room,tags);
+            orig(gen,CheckGeneratedItem(item,"loot finalization",gen)!,tier,flag,room,tags);
         Hook_LootGen.addFreeItemAt += (orig,gen,room,x,y,item,flag) =>
         {
-            var checkedItem = CheckGeneratedItem(item,"room placement");
+            var checkedItem = CheckGeneratedItem(item,"room placement",gen);
             if (checkedItem != null || _net is not {IsAlive:true, IsHost:false})
                 orig(gen,room,x,y,checkedItem!,flag);
         };
@@ -119,7 +137,7 @@ public partial class ModEntry
                             itemId))
                     {
                         var copy = item.clone(true,null!);
-                        if (copy != null && copy.affixes != item.affixes)
+                        if (copy != null && !SameNativeProxy(item,copy) && copy.affixes != item.affixes)
                         {
                             var seed = TogetherRules.PersonalSeed(item.permanentId,client.id);
                             var gen = new dc.level.ItemGen(seed,false);

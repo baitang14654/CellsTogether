@@ -10,10 +10,6 @@ public static class GameConstants
     public const int FullscreenDisplayMode = 1;
     public const int BorderlessDisplayMode = 2;
 
-    // Nickname scaling
-    public const double NicknameScaleWindowed = 0.8;
-    public const double NicknameScaleFullscreen = 0.5;
-
     // Default skins
     public const string DefaultBodySkin = "PrisonerDefault";
     public const string DefaultHeadSkin = "BaseFlame";
@@ -40,11 +36,6 @@ public static class GameConstants
     public const double GhostHeadRecreateRetrySeconds = 0.25;
 
     // Boss cinematics
-    public const double BossCineSendCooldownSeconds = 2.0;
-    public const double BossCineApplyPendingTtlSeconds = 20.0;
-    public const double BossCineEchoSuppressSeconds = 12.0;
-    public const double BossHeroTeleportYOffsetPx = 20.0;
-    public const double BossHeroTeleportEchoSuppressSeconds = 1.5;
 
     // Dive attack
     public const double RemoteDiveReplayMinSeconds = 0.08;

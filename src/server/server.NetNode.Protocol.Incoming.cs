@@ -22,7 +22,6 @@ public sealed partial class NetNode
     private const int PendingAttackLimit = 1024;
     private const int PendingControlStateLimit = 256;
     private const int PendingInteractionLimit = 512;
-    private const int PendingBossCineLimit = 64;
     private const int MaxProtocolLineChars = 1_100_000;
     private const int MaxIdentityFieldChars = 128;
 
@@ -37,7 +36,7 @@ public sealed partial class NetNode
             // Movement is disposable presentation traffic. If the consumer is stalled, keeping a
             // complete history is actively harmful: the game thread would spend time applying
             // positions that are already obsolete. Start a fresh latest-only window at the bound.
-            _pendingMobMoves.Upsert((move.Generation, move.Index), move);
+            _pendingMobMoves.Upsert((move.Generation, move.Index), move, MobMoveSnapshot.Merge);
         }
     }
 
@@ -59,6 +58,18 @@ public sealed partial class NetNode
     /// lines is safe: a snapshot for a level the peer has not built yet is rejected by the
     /// existing generation fence and re-sent by the host's periodic authoritative resync.
     /// </remarks>
+    private static bool TryReadRestart(string line,out int seed,out long floor)
+    {
+        seed=0;
+        floor=0;
+        if(!line.StartsWith("RESTART|",StringComparison.Ordinal))return false;
+        var payload=line.AsSpan("RESTART|".Length);
+        int cut=payload.IndexOf('|');
+        return cut>0 &&
+            int.TryParse(payload[..cut],NumberStyles.Integer,CultureInfo.InvariantCulture,out seed) && seed>0 &&
+            long.TryParse(payload[(cut+1)..],NumberStyles.Integer,CultureInfo.InvariantCulture,out floor) && floor>0;
+    }
+
     private bool TryHandleFastPathLine(string line, int? senderId)
     {
         if (IsSupersededNetworkSession())
@@ -66,6 +77,9 @@ public sealed partial class NetNode
         if (string.IsNullOrEmpty(line))
             return false;
 
+        if (PendingRescue is {} rescue && line.StartsWith("CT1|aid|1|", StringComparison.Ordinal))
+            rescue.Observe(senderId ?? 0, line, Environment.TickCount64);
+        if (TryHandleCombatRoute(line,senderId))return true;
         if (TryHandleMobTrafficFastPath(line, senderId))
             return true;
 
@@ -75,6 +89,15 @@ public sealed partial class NetNode
         if (_role != NetRole.Client)
             return false;
 
+        // LSEED/LGRAPH/WRECIPE are read immediately on this stream. Reset
+        // their previous generation here so the main-thread RESTART handler
+        // cannot discard the new packets that have already followed it.
+        // Returning false still orders gameplay and UI work on the game thread.
+        if(TryReadRestart(line,out int seed,out long floor))
+        {
+            PrepareRestart(seed,floor);
+            return false;
+        }
         return TryHandleClientFastPathLine(line);
     }
 
@@ -102,6 +125,17 @@ public sealed partial class NetNode
         }
     }
 
+    private void ReceiveMobDeath(string line, int? senderId, bool forceSenderId, CombatSeat? seat=null)
+    {
+        if (!TryParseMobDiePayload(line["MOBDIE|".Length..], senderId, forceSenderId, out var die, seat))
+            return;
+        lock (_sync)
+        {
+            _pendingMobDies.AddBounded(die);
+            _hasRemote = true;
+        }
+    }
+
     /// <summary>
     /// Shared handling for every MOB* protocol line. Pure parse plus a bounded enqueue; safe to run
     /// on either the network thread or the game thread.
@@ -109,6 +143,7 @@ public sealed partial class NetNode
     private bool TryHandleMobTrafficLineCore(string line, int? senderId, bool forceSenderId, out string? forwardLine)
     {
         forwardLine = null;
+        bool combatHost=DrivesCombat;
 
         if (line.StartsWith("MOBSTATE2|", StringComparison.OrdinalIgnoreCase))
         {
@@ -155,7 +190,7 @@ public sealed partial class NetNode
 
         if (line.StartsWith("MOBREG|", StringComparison.OrdinalIgnoreCase))
         {
-            if (_role == NetRole.Host)
+            if (combatHost)
                 return true;
 
             var payload = line["MOBREG|".Length..];
@@ -172,7 +207,7 @@ public sealed partial class NetNode
 
         if (line.StartsWith("MOBMOVE|", StringComparison.OrdinalIgnoreCase))
         {
-            if (_role != NetRole.Host)
+            if (!combatHost)
             {
                 var payload = line["MOBMOVE|".Length..];
                 var parsedMoves = ParseMobMovesPayload(payload);
@@ -191,7 +226,7 @@ public sealed partial class NetNode
 
         if (line.StartsWith("MOBHIT|", StringComparison.OrdinalIgnoreCase))
         {
-            if (_role != NetRole.Host)
+            if (!combatHost)
                 return true;
 
             var payload = line["MOBHIT|".Length..];
@@ -210,25 +245,16 @@ public sealed partial class NetNode
         {
             // Death is host-authoritative. A client may report damage intent, never a completed
             // death; do not enqueue or relay a spoofed/stale client MOBDIE to other peers.
-            if (_role == NetRole.Host)
+            if (combatHost)
                 return true;
 
-            var payload = line["MOBDIE|".Length..];
-            if (TryParseMobDiePayload(payload, senderId, forceSenderId, out var die))
-            {
-                lock (_sync)
-                {
-                    _pendingMobDies.AddBounded(die);
-                    _hasRemote = true;
-                }
-
-            }
+            ReceiveMobDeath(line, senderId, forceSenderId);
             return true;
         }
 
         if (line.StartsWith("MOBDRAW|", StringComparison.OrdinalIgnoreCase))
         {
-            if (_role != NetRole.Host)
+            if (!combatHost)
                 return true;
 
             var payload = line["MOBDRAW|".Length..];
@@ -261,7 +287,7 @@ public sealed partial class NetNode
                         {
                             if (string.IsNullOrEmpty(ev))
                                 continue;
-                            if (ev.StartsWith("attack|", StringComparison.Ordinal) && _role != NetRole.Host)
+                            if (ev.StartsWith("attack|", StringComparison.Ordinal) && !combatHost)
                             {
                                 if (TryParseMobAttackEvent(ev, u.Index, u.X, u.Y, u.Dir, u.Type, u.Generation, out var attack))
                                 {
@@ -272,14 +298,14 @@ public sealed partial class NetNode
 #endif
                                 }
                             }
-                            else if (ev.StartsWith("hit|", StringComparison.Ordinal) && _role == NetRole.Host)
+                            else if (ev.StartsWith("hit|", StringComparison.Ordinal) && combatHost)
                             {
                                 if (TryParseMobHitEvent(ev, u.Index, u.X, u.Y, effectiveUserId, u.Type, u.Generation, out var hit))
                                 {
                                     _pendingMobHits.AddBounded(hit);
                                 }
                             }
-                            else if (ev == "die" && _role != NetRole.Host)
+                            else if (ev == "die" && !combatHost)
                             {
                                 // Death is host-authoritative (mirrors MOBDIE| above); never enqueue
                                 // or relay a stale/spoofed client MOBEVENT die on the host.
@@ -296,7 +322,7 @@ public sealed partial class NetNode
 
         if (line.StartsWith("MOBATK|", StringComparison.OrdinalIgnoreCase))
         {
-            if (_role == NetRole.Host)
+            if (combatHost)
                 return true;
 
             var payload = line["MOBATK|".Length..];
@@ -314,22 +340,6 @@ public sealed partial class NetNode
         return false;
     }
 
-    private static bool TryReadBufferedLine(StringBuilder buffer, out string line)
-    {
-        for (var i = 0; i < buffer.Length; i++)
-        {
-            if (buffer[i] != '\n')
-                continue;
-
-            line = buffer.ToString(0, i).Trim();
-            buffer.Remove(0, i + 1);
-            return true;
-        }
-
-        line = string.Empty;
-        return false;
-    }
-
     private static string ClampProtocolText(string? value, int maxChars)
     {
         if (string.IsNullOrEmpty(value) || maxChars <= 0)
@@ -337,11 +347,53 @@ public sealed partial class NetNode
         return value.Length <= maxChars ? value : value[..maxChars];
     }
 
+    private RoomHealth? _roomHealth;
+    internal RoomHealth? HostHealth
+    {
+        get { lock (_sync) return _disposed ? null : _roomHealth; }
+    }
+
+    // Names can arrive via USER or the periodic LOBBYSTATE. A guest can
+    // rename its own seat, never the primary peer or a different connection.
+    private string? RecordName(int? claimed,int? sender,string name,string? details=null)
+    {
+        int player=(IsHost?sender:claimed)??0;
+        if(player is <1 or >4 || player==id || IsHost && player==1)return null;
+        name=ClampProtocolText(name,MaxIdentityFieldChars);
+        bool primary;
+        lock(_sync)
+        {
+            var remote=GetOrCreateRemoteLocked(player);
+            remote.Username=name;
+            remote.HasRemote=true;
+            _hasRemote=true;
+            if(_primaryRemoteId==0)_primaryRemoteId=IsHost?player:1;
+            primary=IsHost?player==_primaryRemoteId:player==1;
+        }
+        if(primary)LobbySession.ReceiveRemoteUsername(name);
+        if(!IsHost)return null;
+        return details==null ? BuildTaggedLine("USER",player,name) :
+            BuildTaggedLine("LOBBYSTATE",player,name+"|"+details);
+    }
+
+    internal string? ReceiveLobbyHeartbeat(string payload,int? sender)
+    {
+        // Sender format is seat|name|level|seed|signature. The room hop
+        // retains the descriptive fields but replaces the claimed identity.
+        var fields=payload.Split('|',6);
+        if(fields.Length!=5 || string.IsNullOrWhiteSpace(fields[1]) ||
+           !int.TryParse(fields[0],NumberStyles.None,CultureInfo.InvariantCulture,out int claimed) ||
+           !int.TryParse(fields[3],NumberStyles.Integer,CultureInfo.InvariantCulture,out _))return null;
+        return RecordName(claimed,sender,fields[1].Trim(),string.Join("|",fields,2,3));
+    }
+
     private bool HandleLine(string line, int? senderId, out string? forwardLine)
     {
         forwardLine = null;
         var forceSenderId = _role == NetRole.Host && senderId.HasValue;
 
+        if (TryHandleCombatRoute(line,senderId))return true;
+        if (!RoomControl.Accepts(IsHost,line)) return true;
         if (line.StartsWith("ID|"))
         {
             if (_role == NetRole.Host)
@@ -373,9 +425,20 @@ public sealed partial class NetNode
             return true;
         }
 
+        if(line.StartsWith("ROOMPLAN|",StringComparison.Ordinal))
+        {
+            ReceiveLobbyPlan(line[9..]);
+            return true;
+        }
+        if(line.StartsWith("ROOMDLC|",StringComparison.Ordinal))
+            return IsHost || RoomDlc.Parse(line[8..],out int content) && ReceiveContent(content);
+
         if (line.StartsWith("WELCOME", StringComparison.OrdinalIgnoreCase))
         {
-            if (_role == NetRole.Client && RejectIncompatiblePeer(line, "WELCOME"))
+            if (_role != NetRole.Client)return true;
+            if (RejectIncompatiblePeer(line, "WELCOME"))return false;
+            var welcome=line.Split('|');
+            if(welcome.Length==4 && (!RoomDlc.Parse(welcome[3],out int required) || !ReceiveContent(required)))
                 return false;
             lock (_sync) _hasRemote = true;
             return true;
@@ -389,8 +452,11 @@ public sealed partial class NetNode
             if (RejectIncompatiblePeer(line, "HELLO"))
                 return false;
 
-            if (_role == NetRole.Host && senderId.HasValue)
-                CompleteHostHandshake(senderId.Value);
+            // A three-field diagnostic peer advertises only the base game.
+            var hello=line.Split('|');
+            int installed=0;
+            if(hello.Length==4 && !RoomDlc.Parse(hello[3],out installed))return false;
+            if (!senderId.HasValue || !CompleteHostHandshake(senderId.Value,installed))return false;
 
             lock (_sync) _hasRemote = true;
             if (_role == NetRole.Host && _useSteamTransport && senderId.HasValue)
@@ -407,9 +473,15 @@ public sealed partial class NetNode
             return true;
         }
 
-        if (line.StartsWith("PING", StringComparison.OrdinalIgnoreCase))
+        if (line.Equals("PING", StringComparison.OrdinalIgnoreCase))
         {
             lock (_sync) _hasRemote = true;
+            return true;
+        }
+
+        if(line.StartsWith(RushDraft.Tag,StringComparison.Ordinal))
+        {
+            ReceiveRushDraft(line,senderId);
             return true;
         }
 
@@ -441,7 +513,7 @@ public sealed partial class NetNode
         {
             var payload = line[(RunLaunchWireCodec.QueuedTag.Length + 1)..];
             lock (_sync) _hasRemote = true;
-            RunLaunchFlow.ReceiveRunLaunchQueuedPayload(payload);
+            RunLaunchFlow.ReceiveRunLaunchQueuedPayload(payload,senderId??0,CombatPlayerLease(senderId??0));
             return true;
         }
 
@@ -461,7 +533,7 @@ public sealed partial class NetNode
             return true;
         }
 
-        if (line.StartsWith("SEED|"))
+        if (line.StartsWith("SEED|", StringComparison.Ordinal))
         {
             var partsSeed = line.Split('|');
             if (partsSeed.Length >= 4 &&
@@ -486,11 +558,7 @@ public sealed partial class NetNode
 
         if (line.StartsWith("RESTART|", StringComparison.Ordinal))
         {
-            var payload = line["RESTART|".Length..];
-            var parts=payload.Split('|');
-            if (_role==NetRole.Client && parts.Length==2 &&
-                int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out var restartSeed) && restartSeed>0 &&
-                long.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture,out long recipeFloor) && recipeFloor>0)
+            if (_role==NetRole.Client && TryReadRestart(line,out int restartSeed,out long recipeFloor))
             {
                 lock (_sync) _hasRemote = true;
                 RunLaunchFlow.ReceiveHostRunRestart(restartSeed,recipeFloor);
@@ -511,7 +579,7 @@ public sealed partial class NetNode
             return true;
         }
 
-        if (line.StartsWith("BOSSRUNE|"))
+        if (line.StartsWith("BOSSRUNE|", StringComparison.Ordinal))
         {
             var payload = line["BOSSRUNE|".Length..];
             lock (_sync) _hasRemote = true;
@@ -543,29 +611,7 @@ public sealed partial class NetNode
         {
             var payload = line["USER|".Length..];
             var effectiveId = ResolvePayloadId(payload, senderId, out var username);
-            username = ClampProtocolText(username, MaxIdentityFieldChars);
-            if (forceSenderId)
-                effectiveId = senderId;
-            if (effectiveId.HasValue)
-            {
-                int primaryId;
-                lock (_sync)
-                {
-                    var state = GetOrCreateRemoteLocked(effectiveId.Value);
-                    state.Username = username;
-                    state.HasRemote = true;
-                    _hasRemote = true;
-                    if (_primaryRemoteId == 0)
-                        _primaryRemoteId = effectiveId.Value;
-                    primaryId = _primaryRemoteId;
-                }
-
-                if (effectiveId.Value == primaryId)
-                    LobbySession.ReceiveRemoteUsername(username);
-
-                if (_role == NetRole.Host && senderId.HasValue)
-                    forwardLine = BuildTaggedLine("USER", effectiveId.Value, username);
-            }
+            forwardLine=RecordName(effectiveId,senderId,username);
             return true;
         }
 
@@ -675,32 +721,42 @@ public sealed partial class NetNode
         if (line.StartsWith("CT1|", StringComparison.Ordinal))
         {
             if (line.Length <= 512 && (_role != NetRole.Host || (senderId is >= 2 and <= 4 && IsHostClientHandshakeComplete(senderId.Value))))
-                QueueTogether(_role == NetRole.Host ? senderId!.Value : 1, line[4..].TrimEnd('\r','\n'));
+            {
+                string body = line[4..].TrimEnd('\r','\n');
+                PendingRescue?.Admit(line, body);
+                QueueTogether(_role == NetRole.Host ? senderId!.Value : 1, body);
+            }
             return true;
         }
 
         if (line.StartsWith("LOBBYSTATE|", StringComparison.OrdinalIgnoreCase))
         {
             var payload = line["LOBBYSTATE|".Length..];
-            lock (_sync) _hasRemote = true;
-            CoopAdvancedHardening.ReceiveLobbyState(payload);
-            if (_role == NetRole.Host && senderId.HasValue)
-                forwardLine = line.EndsWith("\n", StringComparison.Ordinal) ? line : line + "\n";
+            forwardLine=ReceiveLobbyHeartbeat(payload,senderId);
             return true;
         }
 
         // Old host catalogs must never be interpreted as data for a local slot.
         if (line.StartsWith("RUNEPROG|", StringComparison.OrdinalIgnoreCase)) return true;
 
-        if (line.StartsWith("HPMULT|"))
+        if (line.StartsWith("HPMULT|", StringComparison.Ordinal))
         {
-            var payload = line["HPMULT|".Length..];
-            lock (_sync) _hasRemote = true;
-            GameDataSync.ReceiveHpMultipliers(payload);
+            if (RoomHealth.TryRead(line.AsSpan("HPMULT|".Length),out var health))
+            {
+                lock (_sync)
+                {
+                    if (_disposed) return true;
+                    if(!health.NewerThan(_roomHealth))return true;
+                    _roomHealth = health;
+                    Volatile.Write(ref _combatRuleRevision,health.Revision);
+                    _hasRemote = true;
+                }
+                if(IsCurrentNetworkSession())LobbySession.RequestLobbyMenuRefresh();
+            }
             return true;
         }
 
-        if (line.StartsWith("LDESC|"))
+        if (line.StartsWith("LDESC|", StringComparison.Ordinal))
         {
             var payload = line["LDESC|".Length..];
             lock (_sync) _hasRemote = true;
@@ -720,7 +776,7 @@ public sealed partial class NetNode
             return true;
         }
 
-        if (line.StartsWith("LSEED|"))
+        if (line.StartsWith("LSEED|", StringComparison.Ordinal))
         {
             if(_role!=NetRole.Client)return true;
             var payload = line["LSEED|".Length..];
@@ -729,7 +785,7 @@ public sealed partial class NetNode
             return true;
         }
 
-        if (line.StartsWith("LGRAPH|"))
+        if (line.StartsWith("LGRAPH|", StringComparison.Ordinal))
         {
             if(_role!=NetRole.Client)return true;
             var payload = line["LGRAPH|".Length..];
@@ -828,7 +884,7 @@ public sealed partial class NetNode
             return true;
         }
 
-        if (line.StartsWith("GEN|"))
+        if (line.StartsWith("GEN|", StringComparison.Ordinal))
         {
             var payload = line["GEN|".Length..];
             lock (_sync) _hasRemote = true;
@@ -847,22 +903,19 @@ public sealed partial class NetNode
         if (line.StartsWith("LEVEL|", StringComparison.OrdinalIgnoreCase))
         {
             var payload = line["LEVEL|".Length..];
-            var partsLevel = payload.Split(new[] { '|' }, 2);
+            var partsLevel = payload.Split('|', 3);
             int? parsedId = null;
-            string levelValue = payload;
-            if (partsLevel.Length >= 2)
+            if (partsLevel.Length > 1)
             {
-                levelValue = ClampProtocolText(partsLevel[1], MaxIdentityFieldChars);
-                if (int.TryParse(partsLevel[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedLevelRemoteId))
-                {
-                    parsedId = parsedLevelRemoteId;
-                }
+                if (partsLevel.Length != 2 ||
+                    !int.TryParse(partsLevel[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out var seat) ||
+                    seat is < 1 or > 4) return true;
+                parsedId = seat;
             }
-            levelValue = ClampProtocolText(levelValue, MaxIdentityFieldChars);
-            var effectiveId = parsedId ?? senderId;
-            if (forceSenderId)
-                effectiveId = senderId;
-            if (effectiveId.HasValue)
+            var levelValue = partsLevel[^1];
+            if (string.IsNullOrWhiteSpace(levelValue) || levelValue.Length > MaxIdentityFieldChars) return true;
+            var effectiveId = forceSenderId ? senderId : parsedId ?? senderId;
+            if (effectiveId is >= 1 and <= 4)
             {
                 lock (_sync)
                 {
@@ -884,6 +937,9 @@ public sealed partial class NetNode
                         _primaryRemoteId = effectiveId.Value;
                 }
 
+                // Other guests must also retire this player's old pose before the next coordinate.
+                if (forceSenderId)
+                    forwardLine = BuildTaggedLine("LEVEL", effectiveId.Value, levelValue);
             }
             return true;
         }
@@ -891,12 +947,10 @@ public sealed partial class NetNode
         if (line.StartsWith("ZROOM|", StringComparison.OrdinalIgnoreCase))
         {
             var payload = line["ZROOM|".Length..];
-            ParseRoomPayload(payload, out var parsedId, out var roomLevelValue, out var roomIdValue);
-            var effectiveId = parsedId ?? senderId;
-            if (forceSenderId)
-                effectiveId = senderId;
-
-            if (effectiveId.HasValue && roomIdValue >= 0)
+            if (!TryParseRoomPayload(payload, out var parsedId, out var roomLevelValue, out var roomIdValue))
+                return true;
+            var effectiveId = forceSenderId ? senderId : parsedId ?? senderId;
+            if (effectiveId is >= 1 and <= 4)
             {
                 lock (_sync)
                 {
@@ -974,11 +1028,10 @@ public sealed partial class NetNode
         if (line.StartsWith("INV|", StringComparison.OrdinalIgnoreCase))
         {
             var payload = line[(line.IndexOf('|') + 1)..];
-            ParseWeaponPayload(payload, out var parsedId, out var kind, out var slot, out var permanentId, out var ammo);
-            var effectiveId = parsedId ?? senderId;
-            if (forceSenderId)
-                effectiveId = senderId;
-            if (effectiveId.HasValue)
+            if (!TryParseWeaponPayload(payload, false, out var parsedId, out var kind, out var slot,
+                    out var permanentId, out var ammo, out _)) return true;
+            var effectiveId = forceSenderId ? senderId : parsedId ?? senderId;
+            if (effectiveId is >= 1 and <= 4)
             {
                 lock (_sync)
                 {
@@ -1003,11 +1056,10 @@ public sealed partial class NetNode
         if (line.StartsWith("ATK|", StringComparison.OrdinalIgnoreCase))
         {
             var payload = line[(line.IndexOf('|') + 1)..];
-            ParseAttackPayload(payload, out var parsedId, out var kind, out var slot, out var permanentId, out var ammo, out var action);
-            var effectiveId = parsedId ?? senderId;
-            if (forceSenderId)
-                effectiveId = senderId;
-            if (effectiveId.HasValue)
+            if (!TryParseWeaponPayload(payload, true, out var parsedId, out var kind, out var slot,
+                    out var permanentId, out var ammo, out var action)) return true;
+            var effectiveId = forceSenderId ? senderId : parsedId ?? senderId;
+            if (effectiveId is >= 1 and <= 4)
             {
                 lock (_sync)
                 {
@@ -1027,21 +1079,20 @@ public sealed partial class NetNode
 
         if (line.StartsWith("HP|", StringComparison.OrdinalIgnoreCase))
         {
-            var payload = line[(line.IndexOf('|') + 1)..];
-            ParseHpPayload(payload, out var parsedId, out var life, out var maxLife, out var lif, out var bonusLife, out var recover);
-            var effectiveId = parsedId ?? senderId;
-            if (forceSenderId)
-                effectiveId = senderId;
-            if (effectiveId.HasValue)
+            if (!PlayerHealthFrame.TryParse(line.AsSpan(3), out var parsedId, out var health))
+                return true;
+            var effectiveId = forceSenderId ? senderId : parsedId ?? senderId;
+            if (effectiveId is >= 1 and <= 4)
             {
                 lock (_sync)
                 {
                     var state = GetOrCreateRemoteLocked(effectiveId.Value);
-                    state.Life = life;
-                    state.MaxLife = maxLife;
-                    state.Lif = lif;
-                    state.BonusLife = bonusLife;
-                    state.Recover = recover;
+                    state.Life = health.Life;
+                    state.MaxLife = health.MaxLife;
+                    state.Lif = health.Lif;
+                    state.BonusLife = health.BonusLife;
+                    state.Recover = health.Recover;
+                    state.HealthReceivedMs = Environment.TickCount64;
                     state.HasRemote = true;
                     _hasRemote = true;
                     if (_primaryRemoteId == 0)
@@ -1049,7 +1100,7 @@ public sealed partial class NetNode
                 }
 
                 if (_role == NetRole.Host && senderId.HasValue)
-                    forwardLine = BuildHpLine(effectiveId.Value, life, maxLife, lif, bonusLife, recover);
+                    forwardLine = health.Encode(effectiveId.Value);
             }
             return true;
         }
@@ -1154,30 +1205,10 @@ public sealed partial class NetNode
             return true;
         }
 
-        if (line.StartsWith("BOSSCINE|", StringComparison.OrdinalIgnoreCase))
-        {
-            // Boss-room presentation is host-authoritative. Never enqueue or relay a client-origin
-            // intro back to the listen server/other peers; doing so can restart a live arena and
-            // freeze both the host boss and every player behind a second cinematic lock.
-            if (_role == NetRole.Host)
-                return true;
-
-            var payload = line["BOSSCINE|".Length..].Trim();
-            if (!string.IsNullOrWhiteSpace(payload))
-            {
-                var levelId = payload.Replace("\r", string.Empty).Replace("\n", string.Empty).Trim();
-                if (!string.IsNullOrWhiteSpace(levelId))
-                {
-                    lock (_sync)
-                    {
-                        _pendingBossCineLevelIds.AddBounded(levelId);
-                        _hasRemote = true;
-                    }
-
-                }
-            }
-            return true;
-        }
+        // Retired before decoding. Old positional packets must not re-enter
+        // gameplay even when a cached transport is draining after a reconnect.
+        if (line.StartsWith("BOSSCINE|",StringComparison.OrdinalIgnoreCase) ||
+            line.StartsWith("BOSSHEROTELE|",StringComparison.OrdinalIgnoreCase)) return true;
 
         if (line.StartsWith("INTERDOOR|", StringComparison.OrdinalIgnoreCase))
         {
@@ -1223,7 +1254,7 @@ public sealed partial class NetNode
             {
                 lock (_sync)
                 {
-                    _pendingInterElevatorStateEvents.AddBounded(ev);
+                    _pendingInterElevatorStateEvents.AddBounded(ev with {Connection=InteractionLease(ev.UserId)});
                     _hasRemote = true;
                 }
 
@@ -1239,7 +1270,7 @@ public sealed partial class NetNode
             {
                 lock (_sync)
                 {
-                    _pendingInterPressurePlateEvents.AddBounded(ev);
+                    _pendingInterPressurePlateEvents.AddBounded(ev with {Connection=InteractionLease(ev.UserId)});
                     _hasRemote = true;
                 }
 
@@ -1302,24 +1333,6 @@ public sealed partial class NetNode
             return true;
         }
 
-        if (line.StartsWith("BOSSHEROTELE|", StringComparison.OrdinalIgnoreCase))
-        {
-            if (_role == NetRole.Host)
-                return true;
-
-            var payload = line["BOSSHEROTELE|".Length..];
-            if (TryParseBossHeroTeleportPayload(payload, senderId, forceSenderId, out var ev))
-            {
-                lock (_sync)
-                {
-                    _pendingBossHeroTeleports.AddBounded(ev);
-                    _hasRemote = true;
-                }
-
-            }
-            return true;
-        }
-
         if (line.StartsWith("INTERBREAK|", StringComparison.OrdinalIgnoreCase))
         {
             var payload = line["INTERBREAK|".Length..];
@@ -1354,24 +1367,21 @@ public sealed partial class NetNode
             return true;
         }
 
-        if (line.StartsWith("DIED", StringComparison.OrdinalIgnoreCase))
+        if (line.Equals("DIED", StringComparison.OrdinalIgnoreCase))
         {
-            if (_role == NetRole.Host)
-            {
-                var _remoteId = senderId ?? 0;
-                _log.Information("[NetNode] Remote hero died (id {Id})", _remoteId);
-                forwardLine = "DIED\n";
-            }
-            GameDataSync.TriggerRemoteDeath();
+            // Legacy room-wide instruction. A member can only announce their own
+            // PDOWN state. Never turn a peer's death into a party-wide command.
+            if (_role == NetRole.Client && IsCurrentNetworkSession())
+                GameDataSync.TriggerRemoteDeath(this);
             return true;
         }
 
-        if (line.StartsWith("KICK"))
+        if (line.Equals("KICK", StringComparison.Ordinal))
         {
             return false;
         }
 
-        if (line.StartsWith("BYE", StringComparison.OrdinalIgnoreCase))
+        if (line.Equals("BYE", StringComparison.OrdinalIgnoreCase))
         {
             return false;
         }
@@ -1380,8 +1390,7 @@ public sealed partial class NetNode
         {
             if (forceSenderId && senderId.HasValue)
                 remoteId = senderId.Value;
-            if (!double.IsFinite(cx) || !double.IsFinite(cy) || string.IsNullOrWhiteSpace(positionLevelId) ||
-                positionSequence <= 0) return true;
+            if (!PositionWire.Valid(cx,cy,positionLevelId,positionSequence)) return true;
             int forwardDir = dir;
             lock (_sync)
             {
@@ -1392,16 +1401,16 @@ public sealed partial class NetNode
                 // an ordering fence that old coordinate could win and briefly place the remote
                 // shell inside geometry from the new world. Protocol 19 position packets carry a
                 // monotonic sender sequence; ignore any packet older than the last accepted one.
-                if (positionSequence > 0 && state.LastPositionSequence > 0 && positionSequence <= state.LastPositionSequence)
+                if (!PositionWire.Newer(positionSequence,state.LastPositionSequence))
                     return true;
-                if (positionSequence > 0)
-                    state.LastPositionSequence = positionSequence;
+                state.LastPositionSequence = positionSequence;
 
                 var prevX = state.X;
                 var hadRemote = state.HasRemote;
                 state.X = cx;
                 state.Y = cy;
                 state.HasPosition = true;
+                state.PositionReceivedMs = Environment.TickCount64;
                 if (!string.IsNullOrWhiteSpace(positionLevelId))
                     state.LevelId = ClampProtocolText(positionLevelId, MaxIdentityFieldChars);
                 if (hasDir)
@@ -1417,6 +1426,11 @@ public sealed partial class NetNode
                 if (_primaryRemoteId == 0)
                     _primaryRemoteId = remoteId;
                 forwardDir = state.Dir;
+                // A surviving guest observes this host for the entire session.
+                // Slot reuse resets only the client's inbound sequence. Number
+                // accepted forwards on the host, under the same ordering lock.
+                if (forceSenderId)
+                    positionSequence = Interlocked.Increment(ref _nextPositionSequence);
             }
             if (_role == NetRole.Host && senderId.HasValue)
                 forwardLine = BuildPosLine(remoteId, cx, cy, forwardDir, positionLevelId, positionSequence);

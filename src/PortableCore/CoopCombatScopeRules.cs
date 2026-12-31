@@ -120,8 +120,11 @@ internal sealed class ReplicaMeleeAction
     internal bool IsExpired(long now)=>now-startedAt>6500;
     internal bool HasExecuted { get; private set; }
     internal long ExecutedAt { get; private set; }
-    internal static bool ShouldOpenNextArea(bool completed,bool prepared,long age) =>
-        completed && ((prepared && age>=360) || age>6500);
+    // A prepared next shot opens a new action sooner. If its prepare was
+    // missed, never block a later legitimate shot for a full area timeout.
+    internal bool HasRecentVolley(long now)=>HasExecuted && now-ExecutedAt is >=0 and <1100;
+    internal static bool ShouldOpenNextArea(bool completed,bool prepared,long age,bool orderedWindup=false) =>
+        completed && ((prepared && (orderedWindup || age>=360)) || age>6500);
     internal bool TryExecute(bool hostCommit=true)
     {
         if(!hostCommit || HasExecuted)return false;
@@ -140,7 +143,7 @@ internal static class MobSyncPlainSkillPolicy
     internal static bool IsCollectorAlias(string skill)=>skill is CollectorSpin or CollectorLob;
     internal static bool IsCollectorCommit(string skill)=>skill is "bigStomp" or "smallDash" or CollectorSpin or CollectorLob;
     internal static bool IsTimeKeeperCommit(string skill)=>skill is
-        "front" or "bigFront" or "hook" or "shuriken" or "smokeBomb" or "levelUpRadius";
+        "front" or "bigFront" or "hook" or "shuriken" or "smokeBomb" or "levelUpRadius" or "dash";
     internal static bool IsBeholderCommit(string skill)=>skill is "dash" or "spikesShoot" or "shock";
     internal static bool IsQueenCommit(string skill)=>skill is "throwHero" or "parry";
 }

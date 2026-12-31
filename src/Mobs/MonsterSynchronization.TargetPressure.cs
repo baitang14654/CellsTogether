@@ -17,6 +17,8 @@ public partial class MobsSynchronization
         internal Level? Level;
         internal int Room=-1;
         internal bool NativeCommitLocked;
+        internal ArenaPursuit? Arena;
+        internal long LastArenaContact;
         internal int Run;
         internal int ChasedPlayer,ScoredPlayer,PendingPlayer;
         internal long ChasedLease,ChasedMs,LastSample,ScoredLease,ScoredAt,ScoredUntil,PendingLease,PendingSince,PendingSeen;
@@ -55,6 +57,8 @@ public partial class MobsSynchronization
             System.Array.Clear(state.Hits);
             state.ChasedPlayer=state.ScoredPlayer=state.PendingPlayer=0;
             state.NativeCommitLocked=false;
+            state.Arena=null;
+            state.LastArenaContact=0;
             state.ChasedLease=state.ChasedMs=state.LastSample=state.CheckAt=state.ScoredLease=state.ScoredAt=state.ScoredUntil=
                 state.PendingLease=state.PendingSince=state.PendingSeen=0;
         }
@@ -68,12 +72,33 @@ public partial class MobsSynchronization
             ModEntry.Instance?.IsKnownPeerWorldDivergent(n,id)!=true;
     }
 
+    // #1125 is the patrol detector, with a short behind range. After
+    // engagement, admitting a second player to an already running boss
+    // fight must not depend on which way the boss faces. Do not wake an
+    // inactive encounter, expose another room or bypass a native lock.
+    private static bool CanTrackArenaPlayer(Mob m,Entity candidate,NetNode n)
+    {
+        if(!BossSyncHelpers.IsBossEncounterCombatant(m) || n.CombatPartySize<2 || !n.DrivesCombat ||
+            m.destroyed || m.life<=0 || m._level?.game?.curCine is {destroyed:false} ||
+            ModEntry.IsRemoteKingTransitionActive || ModEntry.IsRecoveryBarrierBlocking(n))return false;
+        var state=GetCurrentAttention(m,n);
+        long now=Environment.TickCount64;
+        if(m.aTarget is {} enemy && IsKnownPlayerEntity(enemy) && SameThreatRoom(m,enemy) &&
+           IsPreservablePlayerCombatTargetForMob(m,enemy))state.LastArenaContact=now;
+        bool engaged=state.LastArenaContact>0 && now-state.LastArenaContact is >=0 and <=1600;
+        int id=ResolveHostTargetUserId(candidate,n.id);
+        if(!engaged || !IsNamedCombatParticipant(m,candidate,n,id))return false;
+        bool valid=id==n.id || ModEntry.Instance?.IsActiveCombatPeerOnCurrentGrid(n,id)==true;
+        return ArenaPursuit.Admits(engaged,valid,SameThreatRoom(m,candidate),
+            !candidate.hasAffect(76) && IsAcquirablePlayerCombatTargetForMob(m,candidate,false),n.MobLease(id));
+    }
+
     private static bool AlternativeReadyForHost(Mob mob,NetNode n,Entity? current,Entity alternative,bool canCommit)
     {
         var s=GetCurrentAttention(mob,n);
         var initiator=ResolveHostTargetUserId(current,n.id);
         var candidate=ResolveHostTargetUserId(alternative,n.id);
-        long lease=n.CombatPlayerLease(candidate),now=Environment.TickCount64;
+        long lease=n.MobLease(candidate),now=Environment.TickCount64;
         if(candidate==initiator || lease==0)
         {s.PendingPlayer=0;s.PendingLease=s.PendingSince=s.PendingSeen=0;return false;}
         if(!IsNamedCombatParticipant(mob,current,n,initiator))
@@ -93,7 +118,7 @@ public partial class MobsSynchronization
     {
         var state=GetCurrentAttention(mob,n);
         state.ScoredPlayer=ResolveHostTargetUserId(selected,n.id);
-        state.ScoredLease=n.CombatPlayerLease(state.ScoredPlayer);
+        state.ScoredLease=n.MobLease(state.ScoredPlayer);
         state.ScoredAt=Environment.TickCount64;
         state.ScoredUntil=state.ScoredAt+(BossSyncHelpers.IsBossMob(mob)?HostTargetPressure.BossFocusSettleMs:1650);
     }
@@ -113,14 +138,15 @@ public partial class MobsSynchronization
     {
         selected=null!;
         if(nativeRequest==null || mob.destroyed || mob.life<=0 ||
-            LobbySession.NetRef is not {IsAlive:true,IsHost:true} n || !attention.TryGetValue(mob,out var state) ||
+            LobbySession.NetRef is not {IsAlive:true,LeadsEnemyActions:true} n || !attention.TryGetValue(mob,out var state) ||
             state.Session!=n || !SameNativeMobLevel(state.Level,mob._level) || state.Room!=GetThreatRoom(mob)?.id || state.ScoredUntil<Environment.TickCount64 ||
-            state.ScoredLease==0 || state.ScoredLease!=n.CombatPlayerLease(state.ScoredPlayer))return false;
+            state.ScoredLease==0 || state.ScoredLease!=n.MobLease(state.ScoredPlayer))return false;
         int vanillaId=ResolveHostTargetUserId(nativeRequest,n.id);
         if(vanillaId==state.ScoredPlayer || !IsNamedCombatParticipant(mob,nativeRequest,n,vanillaId))return false;
         var winner=ResolveHostPlayerCombatEntity(state.ScoredPlayer);
         if(!IsNamedCombatParticipant(mob,winner,n,state.ScoredPlayer) || winner==null ||
             !IsAcquirablePlayerCombatTargetForMob(mob,winner,requireDetectArea:true) &&
+            !CanTrackArenaPlayer(mob,winner,n) &&
             !CanNoticeRecentAdmittedHit(mob,winner,n) &&
             !(TryGetOpeningGuest(mob,n,Environment.TickCount64,out var entrant) && IsSameNativeEntity(entrant,winner)))return false;
         selected=winner;
@@ -136,7 +162,7 @@ public partial class MobsSynchronization
            !IsAcquirablePlayerCombatTargetForMob(mob,candidate,requireDetectArea:false))return false;
         var a=GetCurrentAttention(mob,n);
         var hit=a.Hits[id];
-        if(hit.Lease==0 || hit.Lease!=n.CombatPlayerLease(id) ||
+        if(hit.Lease==0 || hit.Lease!=n.MobLease(id) ||
            !HostTargetPressure.UsesFreshHitAwareness(GetWorldX(candidate)-GetWorldX(mob),GetWorldY(candidate)-GetWorldY(mob),
                 hit.Damage,mob.maxLife,Environment.TickCount64-hit.At))return false;
         try{return HasNativeLineToPlayer(mob,candidate);}
@@ -146,13 +172,14 @@ public partial class MobsSynchronization
     private static void RememberHit(Mob mob,int peer,int hitPoints)
     {
         if(peer is <1 or >4 || hitPoints<=0 || mob.destroyed ||
-            LobbySession.NetRef is not {IsAlive:true,IsHost:true} n)return;
+            LobbySession.NetRef is not {IsAlive:true,LeadsEnemyActions:true} n)return;
         var entity=ResolveHostPlayerCombatEntity(peer);
         if(!IsNamedCombatParticipant(mob,entity,n,peer))return;
-        var lease=n.CombatPlayerLease(peer);
+        var lease=n.MobLease(peer);
         if(lease==0)return;
         var state=GetCurrentAttention(mob,n);
         long now=Environment.TickCount64;
+        if(BossSyncHelpers.IsBossEncounterCombatant(mob))state.LastArenaContact=now;
         var old=state.Hits[peer];
         var recent=old.Lease==lease?HostTargetPressure.Decay(old.Damage,now-old.At):0;
         state.Hits[peer]=(System.Math.Min(System.Math.Max(1d,mob.maxLife)*1.5,recent+hitPoints),now,lease);
@@ -169,14 +196,14 @@ public partial class MobsSynchronization
         for(int id=1;id<=4;id++)
         {
             var hit=state.Hits[id];
-            if(hit.Lease!=0 && (hit.Lease!=n.CombatPlayerLease(id) ||
+            if(hit.Lease!=0 && (hit.Lease!=n.MobLease(id) ||
                 now-hit.At>=HostTargetPressure.DamageWindowMs ||
                 !IsNamedCombatParticipant(mob,ResolveHostPlayerCombatEntity(id),n,id)))state.Hits[id]=default;
         }
 
         var currentId=ResolveHostTargetUserId(current,n.id);
         if(!IsNamedCombatParticipant(mob,current,n,currentId))currentId=0;
-        long currentLease=n.CombatPlayerLease(currentId);
+        long currentLease=n.MobLease(currentId);
         if(currentId!=state.ChasedPlayer || currentLease!=state.ChasedLease)
         {
             state.ChasedPlayer=currentId;
@@ -198,7 +225,7 @@ public partial class MobsSynchronization
     internal static long Qa6411ChasedFor(Mob mob)=>attention.TryGetValue(mob,out var a)?a.ChasedMs:0;
     internal static string Qa651TargetWitness(Mob mob)
     {
-        if(LobbySession.NetRef is not {IsAlive:true,IsHost:true} n ||
+        if(LobbySession.NetRef is not {IsAlive:true,LeadsEnemyActions:true} n ||
             !attention.TryGetValue(mob,out var a) || ResolveHostPlayerCombatEntity(2) is not {} guest)return "unbound";
         long now=Environment.TickCount64;var hit=a.Hits[2];
         double dx=GetWorldX(guest)-GetWorldX(mob),dy=GetWorldY(guest)-GetWorldY(mob);

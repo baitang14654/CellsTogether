@@ -16,11 +16,8 @@ namespace DeadCellsMultiplayerMod.PortableCore;
 ///   * <see cref="TargetArena"/> — the concrete entry arena id.
 ///   * <see cref="Difficulty"/>/<see cref="BossCells"/> — the active boss-cell count (also synced via BossRune).
 ///
-/// Honesty note (do not treat these as "synchronized"): <see cref="DlcFlags"/>,
-/// <see cref="Modifiers"/>, <see cref="BossRushTier"/> and <see cref="BossSequence"/> are RESERVED.
-/// The current runtime binding does not expose an authoritative source for them here, so they are
-/// left at 0/empty and are NOT independently validated. DLC-ownership divergence between peers is a
-/// known, un-detected gap; it is not papered over with a placeholder that pretends to be in sync.
+///   * <see cref="DlcFlags"/> — installed Steam content common to the room at launch.
+/// <see cref="Modifiers"/>, <see cref="BossRushTier"/> and <see cref="BossSequence"/> are reserved.
 /// </summary>
 internal sealed record RunLaunchDescriptor(
     Guid SessionId,

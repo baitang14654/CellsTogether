@@ -14,6 +14,9 @@ internal static class PersonalSaveBoundary
         bool disconnectCountdownActive,bool liveBorrowedGuestGame)=>
         disconnectCountdownActive || liveBorrowedGuestGame || (inActualRun && (roleIsClient || liveClientNet));
 
+    internal static bool CanReleaseGuestAtTitle(bool clientEntry,bool attached,bool liveGame,bool leaving,bool scoped)=>
+        clientEntry && !attached && !liveGame && !leaving && !scoped;
+
     internal static bool CanWriteNativeSlot(int number,bool direct,bool listing,int? bound,
         bool readOnly,bool scopedClient,bool guestInRun) =>
         number is >=0 and <=255 && (direct || !listing) && !guestInRun && !readOnly &&

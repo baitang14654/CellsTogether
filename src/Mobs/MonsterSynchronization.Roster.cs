@@ -46,7 +46,7 @@ public partial class MobsSynchronization
     internal static bool ReceiveAuthoritativeRoster(NetNode net,int sender,string[] fields)
     {
         if (fields[0]!="roster") return false;
-        if (net.IsHost || sender!=1 || !MultiplayerSettingsStorage.EnableMobsSync ||
+        if (net.DrivesCombat || sender!=1 || !MultiplayerSettingsStorage.EnableMobsSync ||
             !LobbySession._inActualRun || IsSyncQuiescedForTransition() || fields.Length!=7 ||
             !CoopWorldScope.Matches(ModEntry.Instance?.CurrentWorldScope??"",fields[1]) ||
             !int.TryParse(fields[2],out int generation) || generation<=0 ||

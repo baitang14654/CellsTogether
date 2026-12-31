@@ -18,7 +18,7 @@ public partial class ModEntry
     // Legacy mod saves can contain a live native level but no retained recipe (for
     // example, a cache eviction in 6.5.2). Only permit the exact live host layout
     // as a recovery source, never invented seeds or a guest's original data.
-    private static bool SameNativeProxy(HaxeProxy.Runtime.HaxeProxyBase? a,HaxeProxy.Runtime.HaxeProxyBase? b)
+    internal static bool SameNativeProxy(HaxeProxy.Runtime.HaxeProxyBase? a,HaxeProxy.Runtime.HaxeProxyBase? b)
     {
         if(ReferenceEquals(a,b))return true;
         if(a==null || b==null)return false;
@@ -68,7 +68,7 @@ public partial class ModEntry
            me?._level is not {} active)return;
         int content=LobbySession.NativeWorldContentMask();
         var live=CurrentNativeWorld(active);
-        if(live.Seed!=seed || live.Layout!=layout || content!=0 && mask!=0 && content!=mask)return;
+        if(live.Seed!=seed || live.Layout!=layout || content!=mask)return;
         lastMapRequest[sender]=now;
         var parts=active.game.subLevels;
         if(parts?.length>64)return;

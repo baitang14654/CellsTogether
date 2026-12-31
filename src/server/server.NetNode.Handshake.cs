@@ -5,13 +5,16 @@ public sealed partial class NetNode
 {
     private const double HandshakeTimeoutSeconds = 8.0;
 
-    private static string BuildHelloLine() => string.Create(
+    private string BuildHelloLine() => string.Create(
         CultureInfo.InvariantCulture,
-        $"HELLO|{BuildInfo.NetworkProtocolVersion}|{BuildInfo.Version}\n");
+        $"HELLO|{BuildInfo.NetworkProtocolVersion}|{BuildInfo.Version}|{roomContent.Installed}\n");
 
-    private static string BuildWelcomeLine() => string.Create(
-        CultureInfo.InvariantCulture,
-        $"WELCOME|{BuildInfo.NetworkProtocolVersion}|{BuildInfo.Version}\n");
+    private string BuildWelcomeLine()
+    {
+        int fixedMask=roomContent.Frozen;
+        string suffix=fixedMask<0?string.Empty:"|"+fixedMask.ToString(CultureInfo.InvariantCulture);
+        return FormattableString.Invariant($"WELCOME|{BuildInfo.NetworkProtocolVersion}|{BuildInfo.Version}{suffix}\n");
+    }
 
     private static bool TryValidateHandshakeLine(
         string line,
@@ -31,7 +34,8 @@ public sealed partial class NetNode
         }
 
         var parts = line.Split('|');
-        if (parts.Length != 3 || !string.Equals(parts[0], expectedTag, StringComparison.OrdinalIgnoreCase))
+        if (parts.Length is not (3 or 4) || parts.Length==4 && !RoomDlc.Parse(parts[3],out _) ||
+            !string.Equals(parts[0], expectedTag, StringComparison.OrdinalIgnoreCase))
         {
             failure = "legacy or malformed handshake";
             return false;
@@ -79,14 +83,18 @@ public sealed partial class NetNode
         return true;
     }
 
-    private void CompleteHostHandshake(int senderId)
+    private bool CompleteHostHandshake(int senderId,int installed)
     {
-        if (_role != NetRole.Host || senderId <= 0)
-            return;
+        if (_role != NetRole.Host || senderId is <2 or >4)
+            return false;
 
         var newlyCompleted = false;
         lock (_clientsLock)
         {
+            bool live = _useSteamTransport
+                ? _steamClients.TryGetValue(senderId, out var pending) && !pending.Closing
+                : _clients.ContainsKey(senderId);
+            if (!live || !roomContent.Admit(senderId, installed)) return false;
             if (_useSteamTransport)
             {
                 if (_steamClients.TryGetValue(senderId, out var steamClient))
@@ -101,7 +109,7 @@ public sealed partial class NetNode
         }
 
         if (!newlyCompleted)
-            return;
+            return true;
 
         lock (_sync)
         {
@@ -110,6 +118,7 @@ public sealed partial class NetNode
                 _primaryRemoteId = senderId;
         }
 
+        SeedPartyHealth(senderId);
         MainThreadPump.EnqueueCriticalMainThreadCoalesced("net:remote-connected", () =>
         {
             if (!IsCurrentNetworkSession())
@@ -117,6 +126,33 @@ public sealed partial class NetNode
             LobbySession.SetRole(_role);
             LobbySession.NotifyRemoteConnected(_role);
         });
+        return true;
+    }
+
+    // The transport's welcome carries the host's HP. Older guests may
+    // not have taken a hit in minutes. Seed their latest values too.
+    private void SeedPartyHealth(int recipient)
+    {
+        ClientConnection? tcp;
+        SteamClientConnection? steam;
+        lock (_clientsLock)
+        {
+            _clients.TryGetValue(recipient, out tcp);
+            _steamClients.TryGetValue(recipient, out steam);
+        }
+        if (!TryGetRemoteHpSnapshots(out var snapshots)) return;
+        try
+        {
+            foreach (var peer in snapshots)
+            {
+                if (peer.Id == recipient || peer.Id is <2 or >4 || peer.MaxLife <= 0 ||
+                    !IsHostClientHandshakeComplete(peer.Id) || CombatPlayerLease(peer.Id) == 0) continue;
+                var line = new PlayerHealthFrame(peer.Life, peer.MaxLife, peer.Lif, peer.BonusLife, peer.Recover).Encode(peer.Id);
+                if (tcp != null) _ = SendLineToClientSafe(tcp, line);
+                else if (steam != null) _ = SendLineToSteamClientSafe(steam, line);
+            }
+        }
+        finally { ReleaseConsumedList(snapshots); }
     }
 
     private int CountCompletedHostClientsLocked()

@@ -312,19 +312,15 @@ public static class BossSyncHelpers
         return false;
     }
 
+    internal static LifeClass HpClass(Mob mob) =>
+        IsBossMob(mob)?LifeClass.Boss:mob.elite?LifeClass.Elite:LifeClass.Ordinary;
+
     public static double GetHpMultiplierForMob(Mob mob, int playerCount)
     {
         if (mob == null)
             return 1;
 
-        var baseMultiplier = BossSyncConstants.PartyHpMultiplier(playerCount);
-        var userMultiplier = IsBossMob(mob)
-            ? MultiplayerSettingsStorage.BossesHpMultiplier
-            : MultiplayerSettingsStorage.MobsHpMultiplier;
-
-        if (double.IsNaN(userMultiplier) || double.IsInfinity(userMultiplier) || userMultiplier <= 0)
-            userMultiplier = 1;
-
-        return baseMultiplier * userMultiplier;
+        var room=LobbySession.NetRef?.CombatRules ?? default;
+        return room.Factor(HpClass(mob),playerCount);
     }
 }

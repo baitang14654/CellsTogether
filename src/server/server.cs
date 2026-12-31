@@ -80,6 +80,7 @@ public sealed partial class NetNode : IDisposable
     // to release ids owned by a newly-created host during a fast reconnect.
     private readonly HashSet<int> _usedClientIds = new();
     private long _nextCombatLease=1;
+    internal DebugPermissions DebugAccess {get;}=new();
     private readonly long[] _combatPlayerLeases=[0,1,0,0,0];
     internal long CombatPlayerLease(int id)=>id is >=1 and <=4?Interlocked.Read(ref _combatPlayerLeases[id]):0;
     private void EndCombatPlayerLease(int id) {if(id is >=2 and <=4)Interlocked.Exchange(ref _combatPlayerLeases[id],0);}
@@ -94,6 +95,8 @@ public sealed partial class NetNode : IDisposable
                 if (!_usedClientIds.Contains(id))
                 {
                     _usedClientIds.Add(id);
+                    // Also invalidate a close followed by reuse and another close in the same frame.
+                    Interlocked.Exchange(ref closingDeaths[id],null);
                     Interlocked.Exchange(ref _combatPlayerLeases[id],++_nextCombatLease);
                     assignedId = id;
                     return true;
@@ -160,12 +163,7 @@ public sealed partial class NetNode : IDisposable
 
     private readonly object _sync = new();
     private bool _hasRemote;
-    private bool _hasLocalHpSnapshot;
-    private int _localHpLife;
-    private int _localHpMaxLife;
-    private int _localHpLif;
-    private int _localHpBonusLife;
-    private int _localHpRecover;
+    private PlayerHealthFrame? _localHealth;
     private readonly object _hostCacheSync = new();
     private int? _cachedHostSeed;
     private long _nextHostLevelSeedSequence;
@@ -174,7 +172,7 @@ public sealed partial class NetNode : IDisposable
     private string? _cachedHostRunCommitPayload;
     private string? _cachedHostRunExecutePayload;
     private string? _cachedHostRunReadyPayload;
-    private int? _cachedHostRunLaunchSequence;
+    private DeadCellsMultiplayerMod.PortableCore.RunLaunchDescriptor? _cachedHostRun;
     private int? _cachedHostBossRune;
     private int? _cachedHostSerializerSeq;
     private int? _cachedHostSerializerUid;
@@ -211,8 +209,9 @@ public sealed partial class NetNode : IDisposable
     private string? _cachedHostRuneProgressPayload;
     private string? _cachedHostCoopId;
     private bool _cachedHostHasContinueSave;
-    private double? _cachedHostMobsHpMult;
-    private double? _cachedHostBossesHpMult;
+    private RoomHealth? _cachedHostRules;
+    private long _combatRuleRevision;
+    internal long CombatRuleRevision=>Volatile.Read(ref _combatRuleRevision);
 
     public bool HasRemote
     {

@@ -19,8 +19,6 @@ public partial class InteractionSync :
     IOnAdvancedModuleInitializing,
     IOnHeroUpdate
 {
-    private const double PosTolerance = 1.0;
-
     private const double PlatePosTolerance = 8.0;
 
     private const double ChestPosTolerance = 16.0;
@@ -99,13 +97,13 @@ public partial class InteractionSync :
     private bool _applyingRemotePortalEvents;
 
     private readonly Dictionary<Elevator,(double Target,long Sent,bool Moving)> elevatorTracks=new();
-    private readonly Dictionary<(Elevator Elevator, int UserId), long> _elevatorLastAppliedSequence = new();
+    private readonly Dictionary<(Elevator Elevator, int UserId), InteractionSequence> _elevatorLastAppliedSequence = new();
 
     /// <summary>
     /// Keyed on Entity rather than PressurePlate: the same INTERPLATE pulse now also carries button
     /// activations, and a button is a different Interactive subclass.
     /// </summary>
-    private readonly Dictionary<(Entity Activator, int UserId), long> _pressurePlateLastAppliedSequence = new();
+    private readonly Dictionary<(Entity Activator, int UserId), InteractionSequence> _pressurePlateLastAppliedSequence = new();
 
     private readonly Dictionary<Door, string> _lastAuthoritativeDoorState = new();
 
@@ -167,6 +165,23 @@ public partial class InteractionSync :
         dc.en.inter.button.Hook_BossRushTierButton.onActivationSuccess += Hook_RushTier_success;
         // Don't hook executeOn - it fires every frame when standing, causing infinite event flood
         Hook_TreasureChest.open += Hook_TreasureChest_open;
+        Hook_ShopBooth.onActivate += (orig,booth,hero,longPress) =>
+        {
+            var mod=ModEntry.Instance;
+            if(mod?.RestorePurchasedOffer(booth)==true)return;
+            mod?.ObserveShopPurchase(booth,hero);
+            orig(booth,hero,longPress);
+            mod?.CheckShopPurchase(booth);
+        };
+        Hook_ShopBooth.buy += (orig,booth,hero,showFx) =>
+        {
+            // Hero.pickItem invokes buy only on success, including the
+            // confirmation after swapping a full equipment slot.
+            var mod=ModEntry.Instance;
+            mod?.BeginShopPayment(booth,hero);
+            orig(booth,hero,showFx);
+            mod?.CheckShopPurchase(booth);
+        };
         Hook_VineLadder.activate += Hook_VineLadder_activate;
         Hook_Teleport.open += Hook_Teleport_open;
         Hook_Portal.show += Hook_Portal_show;
@@ -249,6 +264,9 @@ public partial class InteractionSync :
         }
     }
 
+    private long lastInteractionEpoch;
+    private NetNode? interactionSession;
+
     void IOnHeroUpdate.OnHeroUpdate(double dt)
     {
         var net = LobbySession.NetRef;
@@ -258,6 +276,22 @@ public partial class InteractionSync :
         GameDataSync.PumpBossRuneHudRefresh();
 
         EnsureInteractionRuntimeLevel(ModEntry.me?._level);
+        long epoch=net.LocalSeat?.Epoch??0;
+        if(lastInteractionEpoch!=epoch || !ReferenceEquals(net,interactionSession))
+        {
+            // The owner may change without a Level change. A new peer
+            // can also reuse a slot and restart its elevator sequence.
+            if(!ReferenceEquals(net,interactionSession))_pressurePlateLastAppliedSequence.Clear();
+            _waitingPulleys.Clear();
+            interactionSession=net;
+            lastInteractionEpoch=epoch;
+            elevatorTracks.Clear();
+            _elevatorLastAppliedSequence.Clear();
+            _lastAuthoritativeDoorState.Clear();
+            _lastDoorStateSentTickMs.Clear();
+            _lastPersistentInteractionHeartbeatMs=0;
+        }
+        FlushPulleys(ModEntry.me?._level);
         PollLocalButtonActivations(ModEntry.me?._level);
 
         if (net.TryConsumeInterDoorEvents(out var doorEvents))
@@ -285,7 +319,7 @@ public partial class InteractionSync :
         if (net.TryConsumeInterPortalEvents(out var portalEvents))
             ApplyAndRelease(portalEvents, ApplyRemotePortalEvents);
 
-        if (net.IsHost)
+        if (net.DrivesCombat)
         {
             CheckAndCloseDoorsWhenNoOneNearby();
             BroadcastAuthoritativeDoorStates(net);
@@ -353,6 +387,7 @@ public partial class InteractionSync :
         elevatorTracks.Clear();
         _elevatorLastAppliedSequence.Clear();
         _pressurePlateLastAppliedSequence.Clear();
+        _waitingPulleys.Clear();
         _buttonActivationState.Clear();
         _rushTierSelections.Clear();
         _settledGroundCells.Clear(); _pendingGroundCells.Clear(); _nextGroundRetry=0;

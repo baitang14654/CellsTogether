@@ -210,24 +210,33 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
         }
 
         /// <summary>
-        /// Host-only. Returns the next per-boss monotonic attack sequence (>= 1) for a boss, or 0 for
+        /// Host-only. Returns a positive monotonic attack sequence for a boss or numbered component, or 0 for
         /// a non-boss / when not hosting. The client uses it as a high-water mark to drop replayed or
         /// out-of-order boss attacks.
         /// </summary>
         internal static int NextHostBossAttackSeq(Mob mob)
         {
+            if(mob==null || !IsHost(LobbySession.NetRef))return 0;
             var entityId = GetOrAssignHostBossEntityId(mob);
-            if (entityId <= 0)
-                return 0;
-
             lock (Sync)
             {
+                if(entityId==0)entityId=ComponentSequenceKeyLocked(mob);
+                if(entityId==0)return 0;
                 s_hostNextAttackSeqByEntityId.TryGetValue(entityId, out var current);
                 var next = current + 1;
                 s_hostNextAttackSeqByEntityId[entityId] = next;
                 return next;
             }
         }
+
+        private static int ComponentSequenceKeyLocked(Mob mob)
+        {
+            if(!MobToId.TryGetValue(mob,out int index))return 0;
+            return EncounterSequence.Component(mob._level?.map?.id?.ToString(),mob.GetType().Name,index);
+        }
+
+        private static int AttackSequenceKeyLocked(Mob mob) =>
+            s_clientEntityIdByBoss.TryGetValue(mob,out int id) && id>0?id:ComponentSequenceKeyLocked(mob);
 
         // ============================ CLIENT ============================
 
@@ -341,8 +350,8 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             if (mob == null || attackSeq <= 0)
                 return false;
 
-            if (!s_clientEntityIdByBoss.TryGetValue(mob, out var entityId) || entityId <= 0)
-                return false;
+            int entityId=AttackSequenceKeyLocked(mob);
+            if(entityId==0)return false;
 
             if (s_clientLastAppliedAttackSeqByEntityId.TryGetValue(entityId, out var lastApplied) && attackSeq <= lastApplied)
             {
@@ -367,8 +376,8 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             if (mob == null || attackSeq <= 0)
                 return;
 
-            if (!s_clientEntityIdByBoss.TryGetValue(mob, out var entityId) || entityId <= 0)
-                return;
+            int entityId=AttackSequenceKeyLocked(mob);
+            if(entityId==0)return;
 
             if (!s_clientLastAppliedAttackSeqByEntityId.TryGetValue(entityId, out var lastApplied) || attackSeq > lastApplied)
                 s_clientLastAppliedAttackSeqByEntityId[entityId] = attackSeq;

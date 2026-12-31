@@ -20,7 +20,7 @@ using ModCore.Events.Interfaces.Game.Hero;
 namespace DeadCellsMultiplayerMod.MultiplayerModUI.lifeUI
 {
 
-    public class MultiplayerUI :
+    public partial class MultiplayerUI :
         IEventReceiver,
         IOnAdvancedModuleInitializing,
         IOnHeroUpdate
@@ -36,6 +36,7 @@ namespace DeadCellsMultiplayerMod.MultiplayerModUI.lifeUI
             public dc.ui.Text? LabelText { get; set; }
             public dc.ui.Text? StatusText { get; set; }
             public dc.ui.Text? TagText { get; set; }
+            internal DisplayStamp Display;
             public string? LastLabel { get; set; }
             public string? LastStatus { get; set; }
             public string? LastTag { get; set; }
@@ -73,7 +74,9 @@ namespace DeadCellsMultiplayerMod.MultiplayerModUI.lifeUI
 
         private int lastLife = 0;
         private int lastMaxLife = 0;
+        private int lastBonusLife;
         private int _lastHostConnectedClientCount = -1;
+        private long nextHealthRefresh;
 
         // Throttle: KingLifeUpdate is hooked on updateLifeBar AND called from OnHeroUpdate, so
         // without this it ran twice per frame during combat. ~33ms keeps HUD response invisible.
@@ -164,6 +167,11 @@ namespace DeadCellsMultiplayerMod.MultiplayerModUI.lifeUI
 
         public void KingLifeUpdate(Hero self)
         {
+            // A late update from a previous floor must not publish under the new hero's seat
+            // or eat its refresh interval. Allow the network teardown below even without a hero.
+            if (ModEntry._net != null && (!ModEntry.SameNativeProxy(self, ModEntry.me) || self.destroyed))
+                return;
+
             // Driven from both Hook_Hero.updateLifeBar and OnHeroUpdate — in combat that is two
             // full passes per frame (snapshot lock, label Trim/allocations, percent formatting per
             // slot). One pass per rendered frame is enough; HP changes are picked up by the next
@@ -213,11 +221,20 @@ namespace DeadCellsMultiplayerMod.MultiplayerModUI.lifeUI
             }
 
 
-            if (lastLife != self.life || lastMaxLife != self.maxLife)
+            // An unreliable HP change can be the last packet before a quiet period.
+            // Refresh once shortly after the latest change, then use the idle cadence.
+            var life = self.life;
+            var maxLife = self.maxLife;
+            var bonusLife = self.bonusLife;
+            bool changed = lastLife != life || lastMaxLife != maxLife || lastBonusLife != bonusLife;
+            if (changed || nowTicks >= nextHealthRefresh)
             {
-                net.SendHP(self.life, self.maxLife, self.life, self.bonusLife, self.radius);
-                lastLife = self.life;
-                lastMaxLife = self.maxLife;
+                net.SendHP(life, maxLife, life, bonusLife, self.radius);
+                long frequency = System.Diagnostics.Stopwatch.Frequency;
+                nextHealthRefresh = nowTicks + (changed ? frequency / 3 : 2 * frequency);
+                lastLife = life;
+                lastMaxLife = maxLife;
+                lastBonusLife = bonusLife;
             }
 
             if (_slots.Length == 0)
@@ -233,6 +250,8 @@ namespace DeadCellsMultiplayerMod.MultiplayerModUI.lifeUI
             {
                 System.Array.Clear(_slotActive, 0, _slotActive.Length);
                 var localId = net.id;
+                var display=DisplayStamp.Read(_hud?.root?.getScene());
+                bool resizeParty = false;
                 foreach (var remote in snapshots)
                 {
                     if (!ModEntry.TryGetClientIndex(localId, remote.Id, out var slotIndex))
@@ -270,9 +289,39 @@ namespace DeadCellsMultiplayerMod.MultiplayerModUI.lifeUI
                     }
                     if (string.IsNullOrWhiteSpace(displayName))
                         displayName = remote.Id == 1 ? "房主" : $"玩家{remote.Id}";
+                    displayName=net.PartyLabel(remote.Id,displayName,showSeat:true);
+                    bool resized = display.Valid && slot.Display != display;
+                    if(resized)
+                    {
+                        slot.Display=display;
+                        // Scale the whole plate once, including its bars and
+                        // status indicators. Re-fit labels after a font swap.
+                        var size=display.View.Fit(PlateTotalW,PlateTotalH*3,0,.84);
+                        slot.LabelBox.scaleX=slot.LabelBox.scaleY=size;
+                        // Direct proxy field writes bypass Heaps' scale setter.
+                        // Invalidate the cached transform before Flow.getBounds.
+                        slot.LabelBox.posChanged = true;
+                        slot.LabelBox.syncPos();
+                        resizeParty = true;
+                        slot.LastLabel=slot.LastStatus=slot.LastTag=null;
+                    }
+                    // Flow excludes invisible children from its measurements.
+                    // Keep the slot's width while pause hides the plate, or a
+                    // resize anchors only the crest to the right edge on resume.
+                    slot.LabelBox.alpha = ModEntry.TeamOverlayVisible ? 0 : 1;
                     UpdateSlotLabel(slot, displayName);
                     UpdateLifeBar(slot, remote.Id, remote.Life, remote.MaxLife, remote.Lif, remote.BonusLife, remote.Recover);
+                    if (resized) slot.Container.reflow();
                     _slotActive[slotIndex] = true;
+                }
+
+                // HUD.onResize can already have aligned the right column using
+                // the previous plate widths. Measure the updated children first,
+                // then align both native parent flows once per display change.
+                if (resizeParty)
+                {
+                    toplib.reflow();
+                    _hud?.topRightFlow?.reflow();
                 }
             }
             finally
@@ -314,10 +363,9 @@ namespace DeadCellsMultiplayerMod.MultiplayerModUI.lifeUI
                 false,
                 panel);
             nameText.x = ContentX;
-            nameText.y = 6.0;
+            nameText.y = -1.0;
             nameText.textColor = 0xF5E9CE;
-            nameText.customScale = 0.64;
-            nameText.onResize();
+            FitPartyName(nameText, displayName);
 
             dc.ui.Text tagText = Assets.Class.makeText(
                 "".AsHaxeString(),
@@ -325,20 +373,18 @@ namespace DeadCellsMultiplayerMod.MultiplayerModUI.lifeUI
                 false,
                 panel);
             tagText.x = PlateTotalW - 60.0;
-            tagText.y = 7.0;
+            tagText.y = 0.0;
             tagText.textColor = 0x9FB2CC;
-            tagText.customScale = 0.54;
-            tagText.onResize();
+            HudLayout.Fit(tagText,86,19);
 
             dc.ui.Text statusText = Assets.Class.makeText(
                 "0 / 1".AsHaxeString(),
                 dc.ui.Text.Class.COLORS.get("WO".AsHaxeString()),
                 false,
                 panel);
-            statusText.y = PartyBarY + 0.5;
+            statusText.y = PartyBarY - 6.0;
             statusText.textColor = 0xF8FBFF;
-            statusText.customScale = 0.54;
-            statusText.onResize();
+            HudLayout.Fit(statusText,PartyBarW-8,17);
             CenterText(statusText, "0 / 1", PartyBarX, PartyBarW);
 
             try { kinglifeui.visible = false; } catch { }
@@ -390,11 +436,16 @@ namespace DeadCellsMultiplayerMod.MultiplayerModUI.lifeUI
         /// <summary>Trim long Steam names so they stay cleanly inside the card header.</summary>
         private static string FitDisplayName(string displayName)
         {
-            const int maxChars = 11;
-            if (string.IsNullOrWhiteSpace(displayName))
-                return "队友";
-            displayName = displayName.Trim();
-            return displayName.Length <= maxChars ? displayName : displayName[..(maxChars - 1)] + "…";
+            if (string.IsNullOrWhiteSpace(displayName)) return "队友";
+            // World labels can contain temporary speech above the actual name.
+            // The HUD always needs one line with room for the right-hand status.
+            displayName = displayName[(displayName.LastIndexOf('\n')+1)..].Trim();
+            return TogetherRules.Clean(displayName, 11);
+        }
+
+        private static void FitPartyName(dc.ui.Text text, string name)
+        {
+            HudLayout.CenterLine(text,ContentX,1,102,23,21,0,false);
         }
 
         private static void UpdateSlotLabel(LifeSlot slot, string displayName)
@@ -407,6 +458,7 @@ namespace DeadCellsMultiplayerMod.MultiplayerModUI.lifeUI
             {
                 slot.LabelText.set_text(displayName.AsHaxeString());
                 slot.LabelText.onResize();
+                FitPartyName(slot.LabelText, displayName);
                 slot.LabelText.x = ContentX;
                 slot.LastLabel = displayName;
             }
@@ -416,8 +468,9 @@ namespace DeadCellsMultiplayerMod.MultiplayerModUI.lifeUI
         {
             var safeMaxLife = System.Math.Max(1, maxLife);
             var safeLife = System.Math.Max(0, System.Math.Min(life, safeMaxLife));
+            if (ModEntry.DownIndicator(remoteId)) safeLife = 0;
             var safeLif = System.Math.Max(0, System.Math.Min(lif <= 0 ? safeLife : lif, safeMaxLife));
-            var percent = safeMaxLife <= 0 ? 0 : (int)System.Math.Round((safeLife * 100.0) / safeMaxLife);
+            var percent = safeLife == 0 ? 0 : System.Math.Max(1, (int)System.Math.Round((safeLife * 100.0) / safeMaxLife));
             var ratio = (double)safeLife / safeMaxLife;
 
             // Smooth rally/damage trail animation
@@ -440,7 +493,7 @@ namespace DeadCellsMultiplayerMod.MultiplayerModUI.lifeUI
             int pillBg = 0;
             int pillBorder = 0;
 
-            if (curseCount > 0)
+            if (curseCount > 0 && !downed)
             {
                 tagText = $"诅咒 {curseCount}";
                 tagColor = 0xF0D4FF;
@@ -453,6 +506,13 @@ namespace DeadCellsMultiplayerMod.MultiplayerModUI.lifeUI
                 tagColor = 0xFFB8B8;
                 pillBg = 0x54151A;
                 pillBorder = 0xF26868;
+            }
+            else if (ModEntry.MenuIndicator(remoteId))
+            {
+                tagText = ModEntry.MenuLabel(remoteId);
+                tagColor = 0xFFE1AB;
+                pillBg = 0x382613;
+                pillBorder = 0xC4924B;
             }
             else if (ModEntry.TryGetRemoteLocationSummary(remoteId, out var rMap, out var rBranch, out _))
             {
@@ -499,7 +559,7 @@ namespace DeadCellsMultiplayerMod.MultiplayerModUI.lifeUI
                 {
                     slot.TagText.set_text(tagText.AsHaxeString());
                     slot.TagText.textColor = tagColor;
-                    slot.TagText.onResize();
+                    HudLayout.Fit(slot.TagText,85,19);
                     slot.LastTag = tagText;
                     slot.LastTagColor = tagColor;
                 }
@@ -509,7 +569,7 @@ namespace DeadCellsMultiplayerMod.MultiplayerModUI.lifeUI
                 slot.TagText.x = pillBg != 0
                     ? rightEdge - pillW + (pillW - tw) * 0.5
                     : rightEdge - tw;
-                slot.TagText.y = 7.0;
+                slot.TagText.y=(24-slot.TagText.textHeight*slot.TagText.scaleY)*.5;
             }
 
             DrawPartyChip(slot, isHost, safeLife, safeMaxLife, bonusLife, percent, slot.TrailRatio, curseCount, pillBg, pillBorder, pillW);
@@ -518,8 +578,7 @@ namespace DeadCellsMultiplayerMod.MultiplayerModUI.lifeUI
             {
                 slot.StatusText.set_text(status.AsHaxeString());
                 slot.StatusText.textColor = downed ? 0xFFB0B0 : 0xF8FBFF;
-                slot.StatusText.onResize();
-                CenterText(slot.StatusText, status, PartyBarX, PartyBarW);
+                HudLayout.CenterLine(slot.StatusText,PartyBarX,PartyBarY-2,PartyBarW,PartyBarH+4,17);
                 slot.LastStatus = status;
             }
 
@@ -675,7 +734,7 @@ namespace DeadCellsMultiplayerMod.MultiplayerModUI.lifeUI
                 }
 
                 // Bonus / shield HP sheen
-                if (bonusLife > 0)
+                if (!downed && bonusLife > 0)
                 {
                     double bonusW = System.Math.Min(PartyBarW, PartyBarW * bonusLife / safeMax);
                     FillPartyRect(g, PartyBarX, PartyBarY, bonusW, 2.0, 0x7DF2FF, 0.9);
@@ -743,7 +802,11 @@ namespace DeadCellsMultiplayerMod.MultiplayerModUI.lifeUI
 
         private sealed class SystemMessageEntry
         {
-            public dc.h2d.Text Text = null!;
+            public dc.ui.Text Text = null!;
+            public int Peer;
+            public PartyHint Hint;
+            public bool NeedsHelp => Hint is PartyHint.Fallen or PartyHint.Rescue;
+            public bool InChatHistory;
             public double LifetimeSeconds;
             public double FadeSeconds;
             public double ElapsedSeconds;
@@ -752,6 +815,9 @@ namespace DeadCellsMultiplayerMod.MultiplayerModUI.lifeUI
         private sealed class PendingSystemMessage
         {
             public string Text = string.Empty;
+            public int Peer;
+            public PartyHint Hint;
+            public bool InChatHistory;
             public double LifetimeSeconds;
             public double FadeSeconds;
         }
@@ -763,13 +829,37 @@ namespace DeadCellsMultiplayerMod.MultiplayerModUI.lifeUI
         private const int MaxSystemMessages = 8;
         private const double DefaultSystemMsgLifetimeSeconds = 10.0;
         private const double DefaultSystemMsgFadeSeconds = 2.5;
-        private const double SystemMsgXOffsetPx = 20.0;
-        private const double SystemMsgYOffsetPx = 250.0;
-        private const double SystemMsgScale = 1.2;
+        private static DisplayStamp messageDisplay;
+        private static double messageWidth, lastHistoryBottom;
+
+        private static void SizeSystemText(dc.ui.Text text)
+        {
+            text.maxWidthWanted=100000;
+            text.customScale=1;
+            text.onResize();
+            HudLayout.Fit(text,double.MaxValue,22);
+            text.maxWidthWanted=messageWidth;
+            text.onResize();
+        }
 
         public static void PushSystemMessage(string message, double lifetimeSeconds = DefaultSystemMsgLifetimeSeconds, double fadeSeconds = DefaultSystemMsgFadeSeconds)
+            => QueueMessage(message,lifetimeSeconds,fadeSeconds,false);
+
+        internal static void PushChatMessage(string message) => QueueMessage(message,14,1,true);
+
+        // Only consume or remove HXD objects on the game thread. The same queue
+        // orders hints and explicit clears during reconnects and fast revives.
+        internal static void ShowPartyHint(int peer, PartyHint hint, string message = "", double lifetime = 5.5)
         {
-            if (string.IsNullOrWhiteSpace(message))
+            if (peer is <1 or >4 || hint == PartyHint.None ||
+                hint.Displays() && string.IsNullOrWhiteSpace(message)) return;
+            QueueMessage(message,lifetime,1,true,peer,hint);
+        }
+
+        private static void QueueMessage(string message, double lifetimeSeconds, double fadeSeconds, bool inChatHistory,
+            int peer=0, PartyHint hint=PartyHint.None)
+        {
+            if (hint==PartyHint.None && string.IsNullOrWhiteSpace(message))
                 return;
 
             var normalizedLifetime = System.Math.Max(0.25, lifetimeSeconds);
@@ -779,6 +869,9 @@ namespace DeadCellsMultiplayerMod.MultiplayerModUI.lifeUI
                 PendingSystemMessages.Enqueue(new PendingSystemMessage
                 {
                     Text = message.Trim(),
+                    Peer = peer,
+                    Hint = hint,
+                    InChatHistory = inChatHistory && hint != PartyHint.Fallen,
                     LifetimeSeconds = normalizedLifetime,
                     FadeSeconds = normalizedFade
                 });
@@ -802,19 +895,36 @@ namespace DeadCellsMultiplayerMod.MultiplayerModUI.lifeUI
             if (flowContainer == null || flowContainer.parent == null || !ReferenceEquals(flowContainer.parent, root))
             {
                 try { flowContainer?.remove(); } catch { }
+                messageDisplay=default;
                 flowContainer = new dc.h2d.Flow(root);
+                foreach(var entry in ActiveSystemMessages)flowContainer.addChild(entry.Text);
                 flowContainer.multiline = true;
                 flowContainer.isVertical = true;
                 flowContainer.set_verticalAlign(new FlowAlign.Top());
                 flowContainer.set_horizontalAlign(new FlowAlign.Left());
             }
 
-            var pixelScale = hud.get_pixelScale.Invoke();
-            flowContainer.x = SystemMsgXOffsetPx * pixelScale;
-            flowContainer.y = SystemMsgYOffsetPx * pixelScale;
+            var display=DisplayStamp.Read(root.getScene());
+            if(!display.Valid)return false;
+            double historyBottom=ModEntry.ChatHistoryBottom;
+            if(messageDisplay!=display || lastHistoryBottom!=historyBottom)
+            {
+                messageDisplay=display;
+                lastHistoryBottom=historyBottom;
+                var view=display.View;
+                double scale=view.Fit(320,235);
+                var pos=new dc.h2d.col.Point(Ref<double>.Null,Ref<double>.Null)
+                    {x=display.Left+view.Edge*1.5,y=display.Top+System.Math.Max(view.Height*.405,historyBottom+view.Edge)};
+                root.globalToLocal(pos);
+                flowContainer.scaleX=flowContainer.scaleY=scale;
+                flowContainer.x=pos.x;
+                flowContainer.y=pos.y;
+                flowContainer.posChanged=true;
+                messageWidth=System.Math.Min(660,(view.Width-view.Edge*3)*.86/scale);
+                foreach(var item in ActiveSystemMessages)SizeSystemText(item.Text);
+            }
             flowContainer.alpha = 1;
             flowContainer.visible = true;
-            root.addChild(flowContainer);
             return true;
         }
 
@@ -839,27 +949,43 @@ namespace DeadCellsMultiplayerMod.MultiplayerModUI.lifeUI
         {
             if (flowContainer == null || pending == null)
                 return;
+            if (pending.Peer != 0)
+            {
+                for (int i=ActiveSystemMessages.Count-1;i>=0;i--)
+                {
+                    var previous=ActiveSystemMessages[i];
+                    if (previous.Peer != pending.Peer) continue;
+                    if (PartyHints.Preserve(previous.Hint,pending.Hint)) return;
+                    RemoveSystemMessageAt(i);
+                }
+                if (!pending.Hint.Displays()) return;
+            }
 
             var text = Assets.Class.makeText(
                 pending.Text.AsHaxeString(),
                 dc.ui.Text.Class.COLORS.get("WO".AsHaxeString()),
                 false,
                 flowContainer);
-            text.customScale = SystemMsgScale;
-            text.onResize();
+            SizeSystemText(text);
             text.textColor = 0xFFFFFF;
             text.alpha = 1;
 
             ActiveSystemMessages.Add(new SystemMessageEntry
             {
                 Text = text,
+                Peer = pending.Peer,
+                Hint = pending.Hint,
+                InChatHistory = pending.InChatHistory,
                 LifetimeSeconds = pending.LifetimeSeconds,
                 FadeSeconds = pending.FadeSeconds,
                 ElapsedSeconds = 0
             });
 
-            while (ActiveSystemMessages.Count > MaxSystemMessages)
-                RemoveSystemMessageAt(0);
+            if (ActiveSystemMessages.Count > MaxSystemMessages)
+            {
+                int oldest = ActiveSystemMessages.FindIndex(static msg => !msg.NeedsHelp);
+                RemoveSystemMessageAt(System.Math.Max(0, oldest));
+            }
         }
 
         private void UpdateSystemMessages(double dt)
@@ -879,6 +1005,14 @@ namespace DeadCellsMultiplayerMod.MultiplayerModUI.lifeUI
             for (int i = ActiveSystemMessages.Count - 1; i >= 0; i--)
             {
                 var msg = ActiveSystemMessages[i];
+                // Keep room notifications while the history is open. Rows
+                // already in the history must not peek through its lower edge.
+                bool show = !msg.InChatHistory || lastHistoryBottom <= 0;
+                if (msg.Text.visible != show)
+                {
+                    msg.Text.visible = show;
+                    flowContainer.needReflow = true;
+                }
                 msg.ElapsedSeconds += dt;
 
                 var fadeStart = System.Math.Max(0.0, msg.LifetimeSeconds - msg.FadeSeconds);
@@ -892,6 +1026,21 @@ namespace DeadCellsMultiplayerMod.MultiplayerModUI.lifeUI
 
                 if (msg.ElapsedSeconds >= msg.LifetimeSeconds)
                     RemoveSystemMessageAt(i);
+            }
+            // Budget the visible rows only. Reserve space for teammates in need
+            // first, then retain the newest other lines without changing their order.
+            double space = messageDisplay.Height * .32 / System.Math.Max(.01, flowContainer.scaleY);
+            double total = 0;
+            for (int pass = 0; pass < 2; pass++)
+            {
+                for (int i = ActiveSystemMessages.Count - 1; i >= 0; i--)
+                {
+                    var message = ActiveSystemMessages[i];
+                    if (message.NeedsHelp != (pass == 0) || !message.Text.visible) continue;
+                    double height = message.Text.textHeight * System.Math.Abs(message.Text.scaleY);
+                    if (total > 0 && total + height > space) RemoveSystemMessageAt(i);
+                    else total += height;
+                }
             }
         }
 

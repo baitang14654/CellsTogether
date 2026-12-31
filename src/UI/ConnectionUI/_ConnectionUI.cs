@@ -124,6 +124,7 @@ namespace DeadCellsMultiplayerMod.MultiplayerModUI.Connection
             {
                 var isHost = net.IsHost;
                 var localId = net.id;
+                localName=net.PartyLabel(localId,localName);
                 const int hostId = 1;
 
                 if (!net.HasRemote && !isHost)
@@ -161,7 +162,7 @@ namespace DeadCellsMultiplayerMod.MultiplayerModUI.Connection
                             if (localId > 0 && remote.Id == localId)
                                 continue;
 
-                            string displayName = GetPlayerName(localId, remote.Id, remote.Username ?? string.Empty);
+                            string displayName = net.PartyLabel(remote.Id, GetPlayerName(localId, remote.Id, remote.Username ?? string.Empty));
                             string skin = ResolveRemoteSkin(localId, remote.Id);
                             string head = ResolveRemoteHeadSkin(localId, remote.Id);
                             slots[write++] = new LobbyPlayerSlot(
@@ -188,7 +189,7 @@ namespace DeadCellsMultiplayerMod.MultiplayerModUI.Connection
                             if (remote.Id != hostId)
                                 continue;
 
-                            hostName = GetPlayerName(localId, remote.Id, remote.Username ?? string.Empty);
+                            hostName = net.PartyLabel(remote.Id, GetPlayerName(localId, remote.Id, remote.Username ?? string.Empty));
                             hostSkin = ResolveRemoteSkin(localId, remote.Id);
                             hostHead = ResolveRemoteHeadSkin(localId, remote.Id);
                             break;
@@ -246,7 +247,7 @@ namespace DeadCellsMultiplayerMod.MultiplayerModUI.Connection
                             if (remote.Id == hostId || remote.Id == localId)
                                 continue;
 
-                            string displayName = GetPlayerName(localId, remote.Id, remote.Username ?? string.Empty);
+                            string displayName = net.PartyLabel(remote.Id, GetPlayerName(localId, remote.Id, remote.Username ?? string.Empty));
                             string skin = ResolveRemoteSkin(localId, remote.Id);
                             string head = ResolveRemoteHeadSkin(localId, remote.Id);
                             slots[write++] = new LobbyPlayerSlot(

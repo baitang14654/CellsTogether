@@ -26,9 +26,9 @@ public partial class ModEntry
         return bits;
     }
 
-    private void ApplyHostRuneProjection(ItemMetaManager meta,int mask)
+    private bool ApplyHostRuneProjection(ItemMetaManager meta,int mask)
     {
-        if(roomRuneAppliedMeta==meta && roomRuneAppliedArray==meta.permanentItems && roomRuneAppliedMask==mask)return;
+        if(roomRuneAppliedMeta==meta && roomRuneAppliedArray==meta.permanentItems && roomRuneAppliedMask==mask)return true;
         applyingRoomRuneStock=true;
         try
         {
@@ -36,11 +36,14 @@ public partial class ModEntry
             {
                 if((mask&TogetherRules.RoomRuneBit(key))==0)continue;
                 var native=key.AsHaxeString();
-                if(!meta.hasPermanentItem(native))meta.addPermanentItem(native);
+                if(meta.hasPermanentItem(native))continue;
+                meta.addPermanentItem(native);
+                if(!meta.hasPermanentItem(native))return false;
             }
             roomRuneAppliedMeta=meta;
             roomRuneAppliedArray=meta.permanentItems;
             roomRuneAppliedMask=mask;
+            return true;
         }
         finally{applyingRoomRuneStock=false;}
     }
@@ -57,13 +60,13 @@ public partial class ModEntry
             if(pendingNativeRuneMask!=0)
             {
                 var retained=pendingNativeRuneMask;
+                if(!ApplyHostRuneProjection(meta,retained))return;
                 pendingNativeRuneMask=0;
-                ApplyHostRuneProjection(meta,retained);
                 MarkSharedResourcesChanged();
             }
             hostRoomRuneMask=NativeRoomRuneMask(meta);
             sharedTraversal=hostRoomRuneMask&15;
-            n.SendTogether($"roomRuneStock|{traversalWorld}|{traversalSeed}|{hostRoomRuneMask}");
+            n.SendTogether(RoomRuneWire.Room(traversalWorld,traversalSeed,hostRoomRuneMask));
         }
         else if(guestRoomRuneMask>0) ApplyHostRuneProjection(meta,guestRoomRuneMask);
     }
@@ -144,7 +147,17 @@ public partial class ModEntry
         // either player's standalone save.
         Hook_Inventory.hasItem += (orig,bag,id) =>
         {
-            int flag=RuntimeRune(id?.ToString());
+            string? name=id?.ToString();
+            if(ParkedKill.SkipPerk(Mobs.MobsSynchronization.MobsSynchronization.ResolvingParkedKill,name) &&
+               SameNativeProxy(bag,me?.inventory))
+            {
+#if TOGETHER_QA
+                if(name=="P_HealOnKill" && orig(bag,id) && me!=null)
+                    Logger.Information("[QA655] Parked death skipped owned Necromancy hp={Hp} max={Max}",me.life,me.maxLife);
+#endif
+                return false;
+            }
+            int flag=RuntimeRune(name);
             if(flag==0 || me is not {} hero || hero.inventory!=bag ||
                _net is not {IsAlive:true} n || !LobbySession._inActualRun ||
                !SyncTraversalScope())
@@ -167,22 +180,23 @@ public partial class ModEntry
         if ((sharedTraversal&flag)!=0) return;
         sharedTraversal|=flag;
         if (me?._level?.game?.user is {} u) RememberRoom(u);
-        n.SendTogether($"runRuneStock|{CurrentWorldScope}|{sharedTraversal}");
+        n.SendTogether(RoomRuneWire.Floor(CurrentWorldScope,sharedTraversal));
     }
 
     private bool ReceiveTraversal(NetNode n,int sender,string[] parts)
     {
         if(parts[0]=="roomRuneStock")
         {
-            if(n.IsHost || sender!=1 || parts.Length!=4 || !SyncTraversalScope() ||
-                !string.Equals(traversalWorld,parts[1],StringComparison.Ordinal) ||
-                !int.TryParse(parts[2],out int seed) || seed!=traversalSeed ||
-                !int.TryParse(parts[3],out int stock) || stock is <0 or >TogetherRules.RoomRuneMaskLimit) return true;
-            if((guestRoomRuneMask|stock)!=guestRoomRuneMask)
-                Logger.Information("[Together][Runes] applied authority from selected run seed={Seed} mask={Mask}",seed,stock);
-            // Permanent acquisitions cannot be revoked by a stale packet in the same room/run.
-            guestRoomRuneMask|=stock;
-            sharedTraversal|=stock&15;
+            if(n.IsHost || sender!=1 || parts.Length!=4 || !SyncTraversalScope())return true;
+            int previous=guestRoomRuneMask;
+            if(!RoomRuneWire.ApplyRoom(parts,n.IsHost,sender,traversalWorld,traversalSeed,
+                ref guestRoomRuneMask,ref sharedTraversal))return true;
+            if(previous!=guestRoomRuneMask)
+            {
+                nextRuneScan=0;
+                Logger.Information("[Together][Runes] applied authority from selected run seed={Seed} mask={Mask}",
+                    traversalSeed,guestRoomRuneMask);
+            }
             if(guestRoomRuneMask>0 && me?._level?.game?.user?.itemMeta is {} meta)
             {
                 if((NativeRoomRuneMask(meta)&guestRoomRuneMask)!=guestRoomRuneMask)roomRuneAppliedMeta=null;
@@ -192,10 +206,8 @@ public partial class ModEntry
         }
         if(parts[0]=="roomRune") return true;
         if (parts[0] is not ("runRuneFind" or "runRuneStock")) return false;
-        if (parts.Length!=3 || !CoopWorldScope.Matches(CurrentWorldScope,parts[1]) ||
-            !SyncTraversalScope() || !int.TryParse(parts[2],out int mask)) return true;
-        if (!n.IsHost && sender==1 && parts[0]=="runRuneStock" && mask is >=0 and <=15)
-            sharedTraversal=mask;
+        if(!n.IsHost && sender==1 && parts.Length==3 && SyncTraversalScope())
+            RoomRuneWire.ApplyFloor(parts,n.IsHost,sender,CurrentWorldScope,ref sharedTraversal);
         return true;
     }
 }

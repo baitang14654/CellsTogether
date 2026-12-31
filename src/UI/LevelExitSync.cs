@@ -17,7 +17,7 @@ using Serilog;
 
 namespace DeadCellsMultiplayerMod.MultiplayerModUI.LevelExit;
 
-public class LevelExitSync :
+public partial class LevelExitSync :
     IEventReceiver,
     IOnAdvancedModuleInitializing,
     IOnHeroUpdate
@@ -27,6 +27,7 @@ public class LevelExitSync :
         public Entity? Door;
         public string DoorKey = string.Empty;
         public Graphics? Circle;
+        public dc.libs.heaps.slib.HSprite? Parent;
         public bool? LastActive;
     }
 
@@ -41,6 +42,8 @@ public class LevelExitSync :
         public bool IsOutOfGame;
         public bool IsOnScreen;
         public long LastTick;
+        public DoorConsent Consent;
+        public long Received;
         /// <summary>Level this readiness was reported for; empty means unknown/legacy.</summary>
         public string LevelId = string.Empty;
     }
@@ -59,7 +62,7 @@ public class LevelExitSync :
     private readonly Dictionary<int, PlayerExitState> _playerStates = new();
     private readonly HashSet<int> _activePlayerIds = new();
     private readonly HashSet<int> _activePlayerScratchIds = new();
-    private readonly Dictionary<string, int> _readyPlayerCounts = new(StringComparer.Ordinal);
+    private readonly Dictionary<(int X, int Y, string Kind, string To), int> _readyPlayerCounts = new();
     private readonly List<int> _stalePlayerIds = new();
     private readonly List<string> _staleDoorVisualKeys = new();
     private readonly Dictionary<string, List<Entity>> _exitTargetsByDoorKey = new(StringComparer.Ordinal);
@@ -73,7 +76,6 @@ public class LevelExitSync :
         return pa != 0 && pa == pb;
     }
     private Pointer? _exitPointer;
-    private string _exitPointerDoorKey = string.Empty;
 
     private Level? _lastLevel;
     private string _localDoorKey = string.Empty;
@@ -95,9 +97,7 @@ public class LevelExitSync :
     private bool _suppressDoorActivateHook;
     private string _transitionDoorKey = string.Empty;
     private bool _timerPausedByExit;
-    private string _downedExitFollowDoorKey = string.Empty;
-    private long _downedExitFollowStartedTicks;
-    private const double DownedExitFollowDelaySeconds = 0.0;
+    private bool _timeStoppedBeforePress;
 
     // Protocol 17 Boss Rush launch barrier (non-blocking, polled per frame by the door coordinator).
     private string _bossRushGateDoorKey = string.Empty;
@@ -126,37 +126,22 @@ public class LevelExitSync :
     private NetNode? _nativeExitSession;
     private (NetNode Net,NetNode.ExitTransitionCommit Commit,long Until,long Next)? _pendingNativeSeedExit;
 
-    /// <summary>
-    /// Client fallback deadline. The host owns the decision, but a client that has satisfied the
-    /// rendezvous and never receives a commit must not be stranded at the door forever, so after
-    /// this long it proceeds on its own and says so. This is a recovery path, not the normal one.
-    /// </summary>
     private long _clientAwaitingCommitSinceTicks;
-    private const double ClientTransitionCommitFallbackSeconds = 6.0;
+    private const double ClientTransitionCommitFallbackSeconds=6.0;
 
     /// <summary>Exit/portal/boss-door entities only — avoids scanning <c>level.entities</c> every hero frame.</summary>
     private readonly List<Entity?> _exitTargetCandidates = new();
 
     private Level? _exitCandidatesLevel;
-    private int _exitTargetCandidatesVersion;
-    private Level? _nearestExitCacheLevel;
-    private bool _nearestExitCacheHasValue;
-    private double _nearestExitCacheHeroX = double.NaN;
-    private double _nearestExitCacheHeroY = double.NaN;
-    private bool _nearestExitCacheInsideCircle;
-    private int _nearestExitCacheCandidatesVersion = -1;
-    private Entity? _nearestExitCacheTarget;
+#if TOGETHER_QA
+    private Entity? _lastNearestExit;
+#endif
     private bool _readyStateCacheDirty = true;
-    private bool _watchedDoorCacheDirty = true;
     private bool _doorVisualRefreshDirty = true;
     private bool _exitPointerDirty = true;
     private int _cachedExpectedPlayerCount = 1;
-    private string _cachedWatchedDoorKey = string.Empty;
     private int _cachedDownedSignature;
     private bool _hasCachedDownedSignature;
-
-    private const double NearestExitCacheReuseDistancePx = 18.0;
-    private const double NearestExitCacheReuseDistanceSq = NearestExitCacheReuseDistancePx * NearestExitCacheReuseDistancePx;
 
     internal static LevelExitSync? Active { get; private set; }
     internal bool IsTransitionInProgress => !string.IsNullOrEmpty(_transitionDoorKey);
@@ -170,7 +155,8 @@ public class LevelExitSync :
         if(list==null) return false;
         for(int i=0;i<list.length;i++)
         {
-            if(list.getDyn(i) is not Portal portal || portal.destroyed || ResolveExitDestinationLevelId(portal)!=destination) continue;
+            if(list.getDyn(i) is not Portal {destroyed:false,visible:true,destMap:not null} portal ||
+               ResolveExitDestinationLevelId(portal)!=destination) continue;
             TriggerExitTransition(portal,hero,null);
             return true;
         }
@@ -192,6 +178,7 @@ public class LevelExitSync :
         dc.en.inter.exit.Hook_FisherBarqueExit.trulyStartExitCinematic += Hook_FisherBarqueExit_trulyStartExitCinematic;
         Hook_Portal.onActivate += Hook_Portal_onActivate;
         Hook_BossRushDoor.onActivate += Hook_BossRushDoor_onActivate;
+        InstallRushSelector();
         Hook_BankEntrance.onActivate += Hook_BankEntrance_onActivate;
         Hook_ExitToRichterCastle.onActivate += Hook_ExitToRichterCastle_onActivate;
         Hook_FallToLevelTrigger.trigger += Hook_FallToLevelTrigger_trigger;
@@ -228,7 +215,13 @@ public class LevelExitSync :
         HandleExitTargetActivate(
             self,
             by,
-            () => orig(self, by, inf),
+            () =>
+            {
+                orig(self, by, inf);
+#if TOGETHER_QA
+                ModEntry.Instance?.QaPassageNative(self,by,_suppressDoorActivateHook);
+#endif
+            },
             target => !SafeRead(() => target.locked, false) &&
                       (target is dc.en.inter.exit.RichterCastleExit ||
                        !string.IsNullOrWhiteSpace(ResolveExitDestinationLevelId(target))));
@@ -300,6 +293,13 @@ public class LevelExitSync :
         HandleHomunculusExitActivate(self, by, () => orig(self, by));
     }
 
+    // During loading, callbacks for an old map can still refer to the new local
+    // hero. Check both native objects before pausing the clock or issuing consent.
+    private static bool OnCurrentFloor(Entity target, Entity actor, Hero local) =>
+        local is {destroyed:false, _level:{destroyed:false} level} &&
+        actor is {destroyed:false} && target is {destroyed:false} &&
+        SameNativeProxy(actor._level, level) && SameNativeProxy(target._level, level);
+
     private void HandleTriggerExitActivate(Entity target, Entity by, Action origTrigger)
     {
         if (_suppressDoorActivateHook || target == null)
@@ -309,6 +309,7 @@ public class LevelExitSync :
         }
 
         var localHero = ModEntry.me;
+        if(by is Ghost.GhostBase.GhostKing || by is Hero && localHero!=null && !SameNativeProxy(by,localHero))return;
         if (by is not Hero hero || localHero == null || !SameNativeProxy(hero, localHero))
         {
             origTrigger();
@@ -322,13 +323,14 @@ public class LevelExitSync :
             return;
         }
 
-        if (SafeRead(() => hero._level?.game?.hasCinematic() ?? false, false))
+        if (!OnCurrentFloor(target, hero, localHero) ||
+            SafeRead(() => hero._level?.game?.hasCinematic() ?? false, false))
             return;
 
         if (ModEntry.Instance?.AwaitingScroll == true)
             return;
 
-        if (!net.IsHost && IsInBossFight())
+        if (IsInBossFight())
         {
             MultiplayerUI.PushSystemMessage(
                 FormatLocalized("The exit stays sealed until the boss falls."),
@@ -337,38 +339,23 @@ public class LevelExitSync :
             return;
         }
 
-        var targetDoorKey = BuildDoorKey(target.cx, target.cy);
-        if (string.Equals(_transitionDoorKey, targetDoorKey, StringComparison.Ordinal))
-            return;
-
-        var wasReadyHere = _localPressed &&
-                           string.Equals(_localDoorKey, targetDoorKey, StringComparison.Ordinal) &&
-                           _localInsideCircle;
-        _localDoorKey = targetDoorKey;
-        _localDoorCx = target.cx;
-        _localDoorCy = target.cy;
-        _localDoorOutOfGame = false;
-        _localDoorOnScreen = true;
-        _localInsideCircle = true;
-        _localPressed = true;
-
-        UpdateLocalPlayerState(net, forceSend: true);
-        if (!wasReadyHere)
-            PushReachedExitMessage(net.id, target, net);
-
-        if ((net.IsHost || AreAllPlayersReadyForDoor(_localDoorKey, net)) &&
-            TryBeginCoordinatedTransition(net, target, localHero))
+        if (ModEntry.Instance?.BeginFreeExit(net,ResolveExitDestinationLevelId(target))==true)
         {
-            ApplyLocalTimerPause(false);
-            TriggerExitTransition(target, localHero, origTrigger);
+            ClearPress();
+            TriggerExitTransition(target,localHero,origTrigger);
+            return;
+        }
+        if(!RecordPress(net,target))return;
+        if(TryBeginCoordinatedTransition(net,target,localHero))
+        {
+            TriggerExitTransition(target,localHero,origTrigger);
             return;
         }
 
-        if (!net.IsHost)
-            _pendingSpecialExit = (target, localHero, Environment.TickCount64 + 5000);
+        _pendingSpecialExit=(target,localHero,Environment.TickCount64+60000);
 
-        // Hold the local client hero safely at the trigger boundary while waiting for the host's
-        // EXITCOMMIT (FollowTeamExit) so pit-fall triggers cannot drop the client out of bounds.
+        // Keep a player who physically walked into the pit on its boundary.
+        // A teammate elsewhere remains in control of their own hero.
         try
         {
             localHero.cancelVelocities();
@@ -396,7 +383,8 @@ public class LevelExitSync :
             return;
         }
 
-        if (by != null && SafeRead(() => by.attachedToHero, false))
+        if (by == null || !OnCurrentFloor(target, by, localHero)) return;
+        if (SafeRead(() => by.attachedToHero, false))
         {
             // Homunculus still attached to hero — let vanilla play its hint line.
             origActivate();
@@ -406,7 +394,7 @@ public class LevelExitSync :
         if (ModEntry.Instance?.AwaitingScroll == true)
             return;
 
-        if (!net.IsHost && IsInBossFight())
+        if (IsInBossFight())
         {
             MultiplayerUI.PushSystemMessage(
                 FormatLocalized("The exit stays sealed until the boss falls."),
@@ -415,32 +403,23 @@ public class LevelExitSync :
             return;
         }
 
-        var targetDoorKey = BuildDoorKey(target.cx, target.cy);
-        var wasReadyHere = _localPressed &&
-                           string.Equals(_localDoorKey, targetDoorKey, StringComparison.Ordinal) &&
-                           _localInsideCircle;
-        _localDoorKey = targetDoorKey;
-        _localDoorCx = target.cx;
-        _localDoorCy = target.cy;
-        _localDoorOutOfGame = false;
-        _localDoorOnScreen = true;
-        _localInsideCircle = true;
-        _localPressed = true;
-
-        UpdateLocalPlayerState(net, forceSend: true);
-        if (!wasReadyHere)
-            PushReachedExitMessage(net.id, target, net);
-
-        if ((net.IsHost || AreAllPlayersReadyForDoor(_localDoorKey, net)) &&
-            TryBeginCoordinatedTransition(net, target, localHero))
+        // In free routes only this Homunculus needs to activate its native exit.
+        // The real ending constructor, not a speculative door press, starts the room movie.
+        if(ModEntry.Instance is {FreeRoutes:true} mod && mod.CanAnswerDoor(net) &&
+           target is HomonFountain && localHero._level?.map?.id?.ToString()=="Throne" &&
+           localHero._level?.game?.isBossRush()!=true)
         {
             ApplyLocalTimerPause(false);
-            TriggerExitTransition(target, localHero, origActivate);
+            origActivate();
             return;
         }
-
-        if (!net.IsHost && by != null)
-            _pendingSpecialExit = (target, by, Environment.TickCount64 + 5000);
+        if(!RecordPress(net,target))return;
+        if(TryBeginCoordinatedTransition(net,target,localHero))
+        {
+            TriggerExitTransition(target,localHero,origActivate);
+            return;
+        }
+        _pendingSpecialExit=(target,by,Environment.TickCount64+60000);
         ApplyLocalTimerPause(true);
     }
 
@@ -455,7 +434,6 @@ public class LevelExitSync :
 
     private void Hook_BossRushDoor_onActivate(Hook_BossRushDoor.orig_onActivate orig, BossRushDoor self, Hero by, bool cine)
     {
-        TryPrecommitBossRushEntranceSeed(self, by);
         HandleExitTargetActivate(
             self,
             by,
@@ -524,10 +502,17 @@ public class LevelExitSync :
 
         if (_exitCandidatesLevel != null && SameNativeProxy(_exitCandidatesLevel, self))
         {
+#if TOGETHER_QA
+            int priorCandidates=_exitTargetCandidates.Count,priorKeys=_exitTargetsByDoorKey.Count;
+#endif
             _exitCandidatesLevel = null;
             _exitTargetCandidates.Clear();
             _exitTargetsByDoorKey.Clear();
             InvalidateExitCandidates();
+#if TOGETHER_QA
+            ModEntry.Instance?.QaPassageClear(self,priorCandidates,priorKeys,_exitTargetCandidates.Count,
+                _exitTargetsByDoorKey.Count,_exitCandidatesLevel==null);
+#endif
         }
 
         orig(self);
@@ -549,21 +534,16 @@ public class LevelExitSync :
             return;
         }
 
-        if (canCoordinate != null && !canCoordinate(target))
-        {
-            origActivate();
-            return;
-        }
-
         var localHero = ModEntry.me;
-        if (by == null || localHero == null || !SameNativeProxy(by, localHero))
+        var net = LobbySession.NetRef;
+        if (by == null || localHero == null || net == null || !net.IsAlive || net.id <= 0)
         {
             origActivate();
             return;
         }
+        if (!SameNativeProxy(by, localHero) || !OnCurrentFloor(target, by, localHero)) return;
 
-        var net = LobbySession.NetRef;
-        if (net == null || !net.IsAlive || net.id <= 0)
+        if (canCoordinate != null && !canCoordinate(target))
         {
             origActivate();
             return;
@@ -578,10 +558,30 @@ public class LevelExitSync :
             return;
         }
 
-        // Prevent boss arena doors from opening for clients during active boss fights.
-        // Block the activation outright: falling through to origActivate() here let the
-        // client transition natively and ALONE while the host kept coordinating at the door.
-        if (net != null && !net.IsHost && IsInBossFight())
+        // gotoSub keeps the parent. In free exploration a guest can be the
+        // only living participant here, with no host present to issue a commit.
+        if (target is Portal {destroyed:false,visible:true,destMap:{} dest} portal &&
+            ModEntry.Instance is {FreeRoutes:true} room &&
+            SidePassage.IsRift(portal._level?.map?.id?.ToString(),dest.id?.ToString()))
+        {
+            if(!room.CanAnswerDoor(net) || IsTransitionInProgress || IsInBossFight() ||
+               ModEntry.IsLocalPlayerDowned() || !ModEntry.MayMergeNativeWorld(net) ||
+               !SameNativeProxy(portal._level,localHero._level))return;
+            ClearPress();
+            TriggerExitTransition(portal,localHero,origActivate);
+            return;
+        }
+
+        if (target is Exit and not (dc.en.inter.exit.JumpDoor or dc.en.inter.exit.SideDoor or dc.en.inter.exit.FisherBarqueExit) &&
+            !IsInBossFight() && ModEntry.Instance?.BeginFreeExit(net,ResolveExitDestinationLevelId(target)) == true)
+        {
+            ClearPress();
+            ApplyLocalTimerPause(false);
+            TriggerExitTransition(target, localHero, origActivate);
+            return;
+        }
+
+        if (IsInBossFight())
         {
             MultiplayerUI.PushSystemMessage(
                 FormatLocalized("The exit stays sealed until the boss falls."),
@@ -590,34 +590,12 @@ public class LevelExitSync :
             return;
         }
 
-        var targetDoorKey = BuildDoorKey(target.cx, target.cy);
-        _localDoorKey = targetDoorKey;
-        _localDoorCx = target.cx;
-        _localDoorCy = target.cy;
-        _localDoorOutOfGame = SafeRead(() => target.isOutOfGame, false);
-        _localDoorOnScreen = SafeRead(() => target.isOnScreen, false);
-        _localInsideCircle = true;
-        var wasReadyHere = _localPressed &&
-                           string.Equals(_localDoorKey, targetDoorKey, StringComparison.Ordinal) &&
-                           _localInsideCircle;
-        _localPressed = true;
-
-        UpdateLocalPlayerState(net!, forceSend: true);
-        if (!wasReadyHere)
-            PushReachedExitMessage(net!.id, target, net!);
-
-        if ((net!.IsHost || AreAllPlayersReadyForDoor(_localDoorKey, net!)) &&
-            TryBeginCoordinatedTransition(net!, target, localHero))
+        if(!RecordPress(net,target))return;
+        if(TryBeginCoordinatedTransition(net,target,localHero))
         {
-            ApplyLocalTimerPause(false);
-            TriggerExitTransition(target, localHero, origActivate);
+            TriggerExitTransition(target,localHero,origActivate);
             return;
         }
-
-        // Either a teammate is not here yet, or (on a client) the host has not committed the
-        // transition. Deliberately do NOT call origActivate: letting the native activation run
-        // would take this player through alone. The hero-update coordinator retries every frame
-        // and performs the transition as soon as the commit lands.
         ApplyLocalTimerPause(true);
     }
 
@@ -638,6 +616,7 @@ public class LevelExitSync :
         if (!SameNativeProxy(_lastLevel, currentLevel))
             ResetLevelState(currentLevel);
 
+        ExpireDoorRequests(net);
         if (ConsumeIncomingExitReadyStates(net))
             MarkExitUiStateDirty();
 
@@ -654,7 +633,9 @@ public class LevelExitSync :
 
         Entity? nearestTarget;
         bool insideCircle;
-        if (_pendingSpecialExit is {} special && !net.IsHost && _localPressed &&
+        if(KeepShortcut(net,hero,currentLevel,out nearestTarget))
+            insideCircle=true;
+        else if (_pendingSpecialExit is {} special && _localPressed &&
             Environment.TickCount64 <= special.Until && currentLevel != null &&
             IsTrackedExitTargetCandidate(currentLevel, special.Door) &&
             _localDoorKey == BuildDoorKey(special.Door.cx, special.Door.cy) &&
@@ -670,32 +651,28 @@ public class LevelExitSync :
             _pendingSpecialExit = null;
             nearestTarget = FindNearestExitTarget(hero, currentLevel, out insideCircle);
         }
+        MaintainPress(net,nearestTarget,insideCircle);
         if (ApplyNearestExitSelection(nearestTarget, insideCircle))
             MarkExitUiStateDirty();
         if (nearestTarget != null && IsInteractiveDoorCircleTarget(nearestTarget))
             EnsureDoorVisual(nearestTarget);
 
-        if (_localPressed && (!_localInsideCircle || string.IsNullOrEmpty(_localDoorKey)))
-        {
-            _localPressed = false;
-            _transitionDoorKey = string.Empty;
-            MarkExitUiStateDirty();
-        }
-
         UpdateLocalPlayerState(net, forceSend: false);
-        ApplyLocalTimerPause(_localPressed && _localInsideCircle);
+        ApplyLocalTimerPause(!IsTransitionInProgress && _localPressed && _localInsideCircle && _shortcut==null);
         RefreshDoorVisuals(net);
-        FollowTeamExit(hero, currentLevel, net);
-
-        // A host-issued commit always wins over the local rendezvous evaluation.
-        ConsumeExitTransitionCommits(net, hero, currentLevel);
+        if(ModEntry.IsLocalPlayerDowned())
+        {
+            FollowDownedHost(hero,currentLevel,net);
+            if(!net.IsHost && _lastSharedGrid?.World.SameGrid(ModEntry.CurrentNativeWorld(currentLevel))==true)
+                LobbySession.PrepareClientRushDoor(null,true);
+        }
+        ConsumeExitTransitionCommits(net,hero,currentLevel);
 
         if (_localPressed &&
             _localInsideCircle &&
             nearestTarget != null &&
             !string.IsNullOrEmpty(_localDoorKey) &&
-            !string.Equals(_transitionDoorKey, _localDoorKey, StringComparison.Ordinal) &&
-            (net.IsHost || AreAllPlayersReadyForDoor(_localDoorKey, net)))
+            !IsTransitionInProgress)
         {
             if (TryBeginCoordinatedTransition(net, nearestTarget, hero))
                 TriggerExitTransition(nearestTarget, hero, null);
@@ -727,43 +704,51 @@ public class LevelExitSync :
         RefreshNativeExitSession(net);
         var levelId = SafeRead(() => hero._level?.map?.id?.ToString() ?? string.Empty, string.Empty);
 
-        if (ModEntry.Instance?.HasAnyScrollActivity()==true) return false;
+        if (ModEntry.Instance is not {} mod || mod.HasAnyScrollActivity())return false;
         if (net.IsHost)
         {
-            if (ModEntry.Instance?.WaitingForPanels(net) == true || ModEntry.Instance?.WaitingForLocalPerks(net) == true) return false;
-            // Only commit to something we are actually going to do. TriggerExitTransition refuses a
-            // fresh Boss Rush entry until its launch gate is synchronized, and that refusal can last
-            // seconds. Minting the commit first meant two failures at once: EXITCOMMIT was
-            // re-published every frame for the whole hold, and the client — which has no such gate —
-            // would act on it and walk through the door alone while the host stayed behind.
-            if (target is BossRushDoor && !TryPassBossRushLaunchGate(target))
-                return false;
-
+            if(!CanCommit(net,target,out var receipt) || mod.WaitingForPanels(net) ||
+                mod.WaitingForLocalPerks(net))return false;
+            if(target is BossRushDoor rush)
+            {
+                if(_bossRushGateDoorKey.Length==0)TryPrecommitBossRushEntranceSeed(rush,hero);
+                if(!TryPassBossRushLaunchGate(target,receipt))return false;
+            }
+            if(!net.HasRemote)return true;
             var sequence = ++_nextExitTransitionSequence;
             _lastAppliedExitTransitionSequence = sequence;
             _clientAwaitingCommitSinceTicks = 0;
             try
             {
                 var destination=ResolveExitDestinationLevelId(target);
-                if (target is not BossRushDoor && !string.IsNullOrEmpty(destination))
-                    ModEntry.Instance?.WatchCrossing(levelId,destination);
                 var source=ModEntry.CurrentNativeWorld(hero._level);
                 if(!source.IsValid)return false;
                 var existing=(target as Portal)?.destMap;
                 var existingLayout=ModEntry.NativeLayoutFingerprint(existing);
                 var fresh=existing==null && destination.Length>0 &&
                     target is not BossRushDoor;
-                net.SendExitTransitionCommit(sequence,target.cx,target.cy,levelId,destination,
+                var commit=new NetNode.ExitTransitionCommit(sequence,target.cx,target.cy,levelId,destination,
                     source,fresh?net.NativeWorldRecipeHighWater:-1,
-                    existingLayout>0?existing?.seed:null,existingLayout);
+                    existingLayout>0?existing?.seed:null,existingLayout,receipt);
+                if(!mod.PublishPassage(net,commit,target is not BossRushDoor))return false;
+                if(target is BossRushDoor door && door.bossRushType?.ToString()=="custom")
+                    rushDoor=(net,receipt);
             }
             catch (Exception ex)
             {
                 _log.Warning(ex, "[ExitSync] Failed to publish transition commit");
+                return false;
             }
             return true;
         }
 
+        // The host waits for every prepared traveller before publishing
+        // the passage. Only announce the exact pressed, local, live door.
+        if(target is BossRushDoor {destroyed:false,locked:false} localDoor &&
+           _localPressed && _localInsideCircle && SameNativeProxy(target,_pressedDoor) &&
+           _pressToken>0 && _pressRoom==mod.PassageRoom && mod.DoorGroup(net)?.Epoch==_pressSeat &&
+           mod.CanAnswerDoor(net) && hero._level?.game?.isBossRush()!=true)
+            LobbySession.PrepareClientRushDoor(localDoor.bossRushType?.ToString(),false);
         // Client: hold for the host's decision.
         if (_clientAwaitingCommitSinceTicks == 0)
         {
@@ -780,10 +765,7 @@ public class LevelExitSync :
         // Keep waiting, refresh our ready state, and let the host's transaction remain authoritative.
         _clientAwaitingCommitSinceTicks = Stopwatch.GetTimestamp();
         try { UpdateLocalPlayerState(net, forceSend: true); } catch { }
-        _log.Warning(
-            "[ExitSync] Still waiting for host transition commit after {Seconds:F0}s at door={DoorKey}; re-sent ready state and will not transition locally",
-            ClientTransitionCommitFallbackSeconds,
-            _localDoorKey);
+        _log.Debug("[ExitSync] Waiting for the party at {DoorKey}; refreshed agreement",_localDoorKey);
         return false;
     }
 
@@ -801,7 +783,6 @@ public class LevelExitSync :
         if(net.IsHost || currentLevel==null)return;
         RefreshNativeExitSession(net);
         var entry=ModEntry.Instance;
-        if(ModEntry.RecoveryBlocksManualGameplay || entry is { } pendingPanel && (pendingPanel.ChoosingPerk || pendingPanel.UsingCollector || pendingPanel.AwaitingScroll))return;
         long now=Environment.TickCount64;
         if(_pendingNativeSeedExit is {} stale && stale.Net!=net)_pendingNativeSeedExit=null;
         if(net.TryConsumeExitTransitionCommits(out var commits))
@@ -827,6 +808,12 @@ public class LevelExitSync :
             _clientAwaitingCommitSinceTicks=0;
         }
 
+        if(!MatchesPress(net,commit))
+        {
+            Consume();
+            _log.Debug("[ExitSync] Ignored an unsolicited, withdrawn or obsolete passage #{Sequence}",commit.Sequence);
+            return;
+        }
         var local=ModEntry.CurrentNativeWorld(currentLevel);
         if(!local.IsValid)
         {
@@ -835,22 +822,9 @@ public class LevelExitSync :
         }
         if(!local.SameGrid(commit.Source))
         {
-            // A catchup/observer may already have loaded the committed destination.
-            // Accept only identical, freshly witnessed geometry. A matching map name
-            // on its own cannot turn a delayed source packet into permission to merge.
-            if(local.Map==commit.DestinationLevelId)
-            {
-                if(entry?.RecognizesAlreadyArrivedExit(net,local,commit.DestinationLevelId,commit.Source.Run,
-                    commit.AfterRecipe,commit.ExistingDestinationSeed,commit.ExistingDestinationLayout)==true)
-                {Consume();return;}
-                if(now<wait.Until)return;
-            }
+            // The hero already moved independently. A late decision from the
+            // previous floor must never trigger recovery or another transition.
             Consume();
-            _log.Warning("[WorldSeed] Door source mismatch seq={Seq} guest={Guest} host={Host} to={Dest}",
-                commit.Sequence,local.Summary(),commit.Source.Summary(),commit.DestinationLevelId);
-            // A legitimate ZDoor branch separation is handled by catchup, never by
-            // pretending its same biome id identifies the host's exit.
-            entry?.WithholdDivergentDoor(net,"door source did not match the host");
             return;
         }
 
@@ -870,7 +844,9 @@ public class LevelExitSync :
         var target=FindExitTargetByCoordinates(currentLevel,commit.DoorCx,commit.DoorCy,
             commit.DestinationLevelId.Length>0?commit.DestinationLevelId:null,
             commit.ExistingDestinationSeed,commit.ExistingDestinationLayout);
-        if(target==null || (commit.DestinationLevelId.Length>0 && ResolveExitDestinationLevelId(target)!=commit.DestinationLevelId))
+        if(target==null || target.GetType().Name!=commit.Receipt.Kind ||
+           !ModEntry.IsLocalPlayerDowned() && !SameNativeProxy(target,_pressedDoor) ||
+           ResolveExitDestinationLevelId(target)!=commit.DestinationLevelId)
         {
             Consume();
             _log.Warning("[WorldSeed] Matching host map cannot resolve its committed exit {X},{Y} to {Dest}",
@@ -1010,88 +986,32 @@ public class LevelExitSync :
                 builder.Append(CultureInfo.InvariantCulture, $"[{state.LevelId}]");
         }
 
-        _log.Warning(
-            "[ExitSync] Exit rendezvous stalled for {Seconds:F0}s at door={DoorKey} level={LevelId} expected={Expected} peers=[{Peers}]. " +
-            "Door keys that never match usually mean the players generated different worlds.",
+        _log.Debug(
+            "[ExitSync] Waiting {Seconds:F0}s door={DoorKey} level={LevelId} expected={Expected} peers=[{Peers}]",
             Stopwatch.GetElapsedTime(_exitStallStartedTicks).TotalSeconds,
             _localDoorKey,
             SafeRead(() => ModEntry.me?._level?.map?.id?.ToString() ?? string.Empty, string.Empty),
             _cachedExpectedPlayerCount,
             builder.ToString());
 
-        MultiplayerUI.PushSystemMessage(
-            Localize("Still waiting for your friend at this exit."),
-            5.0,
-            1.0);
+        _readyPlayerCounts.TryGetValue(_pressSite,out var ready);
+        MultiplayerUI.PushSystemMessage($"出口准备 {ready}/{_cachedExpectedPlayerCount}，等待队友确认。",4,1);
     }
 
 
-    private void FollowTeamExit(Hero hero, Level? level, NetNode net)
+    private void FollowDownedHost(Hero hero,Level? level,NetNode net)
     {
-        if (hero == null || level == null || net == null || !net.IsAlive)
-            return;
-        if (!net.IsHost || IsInBossFight() || !string.IsNullOrEmpty(_transitionDoorKey) || (_localPressed && _localInsideCircle))
+        if(!net.IsHost || level==null || !ModEntry.IsLocalPlayerDowned() || IsTransitionInProgress ||
+           ModEntry.Instance is not {} entry || entry.DoorGroup(net) is not {} group)return;
+        foreach(var state in _playerStates.Values)
         {
-            _downedExitFollowDoorKey = string.Empty;
-            _downedExitFollowStartedTicks = 0;
-            return;
-        }
-
-        string candidateKey = string.Empty;
-        foreach (var state in _playerStates.Values)
-        {
-            if (state == null || state.UserId <= 0)
-                continue;
-            if (!state.Pressed || !state.InsideCircle || string.IsNullOrWhiteSpace(state.DoorKey))
-                continue;
-            if (IsPlayerDownedForExit(state.UserId, net.id))
-                continue;
-            if (state.UserId == net.id || ModEntry.Instance?.IsKnownPeerWorldDivergent(net,state.UserId)==true) continue;
-            candidateKey = state.DoorKey;
-            break;
-        }
-
-        if (string.IsNullOrWhiteSpace(candidateKey))
-        {
-            _downedExitFollowDoorKey = string.Empty;
-            _downedExitFollowStartedTicks = 0;
-            return;
-        }
-
-        var target = FindExitTargetByDoorKey(level, candidateKey);
-        if (target == null)
-            return;
-
-        if (!string.Equals(_downedExitFollowDoorKey, candidateKey, StringComparison.Ordinal))
-        {
-            _downedExitFollowDoorKey = candidateKey;
-            _downedExitFollowStartedTicks = Stopwatch.GetTimestamp();
-            MultiplayerUI.PushSystemMessage(
-                "队友已进入出口，全队传送中…",
-                6.0,
-                1.0);
-            return;
-        }
-
-        var elapsed = Stopwatch.GetElapsedTime(_downedExitFollowStartedTicks).TotalSeconds;
-        if (elapsed < DownedExitFollowDelaySeconds)
-            return;
-
-        try
-        {
-            // Downed follow still belongs to the same host-authored EXITCOMMIT transaction. The
-            // previous timer path invoked the native door directly on every peer and could send a
-            // downed client into an independently generated destination. Clients now wait; only
-            // the host can authorize and activate this transition.
-            if (TryBeginCoordinatedTransition(net, target, hero))
+            if(state.Consent.Shortcut || !FreshRemotePress(state,net,group,entry))continue;
+            var door=FindExitTargetByCoordinates(level,state.DoorCx,state.DoorCy,state.Consent.To);
+            if(door!=null && TryBeginCoordinatedTransition(net,door,hero))
             {
-                TriggerExitTransition(target, hero, null);
-                _downedExitFollowStartedTicks = 0;
+                TriggerExitTransition(door,hero,null);
+                return;
             }
-        }
-        catch (Exception ex)
-        {
-            _log.Warning("[ExitSync] Delayed downed-player exit follow failed: {Message}", ex.Message);
         }
     }
 
@@ -1109,6 +1029,7 @@ public class LevelExitSync :
 
 
 
+        ApplyLocalTimerPause(false);
         _transitionDoorKey = BuildDoorKey(target.cx, target.cy);
         if (target is HomonFountain or TopLighthouseGetAway)
             GameDataSync.NoteGuestVictoryExit(LobbySession.NetRef, hero._level?.game?.user);
@@ -1150,10 +1071,8 @@ public class LevelExitSync :
 
     private static void InvokeExitTargetActivate(Entity target, Hero hero)
     {
-        // A peer following a committed team exit (or host following a teammate via FollowTeamExit)
-        // may be across the biome, mid-air, or facing a client-side locked gate. Teleport cleanly
-        // to the exit cell first so ExitLevelStairs / ExitLevelWalk / ExitLevelBarque never gets
-        // stuck trying to heroWalkUntil across walls/pits or failing grounded activation checks.
+        // Only a personally confirmed crossing (including an explicit F5),
+        // a downed follower or a manual portal action reaches this native step.
         try
         {
             hero.cancelMainSkills(null);
@@ -1250,7 +1169,7 @@ public class LevelExitSync :
             interactive.onActivate(hero, false);
     }
 
-    private static void EnsureDetachedHomunculusForExit(Hero hero, Entity target)
+    internal static void EnsureDetachedHomunculusForExit(Hero hero, Entity target)
     {
         var level = hero?._level;
         if (level == null)
@@ -1316,7 +1235,7 @@ public class LevelExitSync :
     /// coordinator simply retries next frame; after a bounded timeout it cancels the launch cleanly
     /// (never falling back to a locally generated Boss Rush).
     /// </summary>
-    private bool TryPassBossRushLaunchGate(Entity target)
+    private bool TryPassBossRushLaunchGate(Entity target,DoorReceipt receipt=default)
     {
         var net = LobbySession.NetRef;
         if (net == null || !net.IsAlive)
@@ -1331,7 +1250,7 @@ public class LevelExitSync :
             return true;
         }
 
-        if (LobbySession.TryBeginLocalBossRushLoad(out var reason))
+        if (LobbySession.TryBeginLocalBossRushLoad(out var reason,receipt))
         {
             // Validate the real, runtime-sourced Boss Rush variant (this door's bossRushType) against
             // the authoritative host Route before the client invokes the native loader. A mismatch is
@@ -1363,7 +1282,7 @@ public class LevelExitSync :
         if (Stopwatch.GetElapsedTime(_bossRushGateStartTicks).TotalSeconds >= BossRushLaunchGateTimeoutSeconds)
         {
             ClearBossRushGate();
-            _localPressed = false;
+            ClearPress();
             _transitionDoorKey = string.Empty;
             BossSyncDiag.Warn(
                 "launch gate TIMEOUT role={Role} door={Door} reason={Reason}",
@@ -1393,6 +1312,8 @@ public class LevelExitSync :
 
         try
         {
+            var entry=ModEntry.Instance;
+            var group=entry?.DoorGroup(net);
             var currentLevel = ModEntry.me?._level ?? _lastLevel;
             var localId = net.id;
             var anyChanged = false;
@@ -1402,37 +1323,19 @@ public class LevelExitSync :
                 if (state.UserId <= 0 || state.UserId == localId)
                     continue;
 
+                entry?.ObservePassageWait(net,state);
+                if(entry==null || group==null || !group.Contains(state.UserId) ||
+                   !state.Consent.Valid || state.Consent.Room!=entry.PassageRoom || state.Consent.Seat!=group.Epoch ||
+                   _playerStates.TryGetValue(state.UserId,out var old) && !state.Consent.NewerThan(old.Consent))continue;
                 var wasReady = _playerStates.TryGetValue(state.UserId, out var prev) &&
                                prev.Pressed &&
                                prev.InsideCircle &&
                                prev.DoorCx == state.DoorCx &&
-                               prev.DoorCy == state.DoorCy;
+                               prev.DoorCy == state.DoorCy &&
+                               prev.Consent.Kind == state.Consent.Kind && prev.Consent.To == state.Consent.To;
                 var isReady = state.Pressed && state.InsideCircle;
 
-                // Level boundary: a door key is only meaningful inside the level it came from.
-                // A peer that has already moved on (or has not arrived yet) must not be counted as
-                // "ready at this door" just because the grid coordinates happen to collide.
-                var reportedLevelId = state.LevelId ?? string.Empty;
-                var localLevelId = SafeRead(() => currentLevel?.map?.id?.ToString() ?? string.Empty, string.Empty);
-                if (reportedLevelId.Length > 0 &&
-                    localLevelId.Length > 0 &&
-                    !string.Equals(reportedLevelId, localLevelId, StringComparison.Ordinal))
-                {
-                    // Record presence (so the player still counts as connected) but never as ready.
-                    var otherLevelState = GetOrCreatePlayerState(state.UserId);
-                    anyChanged |= ApplyPlayerState(
-                        otherLevelState,
-                        string.Empty,
-                        0,
-                        0,
-                        pressed: false,
-                        insideCircle: false,
-                        state.IsOutOfGame,
-                        state.IsOnScreen);
-                    otherLevelState.LevelId = reportedLevelId;
-                    otherLevelState.LastTick = Stopwatch.GetTimestamp();
-                    continue;
-                }
+                if(state.LevelId!=group.World.Map)continue;
 
                 var trackedState = GetOrCreatePlayerState(state.UserId);
                 anyChanged |= ApplyPlayerState(
@@ -1444,13 +1347,19 @@ public class LevelExitSync :
                     state.InsideCircle,
                     state.IsOutOfGame,
                     state.IsOnScreen);
-                trackedState.LevelId = reportedLevelId;
+                trackedState.LevelId=state.LevelId;
+                trackedState.Consent=state.Consent;
+                trackedState.Received=Environment.TickCount64;
+                // The local destination may have changed even on an identical resend.
+                if (isReady) _exitPointerDirty = true;
+                if (isReady != wasReady) anyChanged = true;
                 trackedState.LastTick = Stopwatch.GetTimestamp();
 
-                if (!wasReady && isReady)
+                if(!wasReady && isReady && !state.Consent.Shortcut)
                 {
-                    var target = FindExitTargetByCoordinates(currentLevel, state.DoorCx, state.DoorCy);
-                    PushReachedExitMessage(state.UserId, target, net);
+                    var target=FindExitTargetByCoordinates(currentLevel,state.DoorCx,state.DoorCy,state.Consent.To);
+                    if(target!=null && target.GetType().Name==state.Consent.Kind &&
+                       ResolveExitDestinationLevelId(target)==state.Consent.To)PushReachedExitMessage(state.UserId,target,net);
                 }
             }
 
@@ -1540,6 +1449,8 @@ public class LevelExitSync :
         if (!forceSend && !changed && !timedOut)
             return;
 
+        var consent=CurrentConsent(net);
+        if(!consent.Valid)return;
         net.SendExitReady(
             _localDoorCx,
             _localDoorCy,
@@ -1547,7 +1458,7 @@ public class LevelExitSync :
             _localInsideCircle,
             _localDoorOutOfGame,
             _localDoorOnScreen,
-            SafeRead(() => ModEntry.me?._level?.map?.id?.ToString() ?? string.Empty, string.Empty));
+            SafeRead(() => ModEntry.me?._level?.map?.id?.ToString() ?? string.Empty, string.Empty),consent);
         _hasLastSentState = true;
         _lastSentDoorCx = _localDoorCx;
         _lastSentDoorCy = _localDoorCy;
@@ -1555,18 +1466,11 @@ public class LevelExitSync :
         _lastLocalStateSendTick = now;
     }
 
-    private bool AreAllPlayersReadyForDoor(string doorKey, NetNode net)
+    private bool AreAllPlayersReadyForDoor(Entity door, NetNode net)
     {
-        if (string.IsNullOrWhiteSpace(doorKey))
-            return false;
-
         EnsureReadyStateCache(net);
-        var expected = _cachedExpectedPlayerCount;
-        if (expected <= 1)
-            return true;
-
-        _readyPlayerCounts.TryGetValue(doorKey, out var ready);
-        return ready >= expected;
+        return _cachedExpectedPlayerCount <= 1 ||
+            _readyPlayerCounts.TryGetValue(ExitSite(door), out var ready) && ready >= _cachedExpectedPlayerCount;
     }
 
     private int ComputeExpectedPlayerCount(NetNode net)
@@ -1636,7 +1540,9 @@ public class LevelExitSync :
     {
         var playerName = ResolveUserDisplayName(userId, net);
         var destination = ResolveExitDestinationName(target);
-        MultiplayerUI.PushSystemMessage(FormatLocalized("{0} reached the exit to {1}", playerName, destination));
+        string hint=SupportsShortcut(target) && ModEntry.Instance?.FreeRoutes==false ?
+            "安全时按 F5 同意过门，或自行到门前确认。" : "请到入口自行确认。";
+        MultiplayerUI.PushSystemMessage($"{playerName} 在等你前往{destination}。{hint}",6,1);
     }
 
     private static string ResolveExitDestinationName(Entity? target)
@@ -1694,13 +1600,13 @@ public class LevelExitSync :
             return Localize("Guest");
 
         if (net.id > 0 && userId == net.id)
-            return string.IsNullOrWhiteSpace(LobbySession.Username) ? Localize("Guest") : LobbySession.Username.Trim();
+            return net.PartyLabel(userId,Localize("Guest"));
 
         if (net.TryGetRemoteUsername(userId, out var username))
         {
             var name = username?.Trim();
             if (!string.IsNullOrWhiteSpace(name))
-                return name;
+                return net.PartyLabel(userId,name);
         }
 
         if (userId == 1 && !string.IsNullOrWhiteSpace(LobbySession.RemoteUsername))
@@ -1740,31 +1646,6 @@ public class LevelExitSync :
     private static string BuildDoorKey(int cx, int cy)
     {
         return string.Create(CultureInfo.InvariantCulture, $"{cx}:{cy}");
-    }
-
-    private static bool TryParseDoorKey(string key, out int cx, out int cy)
-    {
-        cx = 0;
-        cy = 0;
-        if (string.IsNullOrWhiteSpace(key))
-            return false;
-
-        var sep = key.IndexOf(':');
-        if (sep <= 0 || sep >= key.Length - 1)
-            return false;
-
-        return int.TryParse(key.AsSpan(0, sep), NumberStyles.Integer, CultureInfo.InvariantCulture, out cx) &&
-               int.TryParse(key.AsSpan(sep + 1), NumberStyles.Integer, CultureInfo.InvariantCulture, out cy);
-    }
-
-    private Entity? FindExitTargetByDoorKey(Level? level, string key)
-    {
-        if (level == null || string.IsNullOrWhiteSpace(key))
-            return null;
-
-        if (!TryParseDoorKey(key, out var cx, out var cy))
-            return null;
-        return FindExitTargetByCoordinates(level, cx, cy);
     }
 
     private Entity? FindExitTargetByCoordinates(
@@ -1812,7 +1693,7 @@ public class LevelExitSync :
         for (int i = _exitTargetCandidates.Count - 1; i >= 0; i--)
         {
             var entity = _exitTargetCandidates[i];
-            if (!IsTrackedExitTargetCandidate(level, entity))
+            if (!IsResidentExitCandidate(level, entity))
             {
                 UnindexExitTargetCandidate(entity);
                 _exitTargetCandidates.RemoveAt(i);
@@ -1820,7 +1701,7 @@ public class LevelExitSync :
                 continue;
             }
 
-            if (entity!.cx == cx && entity.cy == cy)
+            if (entity!.cx == cx && entity.cy == cy && IsSupportedExitTarget(entity))
             {
                 IndexExitTargetCandidate(entity);
                 ConsiderCandidate(entity);
@@ -1921,6 +1802,9 @@ public class LevelExitSync :
 
         if (!SafeRead(() => entity!.visible, true))
             return false;
+        if (entity is Portal portal && ModEntry.Instance is {FreeRoutes:true} &&
+            SidePassage.IsRift(portal._level?.map?.id?.ToString(),portal.destMap?.id?.ToString()))
+            return false; // this portal uses native interaction, no party-ready ring
         if (entity is BossRushDoor bossDoor && SafeRead(() => bossDoor.locked, false))
             return false;
         if (entity is BankEntrance bank && SafeRead(() => bank.isLock, false))
@@ -1965,20 +1849,22 @@ public class LevelExitSync :
     private DoorVisual EnsureDoorVisual(Entity target)
     {
         var key = BuildDoorKey(target.cx, target.cy);
+        var parent = target.spr;
         if (_doorVisuals.TryGetValue(key, out var existing))
         {
-            existing.Door = target;
-            existing.DoorKey = key;
-            return existing;
+            // Several exits can share a tile. Don't alternate between two live
+            // sprites each frame. Rebind when the original sprite is replaced.
+            if (!SameNativeProxy(existing.Door, target) && existing.Door is {destroyed:false} &&
+                existing.Circle != null && existing.Door.spr != null) return existing;
+            if (SameNativeProxy(existing.Parent, parent))
+            {
+                existing.Door = target;
+                return existing;
+            }
+            RemoveDoorVisual(key);
         }
 
-        var visual = new DoorVisual
-        {
-            Door = target,
-            DoorKey = key
-        };
-
-        var parent = target.spr;
+        var visual = new DoorVisual { Door = target, DoorKey = key, Parent = parent };
         if (parent != null)
         {
             try
@@ -2067,7 +1953,7 @@ public class LevelExitSync :
             _exitTargetCandidates.Clear();
             _exitTargetsByDoorKey.Clear();
             _exitCandidatesLevel = null;
-            InvalidateNearestExitCache();
+            InvalidateExitCandidates();
             return;
         }
 
@@ -2081,7 +1967,7 @@ public class LevelExitSync :
         for (int i = 0; i < entities.length; i++)
         {
             var e = entities.getDyn(i) as Entity;
-            if (IsSupportedExitTarget(e))
+            if (CanIndexExit(e))
             {
                 _exitTargetCandidates.Add(e);
                 IndexExitTargetCandidate(e);
@@ -2090,9 +1976,17 @@ public class LevelExitSync :
         InvalidateExitCandidates();
     }
 
+    // #963 sets the coordinates and registers with Level (#790) while
+    // #9963 has not assigned destLevel yet. Keep the potential exit by
+    // identity and tile. Every lookup still requires a real destination
+    // through IsTrackedExitTargetCandidate / IsSupportedExitTarget.
+    private static bool CanIndexExit(Entity? entity) => entity is Exit
+        ? entity is not (dc.en.inter.exit.JumpDoor or dc.en.inter.exit.SideDoor)
+        : IsSupportedExitTarget(entity);
+
     private void TryTrackExitTargetCandidate(Level? level, Entity? entity)
     {
-        if (_exitCandidatesLevel == null || !SameNativeProxy(_exitCandidatesLevel, level) || !IsSupportedExitTarget(entity))
+        if (_exitCandidatesLevel == null || !SameNativeProxy(_exitCandidatesLevel, level) || !CanIndexExit(entity))
             return;
 
         for (int i = 0; i < _exitTargetCandidates.Count; i++)
@@ -2123,16 +2017,12 @@ public class LevelExitSync :
         if (removed) InvalidateExitCandidates();
     }
 
-    private static bool IsTrackedExitTargetCandidate(Level level, Entity? entity)
-    {
-        if (!IsSupportedExitTarget(entity))
-            return false;
-        if (!SameNativeProxy(entity!._level, level))
-            return false;
-        if (SafeRead(() => entity.destroyed, false))
-            return false;
-        return true;
-    }
+    private static bool IsResidentExitCandidate(Level level, Entity? entity) =>
+        CanIndexExit(entity) && SameNativeProxy(entity!._level, level) &&
+        !SafeRead(() => entity.destroyed, false);
+
+    private static bool IsTrackedExitTargetCandidate(Level level, Entity? entity) =>
+        IsResidentExitCandidate(level, entity) && IsSupportedExitTarget(entity);
 
     private Entity? FindNearestExitTarget(Hero hero, Level? level, out bool insideCircle)
     {
@@ -2141,8 +2031,8 @@ public class LevelExitSync :
             return null;
 
         EnsureExitTargetCandidates(level);
-        if (TryGetCachedNearestExitTarget(hero, level, out var cachedTarget, out insideCircle))
-            return cachedTarget;
+        // Unlocking, revealing, or finishing a destination can change the winner
+        // even if the hero has not moved. Only visit the indexed exits.
 
         var heroX = GetEntityX(hero);
         var heroY = GetEntityY(hero);
@@ -2153,7 +2043,7 @@ public class LevelExitSync :
         for (int i = _exitTargetCandidates.Count - 1; i >= 0; i--)
         {
             var target = _exitTargetCandidates[i];
-            if (!IsTrackedExitTargetCandidate(level, target))
+            if (!IsResidentExitCandidate(level, target))
             {
                 UnindexExitTargetCandidate(target);
                 _exitTargetCandidates.RemoveAt(i);
@@ -2161,31 +2051,22 @@ public class LevelExitSync :
                 continue;
             }
 
-            if (!IsAvailableExitTarget(target))
-                continue;
-
             var dx = GetEntityX(target!) - heroX;
             var dy = GetEntityY(target!) - heroY;
             var distSq = dx * dx + dy * dy;
-            if (distSq < bestDistSq)
+            if (distSq < bestDistSq && IsAvailableExitTarget(target))
             {
                 bestDistSq = distSq;
                 best = target;
             }
         }
 
-        if (best == null)
-        {
-            if (removedCandidates > 0)
-                InvalidateExitCandidates();
-            CacheNearestExitTarget(level, hero, null, false);
-            return null;
-        }
-
         if (removedCandidates > 0)
             InvalidateExitCandidates();
         insideCircle = bestDistSq <= ExitCircleRadiusPx * ExitCircleRadiusPx;
-        CacheNearestExitTarget(level, hero, best, insideCircle);
+#if TOGETHER_QA
+        _lastNearestExit = best;
+#endif
         return best;
     }
 
@@ -2205,104 +2086,47 @@ public class LevelExitSync :
         if (_exitPointer != null && SafeRead(() => _exitPointer.destroyed, true))
         {
             _exitPointer = null;
-            _exitPointerDoorKey = string.Empty;
             _exitPointerDirty = true;
         }
+        if (!_exitPointerDirty) return;
+        _exitPointerDirty = false;
 
-        if (!_exitPointerDirty && _exitPointer != null)
-            return;
-
-        var watchedDoor = ResolveWatchedDoorKey(net);
-        if (string.IsNullOrWhiteSpace(watchedDoor))
+        var door = net.IsAlive ? WatchedDoor(net) : null;
+        if (door == null || AreAllPlayersReadyForDoor(door, net))
         {
             ClearExitPointer();
-            _exitPointerDirty = false;
             return;
         }
-
-        if (net == null || !net.IsAlive || AreAllPlayersReadyForDoor(watchedDoor, net))
-        {
-            ClearExitPointer();
-            _exitPointerDirty = false;
-            return;
-        }
-
-        if (_exitPointer != null &&
-            !SafeRead(() => _exitPointer.destroyed, true) &&
-            string.Equals(_exitPointerDoorKey, watchedDoor, StringComparison.Ordinal))
-        {
-            _exitPointerDirty = false;
-            return;
-        }
-
-        var level = ModEntry.me?._level ?? _lastLevel;
-        var door = FindExitTargetByDoorKey(level, watchedDoor);
-        if (door == null)
-        {
-            ClearExitPointer();
-            _exitPointerDirty = false;
-            return;
-        }
-
-        if (_exitPointer != null && !SafeRead(() => _exitPointer.destroyed, true))
-        {
-            _exitPointer.e = door;
-            _exitPointerDoorKey = watchedDoor;
-            _exitPointerDirty = false;
-            return;
-        }
-
         try
         {
+            if (_exitPointer != null)
+            {
+                if (!SameNativeProxy(_exitPointer.e, door)) _exitPointer.e = door;
+                return;
+            }
             _exitPointer = new Pointer(door, "".AsHaxeString(), 99999.0, MarkerColor);
-            _exitPointerDoorKey = watchedDoor;
             PointerFxHelper.SuppressPointerFx(_exitPointer, PointerFxSuppressionKey);
         }
         catch
         {
-            _exitPointer = null;
-            _exitPointerDoorKey = string.Empty;
-        }
-        finally
-        {
-            _exitPointerDirty = false;
+            ClearExitPointer();
         }
     }
 
-    private string ResolveWatchedDoorKey(NetNode? net)
+    private Entity? WatchedDoor(NetNode net)
     {
-        if (!_watchedDoorCacheDirty)
-            return _cachedWatchedDoorKey;
-
-        if (net != null && net.IsAlive)
-            EnsureReadyStateCache(net);
-
-        var watchedDoor = string.Empty;
-        if (_localPressed && _localInsideCircle && !string.IsNullOrWhiteSpace(_localDoorKey))
+        if (_localPressed && _localInsideCircle && SameSelection(_pressedDoor)) return _pressedDoor;
+        var level = ModEntry.me?._level ?? _lastLevel;
+        foreach (var state in _playerStates.Values)
         {
-            watchedDoor = _localDoorKey;
+            if (state.UserId == net.id || !state.Pressed || !state.InsideCircle ||
+                IsPlayerDownedForExit(state.UserId, net.id)) continue;
+            // A coordinate match alone can name a different exit after a reload.
+            var target = FindExitTargetByCoordinates(level, state.DoorCx, state.DoorCy, state.Consent.To);
+            if (target != null && target.GetType().Name == state.Consent.Kind &&
+                ResolveExitDestinationLevelId(target) == state.Consent.To) return target;
         }
-        else
-        {
-            var localId = net?.id ?? 0;
-            foreach (var pair in _playerStates)
-            {
-                var state = pair.Value;
-                if (!state.Pressed || !state.InsideCircle)
-                    continue;
-                if (string.IsNullOrWhiteSpace(state.DoorKey))
-                    continue;
-                if (state.UserId > 0 && IsPlayerDownedForExit(state.UserId, localId))
-                    continue;
-
-                watchedDoor = state.DoorKey;
-                break;
-            }
-        }
-
-        _cachedWatchedDoorKey = watchedDoor;
-        _watchedDoorCacheDirty = false;
-        return watchedDoor;
+        return null;
     }
 
     private void ClearExitPointer()
@@ -2320,7 +2144,6 @@ public class LevelExitSync :
         finally
         {
             _exitPointer = null;
-            _exitPointerDoorKey = string.Empty;
         }
     }
 
@@ -2368,12 +2191,13 @@ public class LevelExitSync :
     private void ResetLevelState(Level? newLevel)
     {
         _lastLevel = newLevel;
-        _pendingSpecialExit = null;
+        ClearPress();
+        _lastSharedGrid=null;
+        _pendingNativeSeedExit=null;
         _exitCandidatesLevel = null;
         _exitTargetCandidates.Clear();
         _exitTargetsByDoorKey.Clear();
-        _exitTargetCandidatesVersion = 0;
-        InvalidateNearestExitCache();
+        InvalidateExitCandidates();
         _localDoorKey = string.Empty;
         _localDoorCx = 0;
         _localDoorCy = 0;
@@ -2397,18 +2221,13 @@ public class LevelExitSync :
         // NOTE: _nextExitTransitionSequence / _lastAppliedExitTransitionSequence are deliberately
         // NOT reset here. They are session-monotonic: resetting them per level would let a stale
         // commit from the previous level pass the "newer than last applied" test.
-        _downedExitFollowDoorKey = string.Empty;
-        _downedExitFollowStartedTicks = 0;
         ClearBossRushGate();
         _readyStateCacheDirty = true;
-        _watchedDoorCacheDirty = true;
         _doorVisualRefreshDirty = true;
         _exitPointerDirty = true;
         _cachedExpectedPlayerCount = 1;
-        _cachedWatchedDoorKey = string.Empty;
         _hasCachedDownedSignature = false;
         _cachedDownedSignature = 0;
-        _exitPointerDoorKey = string.Empty;
 
         _staleDoorVisualKeys.Clear();
         foreach (var key in _doorVisuals.Keys)
@@ -2424,64 +2243,6 @@ public class LevelExitSync :
         ApplyLocalTimerPause(false);
     }
 
-    private void InvalidateNearestExitCache()
-    {
-        _nearestExitCacheLevel = null;
-        _nearestExitCacheHasValue = false;
-        _nearestExitCacheHeroX = double.NaN;
-        _nearestExitCacheHeroY = double.NaN;
-        _nearestExitCacheInsideCircle = false;
-        _nearestExitCacheCandidatesVersion = -1;
-        _nearestExitCacheTarget = null;
-    }
-
-    private bool TryGetCachedNearestExitTarget(Hero hero, Level level, out Entity? target, out bool insideCircle)
-    {
-        target = null;
-        insideCircle = false;
-        if (!_nearestExitCacheHasValue ||
-            !SameNativeProxy(_nearestExitCacheLevel, level) ||
-            _nearestExitCacheCandidatesVersion != _exitTargetCandidatesVersion)
-        {
-            return false;
-        }
-
-        var heroX = GetEntityX(hero);
-        var heroY = GetEntityY(hero);
-        var dx = heroX - _nearestExitCacheHeroX;
-        var dy = heroY - _nearestExitCacheHeroY;
-        if (dx * dx + dy * dy > NearestExitCacheReuseDistanceSq)
-            return false;
-
-        target = _nearestExitCacheTarget;
-        if (target == null)
-        {
-            insideCircle = _nearestExitCacheInsideCircle;
-            return true;
-        }
-        if (!IsTrackedExitTargetCandidate(level, target) || !IsAvailableExitTarget(target))
-        {
-            InvalidateNearestExitCache();
-            target = null;
-            return false;
-        }
-
-        insideCircle = IsEntityInsideExitCircle(hero, target);
-        _nearestExitCacheInsideCircle = insideCircle;
-        return true;
-    }
-
-    private void CacheNearestExitTarget(Level level, Hero hero, Entity? target, bool insideCircle)
-    {
-        _nearestExitCacheLevel = level;
-        _nearestExitCacheHasValue = true;
-        _nearestExitCacheHeroX = GetEntityX(hero);
-        _nearestExitCacheHeroY = GetEntityY(hero);
-        _nearestExitCacheInsideCircle = insideCircle;
-        _nearestExitCacheCandidatesVersion = _exitTargetCandidatesVersion;
-        _nearestExitCacheTarget = target;
-    }
-
     private void ApplyLocalTimerPause(bool paused)
     {
         if (_timerPausedByExit == paused)
@@ -2493,7 +2254,8 @@ public class LevelExitSync :
 
         try
         {
-            game.data.stopGameTime = paused;
+            if(paused)_timeStoppedBeforePress=game.data.stopGameTime;
+            game.data.stopGameTime=paused || _timeStoppedBeforePress;
             _timerPausedByExit = paused;
         }
         catch
@@ -2527,7 +2289,6 @@ public class LevelExitSync :
     private void MarkExitUiStateDirty()
     {
         _readyStateCacheDirty = true;
-        _watchedDoorCacheDirty = true;
         _doorVisualRefreshDirty = true;
         _exitPointerDirty = true;
     }
@@ -2571,10 +2332,10 @@ public class LevelExitSync :
             if (string.IsNullOrWhiteSpace(state.DoorKey))
                 continue;
 
-            if (_readyPlayerCounts.TryGetValue(state.DoorKey, out var count))
-                _readyPlayerCounts[state.DoorKey] = count + 1;
-            else
-                _readyPlayerCounts[state.DoorKey] = 1;
+            var site = state.UserId == net.id ? _pressSite :
+                (state.DoorCx, state.DoorCy, state.Consent.Kind, state.Consent.To);
+            _readyPlayerCounts.TryGetValue(site, out var count);
+            _readyPlayerCounts[site] = count + 1;
         }
 
         _cachedExpectedPlayerCount = ComputeExpectedPlayerCount(net);
@@ -2671,7 +2432,7 @@ public class LevelExitSync :
 
     private void IndexExitTargetCandidate(Entity? entity)
     {
-        if (!IsSupportedExitTarget(entity))
+        if (!CanIndexExit(entity))
             return;
 
         var key = BuildDoorKey(entity!.cx, entity.cy);
@@ -2708,9 +2469,9 @@ public class LevelExitSync :
 
     private void InvalidateExitCandidates()
     {
-        _exitTargetCandidatesVersion++;
-        InvalidateNearestExitCache();
-        _watchedDoorCacheDirty = true;
+#if TOGETHER_QA
+        _lastNearestExit = null;
+#endif
         _doorVisualRefreshDirty = true;
         _exitPointerDirty = true;
     }

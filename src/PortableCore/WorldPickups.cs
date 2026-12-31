@@ -12,13 +12,22 @@ internal enum KeySettlementOutcome
 internal sealed class WorldPickups
 {
     internal const int Limit=2048;
-    internal sealed record Receipt(string Scope,string Type,int X,int Y,string Kind,int Ticket,bool Dynamic=false);
+    internal sealed record Receipt(string Scope,string Type,int X,int Y,string Kind,int Ticket,bool Dynamic=false,int DropId=0);
     internal sealed record Save(Receipt[] Taken,Dictionary<string,int> Keys);
     // Different native key kinds may occupy one tile. Scroll colour is an
     // outcome and cannot give a replica a second claim to the same shrine.
-    internal readonly record struct Site(string Scope,string Type,int X,int Y,string KeyKind);
+    internal readonly record struct Site(string Scope,string Type,int X,int Y,string KeyKind,int DropId=0);
     internal static Site At(string scope,string type,int x,int y,string kind)=>
         new(scope,type,x,y,type=="key"?kind:"");
+    // A resident native scroll is identified by its host InventItem
+    // permanentId+1 (#555). A bounce changes the tile but cannot make a
+    // second reward. Zero preserves old saves, shrines and Challenge.
+    private static Site ReceiptSite(Receipt r)=>r.DropId>0?
+        new(r.Scope,r.Type,0,0,"",r.DropId):At(r.Scope,r.Type,r.X,r.Y,r.Kind);
+    internal Receipt? Lookup(Receipt r)=>taken.GetValueOrDefault(ReceiptSite(r));
+    internal Receipt? Scroll(string scope,int x,int y,int dropId=0)=>dropId>0
+        ? taken.GetValueOrDefault(new(scope,"scroll",0,0,"",dropId))
+        : taken.GetValueOrDefault(At(scope,"scroll",x,y,""));
     private readonly Dictionary<Site,Receipt> taken=[];
     private readonly Dictionary<Site,int> inFlight=[];
     private readonly Dictionary<string,int> stocks=new(StringComparer.Ordinal);
@@ -29,7 +38,9 @@ internal sealed class WorldPickups
     internal void SetStock(string kind,int value) {if(ValidName(kind) && value is >=0 and <=64)stocks[kind]=value;}
     internal static bool ValidName(string? value)=>value is {Length:>0 and <=48} && value.All(c=>char.IsAsciiLetterOrDigit(c)||c is '_' or '-');
     internal static bool Valid(Receipt? r)=>r is {Scope:{Length:>0 and <=112},Type:"key" or "scroll",
-        X:>=-1 and <=50000,Y:>=-1 and <=50000,Ticket:>0} && ValidName(r.Kind);
+        X:>=-1 and <=50000,Y:>=-1 and <=50000,Ticket:>0} && ValidName(r.Kind) &&
+        (r.DropId==0 || r is {Type:"scroll",Dynamic:true,DropId:>0,X:>=0,Y:>=0} &&
+         !r.Scope.StartsWith("Challenge@",StringComparison.Ordinal));
     internal bool IsInFlight(string scope,string type,int x,int y,string kind)=>
         inFlight.ContainsKey(At(scope,type,x,y,kind));
     internal bool TryBeginInFlight(string scope,string type,int x,int y,string kind,int ticket)
@@ -94,8 +105,8 @@ internal sealed class WorldPickups
         taken.GetValueOrDefault(At(scope,type,x,y,kind));
     internal Receipt? Get(string scope,string type,int x,int y)
     {
-        if(type!="key")return Get(scope,type,x,y,"");
-        // A coordinate-only query (older diagnostic probes) cannot disambiguate stacked keys.
+        if(type is not ("key" or "scroll"))return Get(scope,type,x,y,"");
+        // A coordinate-only diagnostic cannot disambiguate stacked items.
         Receipt? found=null;
         foreach(var r in InScope(scope))
             if(r.Type==type && r.X==x && r.Y==y)
@@ -108,13 +119,13 @@ internal sealed class WorldPickups
     internal bool Commit(Receipt r)
     {
         if(!Valid(r) || taken.Count>=Limit)return false;
-        var site=At(r.Scope,r.Type,r.X,r.Y,r.Kind);
+        var site=ReceiptSite(r);
         if(!taken.TryAdd(site,r))return false;
         inFlight.Remove(site);
         return true;
     }
     internal bool Observe(Receipt r)=>Valid(r) &&
-        (Get(r.Scope,r.Type,r.X,r.Y,r.Kind) is {} old ? old with {Dynamic=r.Dynamic}==r : Commit(r));
+        (Lookup(r) is {} old ? old with {Dynamic=r.Dynamic}==r : Commit(r));
 
     internal Receipt[] NextPage(string scope,ref int offset)
     {

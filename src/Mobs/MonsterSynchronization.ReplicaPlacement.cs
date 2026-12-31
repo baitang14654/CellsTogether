@@ -93,6 +93,21 @@ public partial class MobsSynchronization
         temporarilyHiddenMobSprites.Add(sprite);
     }
 
+    internal static void FinishRelayFrame()
+    {
+        FinishSlashDraw();
+#if TOGETHER_QA
+        try
+        {
+            if(ModEntry.Instance is {RelayObserved:{destroyed:false} actor} mod)
+                mod.InspectRelayDraw(actor.spr is {} observed && temporarilyHiddenMobSprites.Contains(observed));
+        }
+        finally { RestoreTemporaryMobDraws(); }
+#else
+        RestoreTemporaryMobDraws();
+#endif
+    }
+
     private static void RestoreTemporaryMobDraws()
     {
         foreach(var sprite in temporarilyHiddenMobSprites)

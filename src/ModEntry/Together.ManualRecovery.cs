@@ -24,7 +24,7 @@ public partial class ModEntry
         n.IsAlive && LobbySession._inActualRun && n.HasRemote && !IsRecoveryBarrierBlocking(n) &&
         !IsRemoteKingTransitionActive && !AwaitingScroll && !UsingCollector && !ChoosingPerk &&
         !_localFakeDead && me?._level is {destroyed:false} now &&
-        now.game?.curLevel==now && now.game.curCine is not {destroyed:false} &&
+        now.game is {} game && SameNativeProxy(game.curLevel,now) && game.curCine is not {destroyed:false} &&
         MultiplayerModUI.LevelExit.LevelExitSync.Active?.IsTransitionInProgress!=true;
 
     private int ManualSameBranchPeers(NetNode n,NativeWorldWitness local,long now)
@@ -65,7 +65,7 @@ public partial class ModEntry
                !CoopCombatScopeRules.SameBranch(h.World,here))
             {MultiplayerUI.PushSystemMessage("和房主不在同一区。先会合才可手动恢复。",5,1);return;}
             manualGuestWaitingUntil=now+6300;
-            n.SendTogether(FormattableString.Invariant($"wman|{++manualLocalSerial}|{room}|{here.Run}|{here.Map}|{here.Branch}"));
+            n.SendTogether(ManualRecoveryRequest.Wire(++manualLocalSerial,room,here));
         }
         ui.shouldClose=true;
         pauseUiRebuildRequested=true;
@@ -77,11 +77,11 @@ public partial class ModEntry
     {
         if(p[0] is not ("wman" or "wmanNo"))return false;
         EnsureManualRecoverySession(n);
-        if(NativeRoomFor(n) is not {} room || p.Length<3 || p[2]!=room || !long.TryParse(p[1],out var serial) || serial<=0)return true;
+        if(NativeRoomFor(n) is not {} room)return true;
         long now=Environment.TickCount64;
         if(!n.IsHost)
         {
-            if(sender==1 && p[0]=="wmanNo" && p.Length==3 && serial==manualLocalSerial && manualGuestWaitingUntil>now)
+            if(ManualRecoveryRequest.Refused(p,sender,room,manualLocalSerial,manualGuestWaitingUntil,now))
             {
                 manualGuestWaitingUntil=0;
                 pauseUiRebuildRequested=true;
@@ -89,18 +89,13 @@ public partial class ModEntry
             }
             return true;
         }
-        if(p[0]!="wman" || sender is <2 or >4 || p.Length!=6 ||
-           !int.TryParse(p[3],out var run) || !int.TryParse(p[5],out var branch))return true;
-        long lease=n.CombatPlayerLease(sender);
-        if(lease<=0)return true;
-        if(manualRate.TryGetValue(sender,out var old) && old.Lease==lease &&
-           (serial<=old.Serial || now<old.Next))return true;
-        manualRate[sender]=(lease,serial,now+10000);
+        if(sender is <2 or >4 || !ManualRecoveryRequest.TryAccept(p,sender,room,n.CombatPlayerLease(sender),
+            now,manualRate,out var request))return true;
         var here=CurrentNativeWorld(me?._level);
         int bit=WorldRecoveryTicket.Bit(sender);
-        if(!CanAskManualRecovery(n) || now<barrierNextStart || !here.IsValid || here.Run!=run ||
-           here.Map!=p[4] || here.Branch!=branch || (ManualSameBranchPeers(n,here,now)&bit)==0)
-        {n.SendTogetherTo(sender,$"wmanNo|{serial}|{room}");return true;}
+        if(!CanAskManualRecovery(n) || now<barrierNextStart || !request.Matches(here) ||
+           (ManualSameBranchPeers(n,here,now)&bit)==0)
+        {n.SendTogetherTo(sender,request.Refuse());return true;}
         if(manualHostRecovery is {} pending && pending.World.SameGrid(here))
             manualHostRecovery=(pending.World,pending.Peers|bit,pending.Until);
         else manualHostRecovery=(here,bit,now+4800);

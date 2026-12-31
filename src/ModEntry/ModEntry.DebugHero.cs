@@ -14,6 +14,7 @@ namespace DeadCellsMultiplayerMod
             return hero != null &&
                    me != null &&
                    ReferenceEquals(hero, me) &&
+                   (_net is not {IsAlive:true} || Instance?.CanOpenDebugControls(_net)==true) &&
                    MultiplayerSettingsStorage.IsDebugSectionEnabled &&
                    MultiplayerSettingsStorage.DebugPlayerImmortal;
         }

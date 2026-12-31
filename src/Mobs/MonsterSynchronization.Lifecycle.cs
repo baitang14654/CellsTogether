@@ -167,6 +167,13 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             }
         }
 
+        // HashLink may enter onDie through a fresh managed wrapper. Retain the
+        // exact recipient of this authoritative call only for its dynamic scope.
+        private static Mob? applyingClientDeath;
+        private static Mob ClientDeathSubject(Mob callback) =>
+            applyingClientDeath is {} recipient && AreLikelySameNativeMobProxy(recipient, callback)
+                ? recipient : callback;
+
         private static void RunWithAuthoritativeClientMobDie(Mob? mob, Action action)
         {
             if (action == null)
@@ -181,6 +188,11 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
 
             // During Collector's synced ending sequence, EndCollectorPreSmash/SmashCinem owns calling Collector.kill().
             // Don't destroy Collector prematurely out from under the active cinematic if host MOBDIE arrives slightly earlier.
+            if (presentingDefeat is {} playback && playback.Matches(mob))
+            {
+                if (!playback.Event.Finish(true)) return;
+                presentingDefeat=null;
+            }
             if (mob is dc.en.mob.boss.Collector)
             {
                 var curCine = dc.pr.Game.Class.ME?.curCine;
@@ -193,14 +205,16 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             }
 
             var isBoss = BossSyncHelpers.IsBossMob(mob);
+            var previous = applyingClientDeath;
+            applyingClientDeath = mob;
             authoritativeClientMobDieDepth++;
-            if (isBoss)
-            {
-                authoritativeClientBossDieDepth++;
-                ModEntry.Instance?.AuthorizeBossOutro();
-            }
             try
             {
+                if (isBoss)
+                {
+                    authoritativeClientBossDieDepth++;
+                    ModEntry.Instance?.AuthorizeBossOutro();
+                }
                 action();
             }
             finally
@@ -208,6 +222,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                 if (isBoss)
                     authoritativeClientBossDieDepth--;
                 authoritativeClientMobDieDepth--;
+                applyingClientDeath = previous;
             }
         }
 

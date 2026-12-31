@@ -17,6 +17,8 @@ namespace DeadCellsMultiplayerMod
 
         internal static void ResetLobbyReadyStateLocked()
         {
+            rulePage=null;
+            fireChoice=25;
             _localReady = false;
             _playersDisplay.Clear();
         }
@@ -60,7 +62,7 @@ namespace DeadCellsMultiplayerMod
 
         internal static void ToggleLocalReadyFromMenu(TitleScreen screen)
         {
-            SetLocalReady(!ReadSessionSnapshot().LocalReady, sendToRemote: true, refreshMenu: true);
+            SetLocalReady(JoiningRunningRoom || !ReadSessionSnapshot().LocalReady, sendToRemote: true, refreshMenu: true);
             screen.ShouldAutoHideConnectionUI(true);
         }
 
@@ -148,7 +150,7 @@ namespace DeadCellsMultiplayerMod
                 _playersDisplay.Add(new PlayerInfo
                 {
                     UserId = localId,
-                    Name = localName,
+                    Name = net?.PartyLabel(localId,localName)??localName,
                     Ready = state.LocalReady,
                     IsHost = state.Role == NetRole.Host
                 });
@@ -185,7 +187,7 @@ namespace DeadCellsMultiplayerMod
                     _playersDisplay.Add(new PlayerInfo
                     {
                         UserId = remote.Id,
-                        Name = name,
+                        Name = net.PartyLabel(remote.Id,name),
                         Ready = ready,
                         IsHost = remote.Id == 1
                     });
@@ -204,9 +206,12 @@ namespace DeadCellsMultiplayerMod
             });
         }
 
+        internal static bool JoiningRunningRoom => _role==NetRole.Client && !_inActualRun && remoteRunningWorld!=null;
+
         internal static string GetReadyButtonLabel()
         {
-            return ReadSessionSnapshot().LocalReady ? "Ready: On" : "Ready: Off";
+            if(JoiningRunningRoom)return ReadSessionSnapshot().LocalReady?"正在同步…":"继续游戏";
+            return Localize(ReadSessionSnapshot().LocalReady ? "Ready: On" : "Ready: Off");
         }
 
         internal static string GetPendingLaunchSummaryLabel(TitleScreen? screen)
@@ -218,9 +223,7 @@ namespace DeadCellsMultiplayerMod
             if (action == PendingLaunchAction.LoadSave)
             {
                 var continueCustom = ResolveCurrentSaveIsCustom(screen);
-                return string.Create(
-                    CultureInfo.InvariantCulture,
-                    $"Continue ({GetModeLabel(continueCustom)})");
+                return FormatLocalized("Continue ({0})", GetModeLabel(continueCustom));
             }
 
             return GetModeLabel(custom);

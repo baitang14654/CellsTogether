@@ -2,7 +2,7 @@ namespace DeadCellsMultiplayerMod;
 
 /// <summary>
 /// One authoritative identity for main-menu branding, packaging, log diagnostics, and the network handshake.
-/// All version constants are generated from Together\version.props at build time so future updates only edit one file.
+/// All version constants are generated from the repository's version.props.
 /// </summary>
 internal static partial class BuildInfo
 {
@@ -36,6 +36,10 @@ internal static partial class BuildInfo
         return string.IsNullOrEmpty(versionTag) ? name : $"{name}  {versionTag}";
     }
 
-    internal static string TitleVersionTag => FormatTitleVersionTag(DisplayVersion, SemVer);
-    internal static string TitleBannerText => FormatTitleBanner(EnglishName, DisplayVersion, SemVer);
+    // The mainline display label already includes both the brand and the version.
+    // Keep the two elements separate so the menu can still scale and tint them independently.
+    private static readonly bool FullLabel = DisplayVersion.EndsWith(" " + SemVer, StringComparison.Ordinal);
+    internal static string TitleName => FullLabel ? DisplayVersion[..^(SemVer.Length + 1)] : EnglishName;
+    internal static string TitleVersionTag => FullLabel ? SemVer : FormatTitleVersionTag(DisplayVersion, SemVer);
+    internal static string TitleBannerText => FullLabel ? DisplayVersion : FormatTitleBanner(EnglishName, DisplayVersion, SemVer);
 }

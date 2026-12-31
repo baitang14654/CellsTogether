@@ -11,9 +11,11 @@ public partial class ModEntry
     internal static void CancelResume()
     {
         ResumingLevel=false;
+        loadingHealth=null;
     }
 
-    private sealed record RoomState(string World,int Party,int RunSeed=0,int TraversalMask=0);
+    private static SavedHealth? loadingHealth;
+    private sealed record RoomState(string World,int Party,int RunSeed=0,int TraversalMask=0,SavedHealth? Health=null);
     private static string RoomPath()=>LobbySession.GetAbsoluteSavePath($"MSave/room_{LobbySession.ResolveSaveSlotNumber(null)}.json");
 
     private static RoomState? ReadRoom()
@@ -29,16 +31,34 @@ public partial class ModEntry
         return null;
     }
 
-    private static int PriorParty() => ReadRoom()?.Party ??
-        (MUser.GetCurrentCoopId()?.StartsWith("import_",StringComparison.Ordinal)==true ? 1 : 1+NetNode.ConnectedClientCount);
-    internal static int GetPriorPartyForHpScaling() => PriorParty();
+    internal static SavedHealth CaptureCurrentHealth(NetNode? n,int count)
+    {
+        var rules=n?.CombatRules??default;
+        int members=Instance?.BossParty(me?._level,count)??count;
+        return SavedHealth.Capture(rules,count) with {Boss=rules.Factor(LifeClass.Boss,members)};
+    }
+
+    internal static SavedHealth PriorHealth()
+    {
+        var n=LobbySession.NetRef;
+        var live=CaptureCurrentHealth(n,n?.CombatPartySize??1);
+        if(!ResumingLevel)return live;
+        if(loadingHealth is {} cached)return cached;
+        SavedHealth previous;
+        if(ReadRoom() is {} room)
+            previous=room.Health is {Valid:true} saved?saved:SavedHealth.Legacy(room.Party,
+                MultiplayerSettingsStorage.MobsHpMultiplier,MultiplayerSettingsStorage.BossesHpMultiplier);
+        else previous=MUser.GetCurrentCoopId()?.StartsWith("import_",StringComparison.Ordinal)==true
+            ?SavedHealth.Capture(default,1):live;
+        loadingHealth=previous;
+        return previous;
+    }
 
     private long _continueCatchupUntilMs;
 
     internal void MarkContinueSaveResumed()
     {
         if(pendingJoinLanding==null)_continueCatchupUntilMs = Environment.TickCount64 + 10000;
-        ForceNextGameTimeSnap();
     }
 
     private void TickContinueCatchupAndCheckpoints(NetNode n, long now)
@@ -80,22 +100,26 @@ public partial class ModEntry
 
     }
 
-    private void RememberRoom(dc.User user)
+    private void RememberRoom(dc.User user,bool savedLevel=false)
     {
         try
         {
             if (MUser.GetCurrentCoopId() is not {} id || ResumingLevel) return;
-            var party=1+NetNode.ConnectedClientCount;
             int seed=user.mainGameData?.gameSeed??0;
+            var prior=ReadRoom();
+            if(prior?.RunSeed!=seed)prior=null;
             int acquired=seed>0 && traversalSeed==seed && traversalWorld==id ? sharedTraversal : 0;
-            if (acquired==0 && ReadRoom() is {} previous && previous.RunSeed==seed) acquired=previous.TraversalMask & 15;
-            var state=new RoomState(id,party,seed,acquired);
+            if(acquired==0&&prior!=null)acquired=prior.TraversalMask&15;
+            var health=savedLevel?Mobs.Bosses.BossHpScaling.WithSerializedBases(
+                CaptureCurrentHealth(_net,_net?.CombatPartySize??1)):prior?.Health;
+            var state=new RoomState(id,health?.Party??prior?.Party??1,seed,acquired,health);
             var path=RoomPath();
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
             var tmp=path+"."+Environment.ProcessId+".tmp";
             File.WriteAllBytes(tmp,JsonSerializer.SerializeToUtf8Bytes(state));
             File.Move(tmp,path,true);
             PersistRoomBlueprint(user,id);
+            if(personalNet==_net && personalRoomSeed==seed && personalRoomWorld==id)FlushPersonalClocks();
             if (_net is { IsAlive: true, IsHost: true } hostNet && LobbySession._inActualRun)
                 hostNet.SendTogether($"saveSync|{Area}|1");
         }
@@ -154,8 +178,13 @@ public partial class ModEntry
     {
         dc.Hook_Main.getGame += (orig,main,mode) =>
         {
+            // v35 Main.getGame #5644 pc29..34 runs Save.tryLoad for a Rush
+            // too. The previous room User was released by cleanUser at pc4.
+            // Bind the same isolated slot and replacement before native world
+            // generation, including the nested launch from a custom door.
+            bool fresh=mode is dc.LaunchMode.NewGame or dc.LaunchMode.NewBossRushGame;
             bool coOp=LobbySession.CurrentRole!=NetRole.None &&
-                mode is (dc.LaunchMode.LoadSave or dc.LaunchMode.NewGame);
+                (fresh || mode is dc.LaunchMode.LoadSave);
             if(!coOp) { RestoreNativeUserAfterGuest(enteringLocalGame:true);return orig(main,mode); }
             bool guest = LobbySession.CurrentRole==NetRole.Client;
             if(guest && mode is dc.LaunchMode.LoadSave) return null!; // Fail closed; guest auto-launch only uses an in-memory NewGame.
@@ -167,26 +196,26 @@ public partial class ModEntry
             // Some vanilla LoadSave branches pass options.curSlot explicitly instead of
             // querying fileName(null). Pin just the synchronous native loader, never the
             // solo menu, and don't save the Options object while temporarily pinned.
-            if(options!=null) options.curSlot=pickedSlot.Number;
-            nativeSlot=pickedSlot;
-            blankNativeUser=null;
             var oldUser=main.user??LobbySession.GetTitleScreen()?.user;
             bool success=false;
-            if (mode is dc.LaunchMode.NewGame && (guest ||
-                !File.Exists(Path.Combine(pickedSlot.Root,NativeSlotName(pickedSlot.Number)))))
-            {
-                // A native new game can reuse Main.user when tryLoad returns null. When the chosen
-                // co-op slot is empty Main.user may still hold a title/solo user from another slot.
-                blankNativeUser=new dc.User();
-                main.user=blankNativeUser;
-                Logger.Information("[Together][Save] Co-op UI slot={Number} index={Index}: fresh isolated User (guest={Guest})",
-                    pickedSlot.Number+1,pickedSlot.Number,guest);
-            }
+            bool custom=mode is dc.LaunchMode.NewGame {Param0:true} or dc.LaunchMode.NewBossRushGame {Param0:true};
+            nativeSlot=pickedSlot;
+            blankNativeUser=null;
             nativeGameLoadDepth++;
-            bool custom=mode is dc.LaunchMode.NewGame {Param0:true};
             if(custom) nativeCustomGameDepth++;
             try
             {
+                if(options!=null) options.curSlot=pickedSlot.Number;
+                if (fresh && (guest ||
+                    !File.Exists(Path.Combine(pickedSlot.Root,NativeSlotName(pickedSlot.Number)))))
+                {
+                    // Even an empty slot can inherit Main.user from another slot.
+                    // Construction and assignment are part of the loading scope.
+                    blankNativeUser=new dc.User();
+                    main.user=blankNativeUser;
+                    Logger.Information("[Together][Save] Co-op UI slot={Number} index={Index}: fresh isolated User (guest={Guest})",
+                        pickedSlot.Number+1,pickedSlot.Number,guest);
+                }
                 if(!guest && mode is dc.LaunchMode.LoadSave)LobbySession.ObserveHostContinueNativeLoad(null);
                 var created=orig(main,mode);
                 if(!guest && mode is dc.LaunchMode.LoadSave)LobbySession.ObserveHostContinueNativeLoad(created?.user!=null);
@@ -200,13 +229,23 @@ public partial class ModEntry
             }
             finally
             {
-                if (!success && blankNativeUser!=null && SameNativeProxy(main.user,blankNativeUser)) main.user=oldUser;
-                if(options!=null && outsideSlot is int prior) options.curSlot=prior;
+                var temporary=blankNativeUser;
                 nativeSlot=priorSlot;
                 blankNativeUser=priorBlank;
                 nativeGameLoadDepth--;
                 if(custom) nativeCustomGameDepth--;
-
+                try
+                {
+                    // Main.getGame clears Main.user before Save.tryLoad. An exception
+                    // between the two calls must not detach a still-live guest.
+                    if (!success && (main.user==null || (temporary!=null && SameNativeProxy(main.user,temporary))))
+                        main.user=oldUser;
+                }
+                finally
+                {
+                    // An untouched title screen can legitimately have no slot yet.
+                    if(options!=null) options.curSlot=outsideSlot;
+                }
             }
         };
         dc.tool.Hook__Save.tryLoad += orig =>

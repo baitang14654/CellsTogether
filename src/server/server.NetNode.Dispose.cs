@@ -52,7 +52,7 @@ public sealed partial class NetNode
         }
         foreach (var steamClient in steamClients)
         {
-            _steamBridge?.TryClosePeer(steamClient.SteamId.m_SteamID);
+            if (steamClient.TryBeginClose()) RequestSteamPeerClose(steamClient);
             try { steamClient.Dispose(); } catch { }
             if (steamClient.AssignedId >= 2)
             {
@@ -83,13 +83,7 @@ public sealed partial class NetNode
         Interlocked.Exchange(ref _nextHostLevelSeedSequence, 0);
         lock (_hostCacheSync)
         {
-            _cachedHostSeed = null;
-            _cachedHostRunSeedSequence = null;
-            _cachedHostLaunchKind = null;
-            _cachedHostRunCommitPayload = null;
-            _cachedHostRunExecutePayload = null;
-            _cachedHostRunReadyPayload = null;
-            _cachedHostRunLaunchSequence = null;
+            ClearHostLaunchLocked();
             _cachedHostBossRune = null;
             _cachedHostSerializerSeq = null;
             _cachedHostSerializerUid = null;
@@ -103,13 +97,12 @@ public sealed partial class NetNode
             _cachedHostRuneProgressPayload = null;
             _cachedHostCoopId = null;
             _cachedHostHasContinueSave = false;
-            _cachedHostMobsHpMult = null;
-            _cachedHostBossesHpMult = null;
+            _cachedHostRules = null;
         }
         lock (_sync)
         {
             ClearRemoteStateLocked();
-            _hasLocalHpSnapshot = false;
+            _localHealth = null;
         }
         ClearTogetherTransport();
         ClearNativeWorldRecipeCache();

@@ -74,7 +74,7 @@ public partial class InteractionSync
     private void RememberHostLatchedBreakableGround(int cx, int cy, string scopedLevelId)
     {
         var net = LobbySession.NetRef;
-        if (net == null || !net.IsAlive || !net.IsHost || string.IsNullOrWhiteSpace(scopedLevelId))
+        if (net == null || !net.IsAlive || !net.DrivesCombat || string.IsNullOrWhiteSpace(scopedLevelId))
             return;
         _hostBrokenGrounds.Add((cx, cy, scopedLevelId));
     }
@@ -84,7 +84,7 @@ public partial class InteractionSync
         if (vineLadder == null)
             return;
         var net = LobbySession.NetRef;
-        if (net == null || !net.IsAlive || !net.IsHost)
+        if (net == null || !net.IsAlive || !net.DrivesCombat)
             return;
         _hostActivatedVineLadders.Add(vineLadder);
     }
@@ -94,7 +94,7 @@ public partial class InteractionSync
         if (teleport == null)
             return;
         var net = LobbySession.NetRef;
-        if (net == null || !net.IsAlive || !net.IsHost)
+        if (net == null || !net.IsAlive || !net.DrivesCombat)
             return;
         _hostOpenedTeleports.Add(teleport);
     }
@@ -125,7 +125,7 @@ public partial class InteractionSync
     /// </summary>
     private void BroadcastAuthoritativePersistentInteractions(NetNode net)
     {
-        if (!net.IsHost || !IsNetReadyForSend(net))
+        if (!net.DrivesCombat || !IsNetReadyForSend(net))
             return;
 
         var level = ModEntry.me?._level;

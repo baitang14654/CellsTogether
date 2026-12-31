@@ -27,21 +27,21 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
     public partial class MobsSynchronization
     {
 
-        internal static void ResumeLevel(Level level,int party)
+        internal static void ResumeLevel(Level level,SavedHealth saved)
         {
             if (!MultiplayerSettingsStorage.EnableMobsSync) return;
             OnActivatedMap(level.map?.id?.ToString());
-            Serilog.Log.Information("[Together] Restoring combat map {Area} savedParty={Party}",level.map?.id?.ToString(),party);
-            if (LobbySession.NetRef?.IsHost==true && party>1)
+            Serilog.Log.Information("[Together] Restoring combat map {Area} savedParty={Party}",level.map?.id?.ToString(),saved.Party);
+            if (LobbySession.NetRef?.DrivesCombat==true)
             {
                 var list=level.entities;
                 for(int i=0;i<list.length;i++)
                     if(list.getDyn(i) is Mob mob && IsSyncMob(mob))
-                        BossHpScaling.AdoptSaved(mob,party);
+                        BossHpScaling.AdoptSaved(mob,saved);
             }
             if (!s_levelIdentityReady || currentLevel!=level) RebuildMobArray(level, forceResumeRebuild: true);
             ApplyHpMultiplierToTrackedMobs();
-            if (LobbySession.NetRef is { IsAlive: true, IsHost: false } net && TryGetCurrentLevelIdentityToken(out var gen))
+            if (LobbySession.NetRef is { IsAlive: true, DrivesCombat: false } net && TryGetCurrentLevelIdentityToken(out var gen))
             {
                 joins = 0;
                 nextJoin = 0;
@@ -70,7 +70,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             if (RebuildMobArray(level, forceResumeRebuild: true))
             {
                 ApplyHpMultiplierToTrackedMobs();
-                if (!net.IsHost && TryGetCurrentLevelIdentityToken(out var gen))
+                if (!net.DrivesCombat && TryGetCurrentLevelIdentityToken(out var gen))
                 {
                     joins = 0;
                     nextJoin = 0;
@@ -287,6 +287,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                 s_lastHostBossReliableKeyframeToken = s_levelIdentityToken;
                 s_lastHostAuthoritativeFullResyncFrame = -99999.0;
                 s_lastHostAuthoritativeFullResyncToken = s_levelIdentityToken;
+                s_hostCatchUpCursor = 0;
             }
 
             ClearSyncQuiesceAfterRebuild();
@@ -593,7 +594,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             clientMobTargets.Clear();
             clientCachedAttackTargetByMob.Clear();
             clientQueuedOldSkillMarkers.Clear();
-            hostLastSentContactTargetUserIdByMob.Clear();
+            contactNotices.Clear();
             clientLastReportedMobLife.Clear();
             clientLastSentAffectPayloadBySyncId.Clear();
             clientLastSentDrawStateBySyncId.Clear();
@@ -608,7 +609,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             clientActiveNetworkAttackMobs.Clear();
             clientBossSkillCallbackLeaseMobs.Clear();
             clientNetworkAttackStartFrame.Clear();
-            clientAiLockedMobs.Clear();
+            // AI lock ownership follows live native mobs through rebuilds and parked levels.
             clientPendingSuppressedBossDies.Clear();
             clientCompletedAuthoritativeBossDeaths.Clear();
             ResetBossDeathWatchdogStateLocked();
@@ -642,6 +643,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             s_clientMobTombstonesBySyncId.Clear();
             s_lastHostAuthoritativeFullResyncFrame = -99999.0;
             s_lastHostAuthoritativeFullResyncToken = 0;
+            s_hostCatchUpCursor = 0;
             s_hostAuthoritativeBootstrapResyncsRemaining = 0;
             s_lastHostMobRegistryToken = 0;
             s_lastHostMobRegistrySendFrame = -99999.0;
@@ -768,7 +770,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             clientMobTargets.Remove(mob);
             clientCachedAttackTargetByMob.Remove(mob);
             clientQueuedOldSkillMarkers.Remove(mob);
-            hostLastSentContactTargetUserIdByMob.Remove(mob);
+            contactNotices.Remove(mob);
             clientLastReportedMobLife.Remove(mob);
             clientLastAppliedAnimPayloadByMob.Remove(mob);
             clientLastAnimationApplyFrameByMob.Remove(mob);
@@ -776,7 +778,6 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             clientActiveNetworkAttackMobs.Remove(mob);
             clientBossSkillCallbackLeaseMobs.Remove(mob);
             clientNetworkAttackStartFrame.Remove(mob);
-            clientAiLockedMobs.Remove(mob);
         }
 
         private static bool ShouldRetainMobSyncIdOnTemporaryUnregisterLocked(Level? level, Mob mob)
@@ -825,11 +826,10 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             s_mobSyncAliases.Remove(mob);
             clientCachedAttackTargetByMob.Remove(mob);
             clientQueuedOldSkillMarkers.Remove(mob);
-            hostLastSentContactTargetUserIdByMob.Remove(mob);
+            contactNotices.Remove(mob);
             clientActiveNetworkAttackMobs.Remove(mob);
             clientBossSkillCallbackLeaseMobs.Remove(mob);
             clientNetworkAttackStartFrame.Remove(mob);
-            clientAiLockedMobs.Remove(mob);
             s_trackedMobValidationPending = true;
 
             MobSyncTrace.LogBindSyncId(
@@ -920,7 +920,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             clientMobTargets.Remove(mob);
             clientCachedAttackTargetByMob.Remove(mob);
             clientQueuedOldSkillMarkers.Remove(mob);
-            hostLastSentContactTargetUserIdByMob.Remove(mob);
+            contactNotices.Remove(mob);
             clientLastReportedMobLife.Remove(mob);
             clientLastAppliedAnimPayloadByMob.Remove(mob);
             clientLastAnimationApplyFrameByMob.Remove(mob);
@@ -928,7 +928,6 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             clientActiveNetworkAttackMobs.Remove(mob);
             clientBossSkillCallbackLeaseMobs.Remove(mob);
             clientNetworkAttackStartFrame.Remove(mob);
-            clientAiLockedMobs.Remove(mob);
 
             // Cache cleanup must only clear a mob that owns this exact managed registration. A
             // transient HaxeProxy wrapper must never delete the canonical entity's sync mapping.
@@ -1538,7 +1537,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                     return false;
 
                 // Clients never invent NetIds — host is the sole authority (native ids diverge).
-                if (LobbySession.NetRef?.IsHost != true)
+                if (LobbySession.NetRef?.DrivesCombat != true)
                     return false;
 
                 // A direct unbound entry can mask an already mapped native alias.
@@ -1551,6 +1550,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                 MobToId[mob] = syncId;
                 IdToMob[syncId] = mob;
                 StampHostBossNetIdLocked(mob, syncId);
+                AnnounceRuntimeMob(syncId,mob);
                 // Dynamic/runtime-spawned mobs must be in the canonical tracked list immediately;
                 // otherwise the first dirty packet creates an IdToMob entry that is rejected as
                 // untracked_mob on the next dequeue.
@@ -1634,6 +1634,13 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             var bossEntityId = BossStateSync.TryGetEntityId(state.StatePayload);
 
             var mappedMob = ResolveTrackedMobBySyncIdLocked(state.Index);
+            // During ownership transfer the previous simulator's live actors
+            // can be standing at one another's spawn points. Wait for the
+            // registry or full repair before inferring an ordinary identity.
+            if(mappedMob==null && bossEntityId<=0 &&
+               GetResidentScope(currentLevel,LobbySession.NetRef,s_levelIdentityToken) is
+                   {Rejoining:true,Starts:{Count:>0}} &&
+               !IsBossRelatedEntity(state.Type))return null;
             if (mappedMob != null)
             {
                 var reserved = reservedMobs != null && reservedMobs.Contains(mappedMob);
@@ -1742,6 +1749,9 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                     state.Y);
                 return unboundMob;
             }
+
+            // Single native summons can roll different spawn cells on the two peers.
+            if (TryBindEyeBirthLocked(state, reservedMobs) is {} arm) return arm;
 
             // Level.boss anchor for encounter bosses only (proximity-free, type-checked).
             if (TryResolveLevelBossAnchorForStateLocked(state, reservedMobs, bossEntityId, out var anchoredBoss) &&
@@ -1963,8 +1973,12 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                     "attack",
                     attack.Index,
                     expectedType ?? string.Empty,
-                    mappedMob != null ? BuildMobStateTypeSignature(mappedMob) : string.Empty,
+                    BuildMobStateTypeSignature(mappedMob),
                     "type_mismatch");
+                // A delayed attack does not supersede a live registration. Only
+                // state or registry updates can change an ordinary resident's type.
+                if (!IsBossRelatedEntity(expectedType) && IsStateRebindCandidateLocked(mappedMob) &&
+                    MappingOwnsSyncIdLocked(mappedMob,attack.Index)) return null;
                 InvalidateTrackedSyncCacheLocked(attack.Index, "attack_type_mismatch");
             }
 
@@ -2127,6 +2141,9 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                 nextRuntimeSyncId = syncId + 1;
             clientAuthoritativeStateSeenSyncIds.Add(syncId);
 
+#if TOGETHER_QA
+            QaBeastBinding(mob, syncId, "rebind");
+#endif
             ValidateTrackedIntegrityLocked("track_rebind");
             return true;
         }

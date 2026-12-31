@@ -438,9 +438,16 @@ namespace DeadCellsMultiplayerMod
             TryTrackCameraTarget(target, immediate, forceTrack);
         }
 
+        // MeetScribe (#14893) tracks the NPC and RedTeleportation (#15226) clears
+        // the target. Neither is a reason to refollow a player mid-scene.
+        internal static bool NativeSceneOwnsCamera(dc.pr.Game? current) =>
+            current?.curCine is { destroyed: false } scene && !IsModFakeDeathCine(scene);
+
         private void TryTrackCameraTarget(Entity? target, bool immediate, bool forceTrack)
         {
-            var viewport = me?._level?.viewport ?? game?.curLevel?.viewport;
+            var level = me?._level;
+            if (NativeSceneOwnsCamera(level?.game ?? game)) return;
+            var viewport = level?.viewport ?? game?.curLevel?.viewport;
             if (viewport == null)
                 return;
 
@@ -462,29 +469,21 @@ namespace DeadCellsMultiplayerMod
             target = null;
             if (remoteId <= 0)
                 return false;
-            if (IsRemotePlayerDowned(remoteId))
+            if (DownIndicator(remoteId))
+                return false;
+            if (_net is {IsAlive:true} session && _localFakeDead &&
+                RescueGroup(session,remoteId)==null)
                 return false;
 
             var localId = _net?.id ?? 0;
             if (!TryGetClientIndex(localId, remoteId, out var index))
                 return false;
-            if (index < 0 || index >= clients.Length)
-                return false;
-            if (_pendingClientDisposeTicks.ContainsKey(index))
+            if (clientIds[index] != remoteId || _pendingClientDisposeTicks.ContainsKey(index))
                 return false;
 
             var client = clients[index];
             if (!IsUsableCameraEntity(client))
                 return false;
-
-            var localLevelId = GetCurrentLevelId();
-            var remoteLevelId = client?._level?.map?.id?.ToString();
-            if (!string.IsNullOrWhiteSpace(localLevelId) &&
-                !string.IsNullOrWhiteSpace(remoteLevelId) &&
-                !string.Equals(localLevelId, remoteLevelId, StringComparison.Ordinal))
-            {
-                return false;
-            }
 
             target = client;
             return true;
@@ -497,7 +496,9 @@ namespace DeadCellsMultiplayerMod
 
             try
             {
-                return !entity.destroyed && entity._level != null;
+                // A reload can leave a previous ghost alive under the same map id.
+                return !entity.destroyed && entity._level is { destroyed: false } level &&
+                       SameNativeProxy(level, me?._level);
             }
             catch
             {

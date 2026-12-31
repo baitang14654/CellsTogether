@@ -1,527 +1,286 @@
 using dc;
+using BossPlayback = DeadCellsMultiplayerMod.Mobs.MobsSynchronization.MobsSynchronization;
 using dc.en.inter;
-using dc.en.inter.npc;
-using dc.tool;
-using dc.haxe.ds;
-using ModCore.Utilities;
-using DeadCellsMultiplayerMod.AdvancedCoop;
-using System.Text.Json;
+using dc.pr;
+using DeadCellsMultiplayerMod.MultiplayerModUI.lifeUI;
 
 namespace DeadCellsMultiplayerMod;
 
 public partial class ModEntry
 {
-    private string sceneArea="";
-    private long sceneSerial,sceneReceived,sceneExpires;
-    private dc.pr.Level? pendingSceneLevel;
-    private bool replayingScene;
-    private string activeScene="",skipPending="";
-    private long skipUntil;
-    private (string Key,string Action,int? Step,long Until)? pendingScene;
-    private bool replayingCollectorLastHit;
-    private bool replayingThroneShield;
-    private long throneShieldDeadline;
-    private (string Map,bool HostHasKingSkin,long Until)? pendingCollectorLastHit;
+    // The personal narrative is wholly native. Calling an NPC or a hidden
+    // trigger with a different player's hero can walk, move or transform it.
+    // A vote only ever completes an existing, local, skippable cinematic.
+    private (Level Level, long Seat, long Until)? pendingCollectorLastHit;
+    private bool replayingCollectorLastHit, collectorRequested;
+    private Level? collectorEnded;
+    private (Level Level, long Seat, long Until)? throneShield;
+
+    private (Level Level,long Seat,long Until,DefeatCue Cue)? waitingDefeat;
+
+    internal void AnnounceDefeat(NetNode net,dc.en.Mob boss,DefeatCue cue)
+    {
+        if(!cue.Supported||net!=_net||!net.DrivesCombat||!SameNativeProxy(boss._level,me?._level)||
+           !IsBossCineCompleted(Area)||ArenaProgressGroup(net)?.Owner!=net.id)return;
+#if TOGETHER_QA
+        Logger.Information("[DefeatQA] p={P} publish={Cue}",net.id,cue.Wire);
+#endif
+        SendArenaProgress(net,"defeat",cue.Wire);
+    }
+
+    private GameCinematic? inspectedScene;
+    private Level? inspectedLevel;
+    private bool sceneIsPersonal;
+    [ThreadStatic] private static Level? startingPersonalScene;
+    private bool IsPersonalStory(GameCinematic? scene)
+    {
+        if(scene is not {destroyed:false} || _net is not {IsAlive:true,HasRemote:true} ||
+           !LobbySession._inActualRun || IsRemoteKingTransitionActive || _localFakeDead ||
+           me?._level is not {destroyed:false} level || !SameNativeProxy(level.game?.curLevel,level))return false;
+        if(SameNativeProxy(inspectedScene,scene) && SameNativeProxy(inspectedLevel,level))return sceneIsPersonal;
+        inspectedScene=scene;
+        inspectedLevel=level;
+        var name=scene.GetType().Name;
+        var map=Area;
+        sceneIsPersonal=PersonalScene.Supports(name,map,false) && !IsBossLevel(map);
+        return sceneIsPersonal;
+    }
+
+    private bool LocalCombatSheltered=>LocalMenuOpen || IsPersonalStory(me?._level?.game?.curCine);
+
+    // OnHeroUpdate intentionally skips cinematics. Consume the other player's
+    // changing coordinates here as well, including a first contact made only
+    // AFTER the opening dialogue started. Do not unlock the speaker's controls.
+    private void TickPersonalStoryPeers(NetNode n)
+    {
+        if(me?._level?.game is not {paused:false,curCine:{destroyed:false} scene} active ||
+           !IsPersonalStory(scene) || IsRemoteKingCreationBlocked || IsRecoveryBarrierBlocking(n))return;
+        if(_ghost==null || !SameNativeProxy(_ghostOwnerHero,me) || !SameNativeProxy(_ghostOwnerGame,active))
+            EnsureCoopRuntimeBootstrap(duringPersonalStory:true);
+        if(_ghost==null || !SameNativeProxy(_ghostOwnerHero,me) || !SameNativeProxy(_ghostOwnerGame,active))return;
+        SendHeroCoords();
+        ReceiveGhostCoords();
+    }
 
     private void RestoreStory()
     {
-        pendingScene=null;
-        deferredNarrative.Clear();acceleratedStory=null;
-        pendingCollectorLastHit=null;
-        replayingCollectorLastHit=false;
-        replayingThroneShield=false;
-        throneShieldDeadline=0;
-        activeScene=skipPending=sceneArea="";
-        sceneReceived=sceneExpires=skipUntil=0;
-        requestedScenes.Clear();pendingSceneLevel=null;arenaRequest=null;openingArena=null;
+        CloseWatch();
+        waitingDefeat=null;
+        BossPlayback.ResetDefeat();
+        inspectedScene=null;
+        inspectedLevel=null;
+        storyPoll.Reset();
+        reportNext=0;
+        pendingCollectorLastHit=throneShield=null;
+        collectorEnded=null;
+        replayingCollectorLastHit=collectorRequested=false;
+        ResetGathering();
     }
 
-    private static bool SharedTrigger(HiddenTrigger t)
-    {
-        var id=t.genericEventId?.ToString();
-        return id!=null && (SharedAreaEvents.Contains(id) || id.Contains("cine",StringComparison.OrdinalIgnoreCase));
-    }
+    private bool OnDetachedFloor(NetNode n) =>
+        FreeRoutes && n==_net && n is {IsAlive:true,LocalSeat:{Delegated:true} seat} &&
+        (n.IsHost?seat.HostedArena:Environment.TickCount64-lastSeatAt<=3200) && seat.Contains(n.id) &&
+        !IsRecoveryBarrierBlocking(n) && MayMergeNativeWorld(n) &&
+        seat.World.SameGrid(CurrentNativeWorld(me?._level));
 
-    private void InstallStory()
-    {
-        Hook_BloodFountain.triggerFountainCine += (orig,e) =>
-        {
-            if(AllowStory(e,"use"))orig(e);
-        };
-        Hook_ShovelCampFire.onActivate += (orig,e,h,b) => { if(h!=me || AllowStory(e,"use"))orig(e,h,b); };
-        Hook_Examinable.onActivate += (orig,e,h,b) =>
-        {
-            if (h!=me || AllowStory(e,"use")) orig(e,h,b);
-        };
-        dc.en.mob.Hook_MariaCat.onActivate += (orig,e,h,b) => { if (h!=me || AllowStory(e,"use")) orig(e,h,b); };
-        Hook_Throne.onActivate += (orig,e,h,b) =>
-        {
-            if (h!=me || Area!="Throne" || e.inBossBattle() || AllowStory(e,"use")) orig(e,h,b);
-        };
-        Hook_Throne.onActivateHomunculus += (orig,e,h) =>
-        {
-            if (Area!="Throne" || e.inBossBattle() || AllowStory(e,"homunculus")) orig(e,h);
-        };
-        Hook_Throne.loseShield += (orig, e) =>
-        {
-            orig(e);
-            if (!replayingThroneShield && _net is { IsAlive: true } n && LobbySession._inActualRun && Area == "Throne")
-            {
-                n.SendTogether("throneShield|Throne|0");
-                Logger.Information("[Together] Throne shield shattered locally; synced to peers");
-            }
-        };
-        dc.en.mob.boss.Hook_Collector.onLastHit += (orig,self) =>
-        {
-            if (!replayingCollectorLastHit && _net is {IsAlive:true} n && LobbySession._inActualRun && Area=="Observatory")
-            {
-                if (n.IsHost)
-                {
-                    bool hasKing=false;
-                    try { hasKing = me != null && me.hasSkin("king".AsHaxeString(), null); } catch { }
-                    AuthorizeBossOutro();
-                    n.SendTogether($"collectorLastHit|Observatory|{(hasKing ? 1 : 0)}");
-                    Logger.Information("[Together] Collector last hit broadcast map=Observatory kingSkin={King}", hasKing);
-                }
-                else
-                {
-                    AuthorizeBossOutro();
-                }
-            }
-            return orig(self);
-        };
-        Hook_Knight.onActivate += (orig,e,h,b) => { if (h!=me || AllowStory(e,"use")) orig(e,h,b); };
-        Hook_GlitchedKnight.onActivate += (orig,e,h,b) => { if (h!=me || AllowStory(e,"use")) orig(e,h,b); };
-        Hook_CryptDemon.onActivate += (orig,e,h,b) => { if (h!=me || AllowStory(e,"use")) orig(e,h,b); };
-        Hook_RichterNpc.onActivate += (orig,e,h,b) => { if (h!=me || AllowStory(e,"use")) orig(e,h,b); };
-        Hook_PlagueDoctor.onActivate += (orig,e,h,b) => { if (h!=me || AllowStory(e,"use")) orig(e,h,b); };
-        Hook_AlucardNpc.onActivate += (orig,e,h,b) => { if (h!=me || AllowStory(e,"use")) orig(e,h,b); };
-        Hook_TickPriest.onActivate += (orig,e,h,b) => { if (h!=me || AllowStory(e,"use")) orig(e,h,b); };
-        Hook_SewerCreature.onActivate += (orig,e,h,b) => { if (h!=me || AllowStory(e,"use")) orig(e,h,b); };
-        Hook_Fisherfish.onActivate += (orig,e,h,b) => { if (h!=me || AllowStory(e,"use")) orig(e,h,b); };
-        Hook_Maria.onActivate += (orig,e,h,b) => { if (h!=me || AllowStory(e,"use")) orig(e,h,b); };
-        Hook_TailorDaughter.onActivate += (orig,e,h,b) => { if (h!=me || AllowStory(e,"use")) orig(e,h,b); };
-        Hook_GuillainMimic.onActivate += (orig,e,h,b) => { if (h!=me || AllowStory(e,"use")) orig(e,h,b); };
-        Hook_Collector.onGreet += (orig,e,h) => { if(h!=me || AllowStory(e,"greet")) orig(e,h); };
-        Hook_CollectorIntern.onGreet += (orig,e,h) => { if(h!=me || AllowStory(e,"greet")) orig(e,h); };
-        Hook_CollectorShanoa.onGreet += (orig,e,h) => { if(h!=me || AllowStory(e,"greet")) orig(e,h); };
-        Hook_ScoringGuy.onGreet += (orig,e,h) => { if(h!=me || AllowStory(e,"greet")) orig(e,h); };
-        Hook_TrainingKnight.onGreet += (orig,e,h) => { if(h!=me || AllowStory(e,"greet")) orig(e,h); };
-        Hook_TrainingKnightBoss.onGreet += (orig,e,h) => { if(h!=me || AllowStory(e,"greet")) orig(e,h); };
-        Hook_GuillainMimic.onGreet += (orig,e,h) => { if(h!=me || AllowStory(e,"greet")) orig(e,h); };
-        Hook_BossRushNPC.onGreet += (orig,e,h) => { if(h!=me || AllowStory(e,"greet")) orig(e,h); };
-        Hook_GlitchedKnight.onGreet += (orig,e,h) => { if (h!=me || AllowStory(e,"greet")) orig(e,h); };
-        Hook_RichterNpc.onGreet += (orig,e,h) => { if (h!=me || AllowStory(e,"greet")) orig(e,h); };
-        Hook_AlucardNpc.onGreet += (orig,e,h) => { if (h!=me || AllowStory(e,"greet")) orig(e,h); };
-        Hook_TickPriest.onGreet += (orig,e,h) => { if (h!=me || AllowStory(e,"greet")) orig(e,h); };
-        Hook_SewerCreature.onGreet += (orig,e,h) => { if (h!=me || AllowStory(e,"greet")) orig(e,h); };
-        Hook_Fisherfish.onGreet += (orig,e,h) => { if (h!=me || AllowStory(e,"greet")) orig(e,h); };
-        Hook_Maria.onGreet += (orig,e,h) => { if (h!=me || AllowStory(e,"greet")) orig(e,h); };
-        Hook_TailorDaughter.onGreet += (orig,e,h) => { if (h!=me || AllowStory(e,"greet")) orig(e,h); };
-        Hook_Docker.onGreet += (orig,e,h) => { if (h!=me || AllowStory(e,"greet")) orig(e,h); };
-        Hook_GuillainLibrarian.onGreet += (orig,e,h) => { if (h!=me || AllowStory(e,"greet")) orig(e,h); };
-        Hook_PiggyBankKid.onGreet += (orig,e,h) => { if (h!=me || AllowStory(e,"greet")) orig(e,h); };
-        dc.Hook_User.endMainGame+=(orig,user)=>
-        {
-            if(_net is {IsAlive:true,IsHost:true} n && LobbySession._inActualRun &&
-               CurrentWorldScope is {Length:>0} scope)
-                n.SendTogether($"skip|{scope}|0|Credits");
-            orig(user);
-        };
-        dc.libs.misc.Hook_Cinematic.skip += (orig,cm) =>
-        {
-            if (!replayingScene && _net is {IsAlive:true} n && LobbySession._inActualRun &&
-                me?._level?.game?.curCine is {} cine && cine.cm==cm && CanShareSkip(cine))
-                SendSkip(n,cine);
-            orig(cm);
-        };
-    }
+    private static string SkipKey(GameCinematic cine) =>
+        cine is dc.cine.EnterDookuBRCineBase ? "DookuIntro" : cine.GetType().Name;
 
     private static bool CanShareSkip(GameCinematic cine) =>
         !cine.destroyed && cine is not dc.cine.LevelTransition && !IsModFakeDeathCine(cine) &&
         !IsPhysicsGatedBossIntroName(cine.GetType().Name);
 
-    // Named story NPCs can walk or stand on different tiles during greetings.
-    private static string SceneKey(dc.Entity e) => e is Npc or dc.en.mob.MariaCat ? e.GetType().Name :
-        e is HiddenTrigger t ? Spot("HiddenTrigger-"+t.genericEventId?.ToString(),t) : Spot(e.GetType().Name,e);
-
-    private bool AllowStory(dc.Entity target,string action)
+    private void InstallStory()
     {
-        if (replayingScene || _net is not {IsAlive:true} n || !LobbySession._inActualRun ||
-            me?._level==null || target._level!=me._level || !n.HasRemote) return true;
-        string key=SceneKey(target);
-        long now=Environment.TickCount64;
-        if (now<sceneExpires && activeScene==key && sceneArea==Area) return false;
-        if (!n.IsHost)
+        InstallWatchInput();
+        // #4407 interrupts every mob and destroys enemy projectiles on entry.
+        // Preserve attacks only around the constructor of a personal scene.
+        dc.Hook__GameCinematic.__constructor__+=(orig,scene)=>
         {
-            if (RequestSceneDue(key,now))
+            if(!IsPersonalStory(scene) || _net is not {LeadsEnemyActions:true,CombatPartySize:>1} n ||
+               IsRecoveryBarrierBlocking(n) || me?._level is not {} level)
+            {orig(scene);return;}
+            var prior=startingPersonalScene;
+            List<dc.en.Bullet>? shots=null;
+            try
             {
-                n.SendTogether($"sceneAsk|{CurrentWorldScope}|{action}|{key}");
+                startingPersonalScene=level;
+                if(level.entitiesByClass?.get(dc.en.Bullet.Class.__eclids.getDyn(0)) is dc.hl.types.ArrayObj all)
+                    for(int i=0;i<all.length;i++)
+                        if(all.getDyn(i) is dc.en.Bullet {destroyed:false,destroyOnCinematic:true,atk.source:dc.en.Mob} shot)
+                        {
+                            (shots??=[]).Add(shot);
+                            shot.destroyOnCinematic=false;
+                        }
+                orig(scene);
             }
-            return false;
-        }
-        if (now<sceneExpires && me._level.game?.curCine!=null) return false;
-        sceneArea=Area;
-        activeScene=key;
-        sceneExpires=now+1500;
-        sceneReceived=++sceneSerial;
-        var step=target is Npc npc ? npc.progress : 0;
-        n.SendTogether($"scene|{CurrentWorldScope}|{action}|{key}|{sceneSerial}|{step}");
-        Logger.Information("[Together] Story start serial={Serial} key={Key}",sceneSerial,key);
-        return true;
+            finally
+            {
+                startingPersonalScene=prior;
+                if(shots!=null)foreach(var shot in shots)
+                    if(!shot.destroyed)shot.destroyOnCinematic=true;
+            }
+        };
+        Hook_Throne.loseShield+=(orig,seat)=>
+        {
+            orig(seat);
+            if(_net is {IsAlive:true} n && LobbySession._inActualRun && Area=="Throne" &&
+               SameNativeProxy(seat._level,me?._level) && !seat.inBossBattle())
+                SendArenaProgress(n,"shield","Throne");
+        };
+
+        dc.en.mob.boss.Hook_Collector.onLastHit+=(orig,boss)=>
+        {
+            if(_net is {IsAlive:true} n && LobbySession._inActualRun && Area=="Observatory" &&
+               SameNativeProxy(boss._level,me?._level))
+            {
+                AuthorizeBossOutro();
+                pendingCollectorLastHit=null;
+                collectorEnded=boss._level;
+                if(n.DrivesCombat && !replayingCollectorLastHit)SendArenaProgress(n,"last","Collector");
+            }
+            return orig(boss);
+        };
     }
 
-    private static string SkipKey(GameCinematic cine) =>
-        cine is dc.cine.EnterDookuBRCineBase ? "DookuIntro" : cine.GetType().Name;
-
-    private void SendSkip(NetNode n,GameCinematic cine)
+    private CombatSeat? ArenaProgressGroup(NetNode n)
     {
-        var type=SkipKey(cine);
-        if(type is "Credits" or "AfterCredits")
-        {
-            if(n.IsHost)n.SendTogether($"skip|{CurrentWorldScope}|0|{type}");
-            return;
-        }
-        long ticket=sceneArea==Area && !BossScene(cine) ? sceneReceived : 0;
-        n.SendTogether($"skip|{CurrentWorldScope}|{ticket}|{type}");
+        if(n==_net && n is {IsAlive:true,LocalSeat:{Delegated:true,Count:>=2} seat} &&
+           actorEpoch>0 && LobbySession._inActualRun && seat.Contains(n.id) && seat.Contains(seat.Owner) &&
+           (!seat.Contains(1) || seat.HostedArena) && (n.IsHost?seat.HostedArena:Environment.TickCount64-lastSeatAt<=3200) &&
+           seat.World.SameGrid(CurrentNativeWorld(me?._level)))return seat;
+        return SharedBossGroup(n);
+    }
+
+    private void SendArenaProgress(NetNode n,string action,string cue,int except=0)
+    {
+        if(ArenaProgressGroup(n) is not {} group)return;
+        string line=SceneWire.Arena(actorEpoch,group.Epoch,action,cue);
+        if(!n.IsHost){n.SendTogether(line);return;}
+        for(int id=2;id<=4;id++)
+            if(group.Contains(id) && id!=except && ConfirmedSeatMember(n,group,id))n.SendTogetherTo(id,line);
     }
 
     private bool ReceiveStory(NetNode n,int sender,string[] p)
     {
-        if(p[0]=="introAck")
+        if(p[0]=="meet"){ReceiveGathering(n,sender,p);return true;}
+        if(p[0]!="arenaState")return false;
+        if(n.IsHost && sender is >=2 and <=4 && assignments[sender] is {Delegated:true,Count:>=2} branch)
         {
-            if(n.IsHost && p[1]==introMap && sender is >=2 and <=4) introSeen.Add(sender);
-            return true;
+            // The host can be waiting at spawn or in a different fight.
+            // Verify the sender and forward only to confirmed members of this grid.
+            if(ConfirmedSeatMember(n,branch,sender) && !IsKnownPeerWorldDivergent(n,sender) &&
+               SceneWire.Allows(p,true,sender,actorEpoch,branch,branch.World.Map,BossDeathCineTypeNames.Contains))
+                for(int peer=2;peer<=4;peer++)
+                    if(peer!=sender && branch.Contains(peer) && ConfirmedSeatMember(n,branch,peer) &&
+                       !IsKnownPeerWorldDivergent(n,peer))n.SendTogetherTo(peer,string.Join('|',p));
+            if(!branch.HostedArena || n.LocalSeat!=branch || IsKnownPeerWorldDivergent(n,sender))return true;
         }
-        if(p[0] is "bossStart" or "bossEnd")
+        if(IsRemoteKingTransitionActive || ArenaProgressGroup(n) is not {} group ||
+           !SceneWire.Allows(p,n.IsHost,sender,actorEpoch,group,Area,BossDeathCineTypeNames.Contains) ||
+           !IsBossCineCompleted(Area) || me?._level is not {destroyed:false} level ||
+           n.IsHost && !ConfirmedSeatMember(n,group,sender))return true;
+        long epoch=group.Epoch;
+        if(p[3]=="shield")
         {
-            if(n.IsHost || sender!=1 || p.Length!=3 || p[1]!=Area) return true;
-            if(p[0]=="bossStart")
-            {
-                if(BossDeathCineTypeNames.Contains(p[2])) AuthorizeBossOutro();
-            }
-            else
-            {
-                skipPending=p[2];
-                skipUntil=Environment.TickCount64+(Area=="BossRushZone"?900:8500);
-            }
-            return true;
+            if(n.IsHost && !group.HostedArena)SendArenaProgress(n,"shield","Throne",sender);
+            throneShield=(level,epoch,Environment.TickCount64+15000);
         }
-        if (p[0]=="collectorLastHit")
+        else if(p[3]=="outro")AuthorizeBossOutro();
+        else if(p[3]=="defeat"&&!n.DrivesCombat&&DefeatCue.TryRead(p[4],out var cue))
         {
-            if (n.IsHost || sender!=1 || p.Length<2 || p[1]!=Area || Area!="Observatory") return true;
-            bool hostHasKing = p.Length>=3 && p[2]=="1";
-            AuthorizeBossOutro();
-            pendingCollectorLastHit=(Area,hostHasKing,Environment.TickCount64+20000);
-            Logger.Information("[Together] Collector last hit received map={Map} kingSkin={King}",Area,hostHasKing);
-            return true;
+#if TOGETHER_QA
+            Logger.Information("[DefeatQA] p={P} received={Cue}",n.id,cue.Wire);
+#endif
+            waitingDefeat=(level,epoch,Environment.TickCount64+8000,cue);
         }
-        if (p[0]=="throneShield")
+        else if(p[3]=="last" &&
+                pendingCollectorLastHit==null && !SameNativeProxy(collectorEnded,level))
         {
-            if (p.Length>=2 && p[1]=="Throne" && Area=="Throne" && !IsRemoteKingTransitionActive &&
-                (n.IsHost ? sender is >=2 and <=4 : sender==1))
-            {
-                if (n.IsHost && sender is >= 2 and <= 4)
-                    n.SendTogether("throneShield|Throne|0");
-                throneShieldDeadline = Environment.TickCount64 + 15000;
-                Logger.Information("[Together] Received remote Throne shield break from sender={Sender}", sender);
-            }
-            return true;
+            pendingCollectorLastHit=(level,epoch,Environment.TickCount64+60000);
+            collectorRequested=FreeRoutes;
+            if(!FreeRoutes)MultiplayerUI.PushSystemMessage("收藏家已被击败。按 F5 确认进入结局演出。",12,1);
         }
-        if (ReceiveBossPull(n, sender, p)) return true;
-        if (p[0] is "bossAsk" or "sceneAsk")
-        {
-            if(n.IsHost && p.Length==4 && sender is >=2 and <=4 &&
-               (p[0]=="bossAsk" ? p[2]=="boss" : p[2] is "use" or "greet" or "trigger" or "homunculus"))
-                RequestRoomStory(n,sender,p[1],p[3],p[2]);
-            return true;
-        }
-        int? startStep=null;
-        if (p[0] is not ("scene" or "skip")) return false;
-        if (!CoopWorldScope.Matches(CurrentWorldScope,p[1]) || IsRemoteKingTransitionActive) return true;
-        if (p[0]=="skip")
-        {
-            if (p.Length!=4 || !long.TryParse(p[2],out var serial) || serial!=0 && serial!=sceneReceived) return true;
-            if(p[3] is "Credits" or "AfterCredits" && (n.IsHost || sender!=1))return true;
-            if (n.IsHost) n.SendTogether(string.Join('|',p));
-            skipPending=p[3];
-            skipUntil=Environment.TickCount64+(p[3] is "Credits" or "AfterCredits"?30000:3500);
-            return true;
-        }
-        if (p.Length<4 || p[2] is not ("use" or "greet" or "trigger" or "homunculus")) return true;
-        if (n.IsHost || sender!=1) return true;
-        {
-            if (p[0]!="scene" || p.Length!=6 || !long.TryParse(p[4],out var serial) || serial<=sceneReceived ||
-                !int.TryParse(p[5],out int step)) return true;
-            startStep=step;
-            sceneReceived=serial;
-            activeScene=p[3];
-            sceneArea=Area;
-            sceneExpires=Environment.TickCount64+1500;
-        }
-        sceneArea=Area;
-        preparingThroneUntil=0;
-        if(pendingScene is {} old && old.Key!=p[3] && me?._level is {entities:{} entities} level &&
-           pendingSceneLevel==level && deferredNarrative.Count<96)
-        {
-            for(int i=0;i<entities.length && i<6000;i++)
-                if(entities.getDyn(i) is dc.Entity {destroyed:false} entity && SceneKey(entity)==p[3])
-                {
-                    deferredNarrative.Enqueue((level,entity,p[3],p[2],startStep));
-                    return true;
-                }
-        }
-        pendingSceneLevel=me?._level;
-        pendingScene=(p[3],p[2],startStep,Environment.TickCount64+6000);
         return true;
     }
 
-    private long preparingThroneUntil;
+    private bool AcceptCollectorFinale()
+    {
+        if(pendingCollectorLastHit is not {} cue || cue.Until<=Environment.TickCount64 || !CanAnswerGathering())return false;
+        collectorRequested=true;
+        return true;
+    }
 
     private void TickStory(NetNode n)
     {
         long now=Environment.TickCount64;
-        if(pendingSceneLevel!=null && pendingSceneLevel!=me?._level){pendingScene=null;pendingSceneLevel=null;}
-        if (sceneArea.Length>0 && sceneArea!=Area)
-        {
-            pendingScene=null;
-            throneShieldDeadline=0;
-            activeScene=skipPending=sceneArea="";
-            sceneExpires=0;
-        }
-        if (throneShieldDeadline != 0)
-        {
-            if (Area != "Throne" || now > throneShieldDeadline)
-            {
-                throneShieldDeadline = 0;
-            }
-            else if (!IsRemoteKingTransitionActive && me != null && me._level?.entities is {} throneEnts)
-            {
-                for (int ti = 0; ti < throneEnts.length; ti++)
-                {
-                    if (throneEnts.getDyn(ti) is Throne tSeat && !tSeat.destroyed)
-                    {
-                        // A peer can finish the boss outro before the local
-                        // fight flag is cleared. Don't consume the event yet.
-                        if (tSeat.inBossBattle()) break;
-                        throneShieldDeadline = 0;
-                        if (!tSeat.kingIsDead() && !tSeat.canBeActivated(me))
-                        {
-                            replayingThroneShield = true;
-                            try
-                            {
-                                tSeat.loseShield();
-                                Logger.Information("[Together] Applied remote Throne shield break");
-                            }
-                            catch (Exception ex) { Logger.Warning(ex, "[Together] Failed applying remote Throne shield break"); }
-                            finally { replayingThroneShield = false; }
-                        }
-                        break;
-                    }
-                }
-            }
-        }
-        if (pendingCollectorLastHit is {} clh && (now>clh.Until || clh.Map!=Area))
-            pendingCollectorLastHit=null;
         var cine=me?._level?.game?.curCine;
-        TickBossRelay(n,cine,now);
-        TickPendingBossPull(n);
-        if (me == null || me.destroyed || me._level == null) return;
-        if (pendingCollectorLastHit is {} activeClh && Area=="Observatory" && !IsRemoteKingTransitionActive)
+        if(inspectedScene!=null && (cine is not {destroyed:false} || !SameNativeProxy(inspectedScene,cine)))
+        {inspectedScene=null;inspectedLevel=null;}
+        TickWatch(n,cine,now);
+        if(me?._level is not {destroyed:false} level || me.destroyed)return;
+        // Native dialogue can suspend Hero.update for the whole conversation.
+        // Keep party status live without taking over controls, moving a hero
+        // or constructing a corpse cinematic while the scene owns curCine.
+        if(cine is {destroyed:false} && cine is not dc.cine.LevelTransition &&
+           !IsModFakeDeathCine(cine) && !_localFakeDead && !_fakeDeathFlowInProgress &&
+           !IsRemoteKingTransitionActive && !_reviveOnArrival)
         {
-            if (cine is dc.cine.coll.EndCollectorPreSmash or dc.cine.coll.SmashCinem or dc.cine.coll.EndCollectorPostSmash or dc.cine.coll.EndCollectorPostSmashKS)
-            {
-                pendingCollectorLastHit=null;
-            }
-            else if (cine==null || cine.destroyed)
-            {
-                var collector = me._level.boss as dc.en.mob.boss.Collector;
-                if (collector==null || collector.destroyed)
-                {
-                    var ents = me._level.entities;
-                    for (int idx=0; ents!=null && idx<ents.length; idx++)
-                    {
-                        if (ents.getDyn(idx) is dc.en.mob.boss.Collector c && !c.destroyed) { collector=c; break; }
-                    }
-                }
-                if (collector!=null && !collector.destroyed)
-                {
-                    pendingCollectorLastHit=null;
-                    AuthorizeBossOutro();
-                    if (activeClh.HostHasKingSkin)
-                    {
-                        try
-                        {
-                            if (!me.hasSkin("king".AsHaxeString(), null))
-                                me.applySkin("KingDefault".AsHaxeString());
-                        }
-                        catch (Exception ex) { Logger.Warning(ex, "[Together] Failed aligning King skin for Collector ending"); }
-                    }
-                    replayingCollectorLastHit=true;
-                    try
-                    {
-                        if (collector.life <= 0) collector.life = 1;
-                        collector.onLastHit();
-                        Logger.Information("[Together] Collector last hit replayed map=Observatory kingSkin={King}", activeClh.HostHasKingSkin);
-                    }
-                    finally { replayingCollectorLastHit=false; }
-                    return;
-                }
-            }
-        }
-        if(cine==null || cine.destroyed){acceleratedStory=null;ResumeAreaStory(n,now);}
-        else AdvanceRoomStory(n,cine,now);
-        if (skipPending.Length>0 && now>skipUntil) skipPending="";
-        if (cine!=null && CanShareSkip(cine) && !Narrative(cine) && SkipKey(cine)==skipPending && cine.cm!=null)
-        {
-            skipPending="";
-            replayingScene=true;
+            _fakeDeathFlowInProgress=true;
             try
             {
-                cine.cm.skip();
-                Logger.Information("[Together] Story skip serial={Serial}",sceneReceived);
+                ConsumeRemoteDownedStates(n);
+                if(_remoteDowned.Count>0)PruneRemoteDownedStates(n);
             }
-            finally { replayingScene=false; }
+            finally {_fakeDeathFlowInProgress=false;}
         }
-        if (pendingScene is not {} request) return;
-        if(dc.ui.ModalPopUp.Class.ME!=null || cine is {destroyed:false} && !IsModFakeDeathCine(cine))
+        ObserveBossCine(n,level.game?.curCine);
+        TickGathering(n,now);
+
+        bool Active((Level Level,long Seat,long Until) entry) =>
+            now<entry.Until && !IsRemoteKingTransitionActive && SameNativeProxy(entry.Level,level) &&
+            ArenaProgressGroup(n)?.Epoch==entry.Seat;
+        BossPlayback.MonitorDefeat(n,level);
+        if(waitingDefeat is {} ending)
         {
-            pendingScene=(request.Key,request.Action,request.Step,now+6000);
-            return;
+            if(!Active((ending.Level,ending.Seat,ending.Until)) || n.DrivesCombat || RoomEndingActive)
+                waitingDefeat=null;
+            else if(!_localFakeDead&&!_fakeDeathFlowInProgress&&!IsRecoveryBarrierBlocking(n)&&
+                !LocalMenuOpen&&BossPlayback.PlayDefeat(n,level,ending.Cue))waitingDefeat=null;
         }
-        if (now>request.Until) { pendingScene=null; return; }
-        bool isThroneEndingRequest = Area == "Throne" &&
-            (request.Key.StartsWith("Throne:", StringComparison.Ordinal) ||
-             request.Key.StartsWith("HomonFountain:", StringComparison.Ordinal));
-        if (_localFakeDead && request.Action!="boss" && !isThroneEndingRequest) return;
-        if (_localFakeDead && isThroneEndingRequest)
+        if(throneShield is {} shield)
         {
-            // Host/peer fell during Hand of the King while teammate finished the fight and
-            // shattered the King's shield. Auto-revive cleanly so the ending cinematic runs on all peers.
-            ReviveLocalPlayer(n);
+            if(!Active(shield) || Area!="Throne")throneShield=null;
+            else if(level.entities is {} all)
+            {
+                for(int i=0;i<all.length;i++)
+                {
+                    if(all.getDyn(i) is not Throne {destroyed:false} t)continue;
+                    if(t.inBossBattle())break;
+                    throneShield=null;
+                    // Throne.loseShield also bumps and stuns every local hero.
+                    // Replicate only the shield flag, never the player's reaction.
+                    if(!t.kingIsDead() && !t.canBeActivated(me))
+                    {
+                        t.setGlitch(false);
+                        t.removeAllAffects(28);
+                    }
+                    break;
+                }
+            }
         }
-        var list=me._level.entities;
-        for (int i=0;list!=null && i<list.length;i++)
-        {
-            if (list.getDyn(i) is not dc.Entity e || e.destroyed) continue;
-            if (request.Action=="boss")
-            {
-                if (e is not HiddenTrigger boss || boss.used || SceneKey(boss)!=request.Key) continue;
-                pendingScene=null;
-                if (n.IsHost && (Area=="BossRushZone" || !IsBossCineCompleted(Area)))
-                {
-                    me.setPosCase(boss.cx,boss.cy,null,null);
-                    var land=me._level;
-                    var eventId=boss.genericEventId?.ToString()??"";
-                    boss.trigger(me);
-                    if(!boss.used && !GameHasAnyCinematic(land.game) && !IsBossCineCompleted(Area) &&
-                       land.boss is {destroyed:false,life:>0} live && live._level==land &&
-                       eventId is "roomBehemoth" or "roomBerserk" or "roomDeath" or "roomBeholder" or "roomGiant" or "roomGardenerBoss" or "roomQueen" &&
-                       TryCreateBossCinematicDirectly(land,me,eventId,null,null,null,null,null,null) &&
-                       IsBossIntroCinematic(land.game.curCine))
-                    {
-                        boss.used=true;
-                        DetectAndSendBossCine();
-                    }
-                    if(boss.used && arenaRequest is {} entrant && entrant.Level==land && entrant.Key==request.Key &&
-                       entrant.Until>=now && entrant.Lease>0 && n.CombatPlayerLease(entrant.Peer)==entrant.Lease)
-                        openingArena=(land,entrant.Peer,entrant.Lease,now+6500);
-                    arenaRequest=null;
-                    Logger.Information("[Together] Guest arena request {Event} used={Used} scene={Scene} busy={Busy} completed={Done}",
-                        eventId,boss.used,land.game.curCine?.GetType().Name,land.game.hasCinematic(),IsBossCineCompleted(Area));
-                }
-                return;
-            }
-            if (SceneKey(e)!=request.Key) continue;
-            bool sharedGreeting=request.Action=="greet" && e is (dc.en.inter.npc.Collector or CollectorIntern or CollectorShanoa or
-                ScoringGuy or TrainingKnight or TrainingKnightBoss or BossRushNPC);
-            if (!sharedGreeting && e is not (ShovelCampFire or BloodFountain or Examinable or Throne or HomonFountain or dc.en.mob.MariaCat or Knight or GlitchedKnight or CryptDemon or RichterNpc or PlagueDoctor or AlucardNpc or TickPriest or SewerCreature or Fisherfish or Maria or TailorDaughter or GuillainMimic or Docker or GuillainLibrarian or PiggyBankKid)
-                && !(e is HiddenTrigger t && !t.used && SharedTrigger(t))) continue;
-            if (request.Action=="trigger" && e is not HiddenTrigger || request.Action=="greet" && e is not Npc ||
-                request.Action=="homunculus" && e is not Throne ||
-                request.Action=="use" && e is not (Npc or ShovelCampFire or BloodFountain or Examinable or Throne or HomonFountain or dc.en.mob.MariaCat)) continue;
-            dc.en.Homunculus? head=null;
-            if (e is HomonFountain fountain)
-            {
-                if (Area!="Throne") return;
-                for (int j=0;j<list.length;j++)
-                    if (list.getDyn(j) is dc.en.Homunculus h && !h.destroyed && fountain.canBeActivatedByHomunculus(h))
-                    {
-                        head=h;
-                        break;
-                    }
-                if (head==null) return;
-            }
-            if (e is Throne seat)
-            {
-                if (Area!="Throne" || seat.inBossBattle() || seat.kingIsDead()) return;
-                if (now<preparingThroneUntil) return;
-                me.setPosCase(seat.cx,seat.cy,null,null);
-                if (!seat.canBeActivated(me))
-                {
-                    if (preparingThroneUntil==0)
-                    {
-                        seat.loseShield();
-                        preparingThroneUntil=now+650;
-                    }
-                    return;
-                }
-                preparingThroneUntil=0;
-                if (request.Action=="homunculus")
-                {
-                    for (int j=0;j<list.length;j++)
-                        if (list.getDyn(j) is dc.en.Homunculus h && !h.destroyed)
-                        {
-                            head=h;
-                            break;
-                        }
-                    if (head==null)
-                    {
-                        try
-                        {
-                            var spawned = new dc.en.Homunculus(me._level, seat.cx, seat.cy, false, false, null);
-                            spawned.init();
-                            head = spawned;
-                        }
-                        catch (Exception ex) { Logger.Warning(ex, "[Together] Failed spawning Homunculus for Throne possession"); }
-                    }
-                    if (head!=null && head.attachedToHero)
-                    {
-                        try { head.detachFromHero(); } catch { }
-                    }
-                    if (head==null || !seat.canBeActivatedByHomunculus(head)) return;
-                }
-            }
-            pendingScene=null;
-            if (n.IsHost && request.Step==null && !AllowStory(e,request.Action)) return;
-            if(e is Npc storyNpc && request.Step is int step && step>=0)storyNpc.progress=step;
-            replayingScene=true;
-            try
-            {
-                if (e is HomonFountain tap && head!=null)
-                {
-                    head.setPosCase(tap.cx,tap.cy,null,null);
-                    tap.onActivateHomunculus(head);
-                }
-                else if (e is Throne throneHom && request.Action=="homunculus" && head!=null)
-                {
-                    head.setPosCase(throneHom.cx,throneHom.cy,null,null);
-                    throneHom.onActivateHomunculus(head);
-                }
-                else if (e is Throne throne)
-                    throne.onActivate(me,false);
-                else if (e is HiddenTrigger hidden) hidden.trigger(me);
-                else if (e is BloodFountain blood)
-                {
-                    if(!blood.bloodFlowActive)blood.triggerFountainCine();
-                }
-                else if (e is dc.en.mob.MariaCat cat) cat.onActivate(me,false);
-                else if (request.Action=="greet" && e is Npc npc) npc.onGreet(me);
-                else if (e is dc.en.Interactive interaction) interaction.onActivate(me,false);
-                Logger.Information("[Together] Story replay serial={Serial} key={Key} action={Action}",sceneReceived,request.Key,request.Action);
-            }
-            finally { replayingScene=false; }
-            return;
-        }
+        bool requested=collectorRequested;
+        collectorRequested=false;
+        if(pendingCollectorLastHit is not {} finish)return;
+        if(!Active(finish) || Area!="Observatory" || SameNativeProxy(level,collectorEnded) ||
+           cine is dc.cine.coll.EndCollectorPreSmash or dc.cine.coll.SmashCinem or dc.cine.coll.EndCollectorPostSmash or dc.cine.coll.EndCollectorPostSmashKS)
+        {pendingCollectorLastHit=null;return;}
+        if(!FreeRoutes && !requested || !CanAnswerGathering() || level.boss is not dc.en.mob.boss.Collector {destroyed:false} collector ||
+           !SameNativeProxy(level,collector._level))return;
+        pendingCollectorLastHit=null;
+        AuthorizeBossOutro();
+        replayingCollectorLastHit=true;
+        try{collector.onLastHit();}
+        finally{replayingCollectorLastHit=false;}
     }
 }

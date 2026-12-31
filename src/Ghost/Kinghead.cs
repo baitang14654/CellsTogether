@@ -26,6 +26,7 @@ namespace DeadCellsMultiplayerMod.KingHead
         private bool? useLocalSpace;
         private FPoint? kingLastHeadPos;
         private bool usesCustomRemoteHead;
+        private StringMap? _cachedTracks;
         private string _cachedHeadSkeletonGroup = string.Empty;
         private double _lastForcedPosX = double.NaN;
         private double _lastForcedPosY = double.NaN;
@@ -66,7 +67,9 @@ namespace DeadCellsMultiplayerMod.KingHead
         {
         }
 
-        public override void init(Level parent, dc.h2d.Object fromUI, Ref<bool> fromUI1)
+        // HeroHead.init is non-virtual on DCCM 35.17. Initialize the remote
+        // attachment explicitly before invoking the native head initializer.
+        internal void InitRemoteHead(Level parent, dc.h2d.Object fromUI, Ref<bool> fromUI1)
         {
             if (me == null)
                 me = ModEntry.me ?? ModCore.Modules.Game.Instance?.HeroInstance;
@@ -115,9 +118,11 @@ namespace DeadCellsMultiplayerMod.KingHead
 
         private void TryResolveRemoteCustomHeadInfo(string remoteHeadSkin)
         {
-            for (int i = 0; i < ModEntry.customHeads.array.length; i++)
+            var catalog = ModEntry.customHeads;
+            if (catalog?.array == null) return;
+            for (int i = 0; i < catalog.array.length; i++)
             {
-                var cHead = ModEntry.customHeads.getDyn(i);
+                var cHead = catalog.getDyn(i);
                 if (cHead.item.ToString() != remoteHeadSkin)
                     continue;
 
@@ -325,9 +330,13 @@ namespace DeadCellsMultiplayerMod.KingHead
             }
 
             var groupName = sprite.groupName?.ToString() ?? string.Empty;
-            if (headSkeleton == null || !string.Equals(_cachedHeadSkeletonGroup, groupName, StringComparison.Ordinal))
+            // Changing a remote body skin may keep both the sprite and the "idle" group.
+            var tracks = king?.animationTracks;
+            if (headSkeleton == null || !ReferenceEquals(_cachedTracks, tracks) ||
+                !string.Equals(_cachedHeadSkeletonGroup, groupName, StringComparison.Ordinal))
             {
                 headSkeleton = ResolveHeadSkeleton(sprite);
+                _cachedTracks = tracks;
                 _cachedHeadSkeletonGroup = groupName;
             }
             if (headSkeleton == null)

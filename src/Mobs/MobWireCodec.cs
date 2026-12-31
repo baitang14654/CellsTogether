@@ -17,6 +17,10 @@ internal static class MobWireCodec
 
     private static readonly ThreadLocal<StringBuilder> MobLineBuilder = new(() => new StringBuilder(4096));
 
+    internal static bool FiniteMotion(double x,double y,double time,double dx,double dy) =>
+        double.IsFinite(x) && double.IsFinite(y) && double.IsFinite(time) &&
+        double.IsFinite(dx) && double.IsFinite(dy);
+
     public static string BuildMobStatesLine(IReadOnlyList<NetNode.MobStateSnapshot> states)
     {
         var sb = MobLineBuilder.Value!;
@@ -27,40 +31,58 @@ internal static class MobWireCodec
         return sb.ToString();
     }
 
-    public static string BuildMobMovesLine(IReadOnlyList<NetNode.MobMoveSnapshot> moves)
+    // Include semicolons, time, velocity, UTF-8 animation names and the final
+    // newline. Keep one indivisible, oversized entry intact for reliable fallback.
+    internal static string TakeMobMovesLine(IReadOnlyList<NetNode.MobMoveSnapshot> moves,
+        ref int offset, int byteBudget)
     {
         var sb = MobLineBuilder.Value!;
         sb.Clear();
         sb.Append("MOBMOVE|");
-        if (moves != null)
+        int first = offset, bytes = sb.Length + 1;
+        for (; offset < moves.Count; offset++)
         {
-            for (int i = 0; i < moves.Count; i++)
-            {
-                if (i > 0)
-                    sb.Append(EntrySep);
+            int start = sb.Length;
+            if (offset > first)
+                sb.Append(EntrySep);
 
-                var m = moves[i];
-                AppendInvariant(sb, m.Index);
-                sb.Append(',');
-                AppendInvariant(sb, m.X);
-                sb.Append(',');
-                AppendInvariant(sb, m.Y);
-                sb.Append(',');
-                AppendInvariant(sb, m.Dir);
-                sb.Append(',');
-                AppendInvariant(sb, m.Generation);
-                sb.Append(',');
-                sb.Append(m.AnimPayload ?? string.Empty);
-                sb.Append(',');
-                AppendInvariant(sb, m.Time);
-                sb.Append(',');
-                AppendInvariant(sb, m.Dx);
-                sb.Append(',');
-                AppendInvariant(sb, m.Dy);
+            var m = moves[offset];
+            AppendInvariant(sb, m.Index);
+            sb.Append(',');
+            AppendInvariant(sb, CompactPosition(m.X));
+            sb.Append(',');
+            AppendInvariant(sb, CompactPosition(m.Y));
+            sb.Append(',');
+            AppendInvariant(sb, m.Dir);
+            sb.Append(',');
+            AppendInvariant(sb, m.Generation);
+            sb.Append(',');
+            var anim = m.AnimPayload ?? string.Empty;
+            sb.Append(anim);
+            sb.Append(',');
+            AppendInvariant(sb, m.Time);
+            sb.Append(',');
+            AppendInvariant(sb, Math.Round(m.Dx, 6));
+            sb.Append(',');
+            AppendInvariant(sb, Math.Round(m.Dy, 6));
+            if (m.ResidentFocus != 0)
+                sb.Append(',').Append((char)('0' + m.ResidentFocus));
+            bytes += sb.Length - start - anim.Length + Encoding.UTF8.GetByteCount(anim);
+            if (bytes > byteBudget && offset > first)
+            {
+                sb.Length = start;
+                break;
             }
         }
         sb.Append('\n');
         return sb.ToString();
+    }
+
+    private static double CompactPosition(double value)
+    {
+        // Preserve the original side of every 24px collision boundary.
+        double rounded = Math.Round(value, 3);
+        return rounded % 24 == 0 ? value : rounded;
     }
 
     public static string BuildMobAttackLine(NetNode.MobAttack attack)
@@ -82,7 +104,7 @@ internal static class MobWireCodec
 
         return string.Create(
             CultureInfo.InvariantCulture,
-            $"MOBATTACK|{attack.Index},{encodedSkill},{(attack.RequiresTargetInArea ? 1 : 0)},{hasData},{data},{attack.X},{attack.Y},{attack.TargetUserId},{attack.Dir},{attack.Generation}\n");
+            $"MOBATK|{attack.Index},{encodedSkill},{(attack.RequiresTargetInArea ? 1 : 0)},{hasData},{data},{attack.X},{attack.Y},{attack.TargetUserId},{attack.Dir},{attack.Generation}\n");
     }
 
     public static string BuildMobEventsLine(IReadOnlyList<NetNode.MobEventUpdate> updates)
@@ -371,6 +393,15 @@ internal static class MobWireBinary
     public static bool TryParseMobStatesBinary(ReadOnlySpan<byte> raw, List<NetNode.MobStateSnapshot> destination)
     {
         destination.Clear();
+        if (TryReadBatch(raw,destination))return true;
+        // A damaged length, count or string can desynchronize all following
+        // records. Never expose an apparently usable prefix on failure.
+        destination.Clear();
+        return false;
+    }
+
+    private static bool TryReadBatch(ReadOnlySpan<byte> raw, List<NetNode.MobStateSnapshot> destination)
+    {
         if (raw.Length < 3)
             return false;
 
@@ -421,10 +452,12 @@ internal static class MobWireBinary
                 !TryReadUtf8Segment(raw, ref offset, out var state))
                 return false;
 
-            destination.Add(new NetNode.MobStateSnapshot(index, x, y, dir, life, maxLife, anim, type, state, generation, time, dx, dy));
+            // Numeric corruption does not change framing. Keep valid siblings.
+            if(MobWireCodec.FiniteMotion(x,y,time,dx,dy))
+                destination.Add(new NetNode.MobStateSnapshot(index, x, y, dir, life, maxLife, anim, type, state, generation, time, dx, dy));
         }
 
-        return destination.Count > 0;
+        return offset == raw.Length && destination.Count > 0;
     }
 
     private static bool TryReadUtf8Segment(ReadOnlySpan<byte> raw, ref int offset, out string text)
@@ -438,7 +471,9 @@ internal static class MobWireBinary
         if (offset + len > raw.Length)
             return false;
 
-        text = len == 0 ? string.Empty : Encoding.UTF8.GetString(raw.Slice(offset, len));
+        var segment=raw.Slice(offset,len);
+        if(!System.Text.Unicode.Utf8.IsValid(segment))return false;
+        text = len == 0 ? string.Empty : Encoding.UTF8.GetString(segment);
         offset += len;
         return true;
     }

@@ -109,6 +109,12 @@ namespace DeadCellsMultiplayerMod
 
         internal static void ShowHostStatusMenu(TitleScreen screen)
         {
+            if(rulePage is {IsAlive:true,CommittedContent:<0} page && page==NetRef && !_inActualRun)
+            {
+                if(!ConnectionUI.IsTextPromptOpen())ShowPreparationRules(screen,page);
+                return;
+            }
+            rulePage=null;
             if (_menuRebuildDepth > 0)
                 return;
             _menuRebuildDepth++;
@@ -134,8 +140,24 @@ namespace DeadCellsMultiplayerMod
                 var disabledContinueReason = canLaunch ? continueBlockReason : "Not all players ready";
                 UiButton(continueLabel, () => ContinueHostRun(screen), canContinue ? Localize("Continue the selected multiplayer save") : Localize(disabledContinueReason), canContinue);
                 UiButton(startLabel, () => StartHostRunNormalMode(screen), GetText.Instance.GetString("Launch game"), canLaunch, 0x59D5FF);
-                UiButton("Custom Mode", () => OpenHostCustomMode(screen), Localize("Configure and launch multiplayer custom mode"), canLaunch);
+                UiButton(Localize("Custom Mode"), () => OpenHostCustomMode(screen), Localize("Configure and launch multiplayer custom mode"), canLaunch);
                 UiButton(GetReadyButtonLabel(), () => ToggleLocalReadyFromMenu(screen), Localize("Toggle your ready state"));
+                if(NetRef is {IsHost:true} lobby)
+                {
+                    RuleSummary(lobby);
+                    UiButton("联机规则   ·   血量与友伤",()=>ShowPreparationRules(screen,lobby),
+                        "设置小怪、精英、Boss 血量和友伤比例",!_inActualRun && lobby.CommittedContent<0,0xA8DBFF);
+                }
+                int shared=NativeWorldContentMask();
+                bool split=MultiplayerSettingsStorage.FreeRoutes;
+                NetRef?.AnnounceLobbyPlan(split);
+                string policy=split?"自由分队":"共同出发";
+                UiButton($"路线 · {policy}    共有 DLC {System.Numerics.BitOperations.PopCount((uint)shared)}/5",()=>
+                {
+                    if(_inActualRun)return;
+                    MultiplayerSettingsStorage.FreeRoutes=!MultiplayerSettingsStorage.FreeRoutes;
+                    ShowHostStatusMenu(screen);
+                },"切换路线  ·  "+RoomDlc.Describe(shared),!_inActualRun);
                 UiButton(multiplayerSaveLabel, () => OpenMultiplayerSlotMenu(screen), Localize("Choose multiplayer save slot"));
                 if (_menuTransport == ConnectionTransport.Steam && _steamLobbyId != 0UL)
                 {
@@ -202,16 +224,20 @@ namespace DeadCellsMultiplayerMod
                 screen.clearMenu();
 
                 UiBegin();
-                UiInfo(Localize("Connected — ready up and wait for the host to launch."), 0x9098A8);
-                UiInfo($"Selected mode: {GetPendingLaunchSummaryLabel(screen)}", 0xE0E0E0);
+                bool joining=JoiningRunningRoom;
+                UiInfo(joining?"房间已开局，继续进入当前进度。":Localize("Connected — ready up and wait for the host to launch."), 0x9098A8);
+                if(NetRef is {} connected)RuleSummary(connected);
+                UiInfo($"模式 · {GetPendingLaunchSummaryLabel(screen)}", 0xE0E0E0);
+                if(NetRef?.LobbyPlan is {} plan)
+                    UiInfo($"{(plan.Split?"自由分队":"共同出发")}  ·  共有 DLC {System.Numerics.BitOperations.PopCount((uint)plan.Mask)}/5",0xBAE2D0);
                 if(WaitingContinueHint is {} hint)UiInfo(hint,0xE8B876);
                 if (_menuTransport == ConnectionTransport.Steam)
                     UiInfo(Localize("Transport: Steam"), 0x8A93A6);
                 else
                     UiInfo(Localize("Transport: LAN"), 0x8A93A6);
-                UiButton(GetReadyButtonLabel(), () => ToggleLocalReadyFromMenu(screen), Localize("Toggle your ready state"));
-                var multiplayerSaveLabel = GetMultiplayerSaveButtonLabel();
-                UiButton(multiplayerSaveLabel, () => OpenMultiplayerSlotMenu(screen), Localize("Choose multiplayer save slot"));
+                UiButton(GetReadyButtonLabel(), () => ToggleLocalReadyFromMenu(screen),
+                    joining?"同步房主世界并恢复自己的角色":Localize("Toggle your ready state"),!joining || !ReadSessionSnapshot().LocalReady);
+                UiInfo("房主保存本局进度，客机无需选档。",0xBDD4E3);
                 UiButton(
                     GetText.Instance.GetString("Disconnect"),
                     () =>
@@ -341,6 +367,8 @@ namespace DeadCellsMultiplayerMod
 
             if (role == NetRole.Host)
             {
+                if(!_inActualRun && NetRef is {IsAlive:true,IsHost:true} lobby)
+                    lobby.AnnounceLobbyPlan(MultiplayerSettingsStorage.FreeRoutes,force:true);
                 SendCachedDataToRemote();
                 lock (Sync)
                 {
@@ -536,8 +564,13 @@ namespace DeadCellsMultiplayerMod
         internal static void StartHostDisconnectCountdown(bool savePending = false)
         {
             var now = DateTime.UtcNow;
-            _hostDisconnectCountdownActive = true;
             CaptureHostDisconnectCountdownGame();
+            if (_hostDisconnectCountdownGame == null || _role != NetRole.None)
+            {
+                ResetHostDisconnectCountdown();
+                return;
+            }
+            _hostDisconnectCountdownActive = true;
             _hostDisconnectCountdownUntil = now.AddSeconds(HostDisconnectCountdownSeconds);
             _lastHostDisconnectCountdown = HostDisconnectCountdownSeconds;
             _hostDisconnectSavePending = savePending;
@@ -598,7 +631,7 @@ namespace DeadCellsMultiplayerMod
             if (remaining < 0)
                 remaining = 0;
 
-            if (remaining != _lastHostDisconnectCountdown)
+            if (remaining > 0 && remaining != _lastHostDisconnectCountdown)
             {
                 _lastHostDisconnectCountdown = remaining;
                 MultiplayerUI.PushSystemMessage(FormatLocalized("Back to menu in {0}...", remaining));
@@ -613,10 +646,7 @@ namespace DeadCellsMultiplayerMod
                 return;
             }
 
-            _hostDisconnectCountdownActive = false;
-            _hostDisconnectCountdownGame = null;
-            _hostDisconnectSavePending = false;
-            _forceMultiplayerSaveStore = false;
+            ResetHostDisconnectCountdown();
             ForceExitToMainMenu();
         }
 
@@ -636,8 +666,10 @@ namespace DeadCellsMultiplayerMod
         internal static bool IsHostDisconnectCountdownGameStillActive()
         {
             var scheduledGame = _hostDisconnectCountdownGame;
-            if (scheduledGame == null)
-                return true;
+            // The old host cannot close a later run, including the gap
+            // between starting a new connection and receiving WELCOME.
+            if (scheduledGame == null || _role != NetRole.None)
+                return false;
 
             try
             {
@@ -852,19 +884,18 @@ namespace DeadCellsMultiplayerMod
             try
             {
                 var path = GetConfigPath();
-                if (File.Exists(path))
+                var json = LocalIdentityFile.LoadOrCreate(path, () =>
+                    JsonConvert.SerializeObject(new MenuConfig(), Formatting.Indented));
+                var cfg = JsonConvert.DeserializeObject<MenuConfig>(json);
+                if (cfg != null)
                 {
-                    var json = File.ReadAllText(path);
-                    var cfg = JsonConvert.DeserializeObject<MenuConfig>(json);
-                    if (cfg != null)
-                    {
-                        _customName = cfg.customName;
-                        _username = CleanUsername(_customName ? cfg.user : GetDefaultUsername());
-                        _mpIp = string.IsNullOrWhiteSpace(cfg.last_ip) ? "127.0.0.1" : cfg.last_ip.Trim();
-                        _mpPort = cfg.last_port <= 0 || cfg.last_port > 65535 ? 1234 : cfg.last_port;
-                        _playerId = string.IsNullOrWhiteSpace(cfg.player_id) ? Guid.NewGuid().ToString("N") : cfg.player_id.Trim();
-                        return;
-                    }
+                    _customName = cfg.customName;
+                    _username = CleanUsername(_customName ? cfg.user : GetDefaultUsername());
+                    _mpIp = string.IsNullOrWhiteSpace(cfg.last_ip) ? "127.0.0.1" : cfg.last_ip.Trim();
+                    _mpPort = cfg.last_port <= 0 || cfg.last_port > 65535 ? 1234 : cfg.last_port;
+                    _playerId = string.IsNullOrWhiteSpace(cfg.player_id) ? Guid.NewGuid().ToString("N") : cfg.player_id.Trim();
+                    if (string.IsNullOrWhiteSpace(cfg.player_id)) SaveConfig();
+                    return;
                 }
             }
             catch (Exception ex)
@@ -875,8 +906,7 @@ namespace DeadCellsMultiplayerMod
             _username = CleanUsername(GetDefaultUsername());
             _mpIp = "127.0.0.1";
             _mpPort = 1234;
-            _playerId = Guid.NewGuid().ToString("N");
-            SaveConfig();
+            // Keep the current in-memory ID on a transient read error.
         }
 
         internal static void SaveConfig()
@@ -884,7 +914,6 @@ namespace DeadCellsMultiplayerMod
             try
             {
                 var path = GetConfigPath();
-                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
                 var cfg = new MenuConfig
                 {
                     customName = _customName,
@@ -894,7 +923,7 @@ namespace DeadCellsMultiplayerMod
                     player_id = _playerId
                 };
                 var json = JsonConvert.SerializeObject(cfg, Formatting.Indented);
-                File.WriteAllText(path, json);
+                LocalIdentityFile.Publish(path, json);
             }
             catch (Exception ex)
             {
@@ -904,6 +933,12 @@ namespace DeadCellsMultiplayerMod
 
         internal static string GetConfigPath()
         {
+            if (RelayProfile is {} saveRoot)
+                return Path.Combine(Path.GetDirectoryName(saveRoot)!, "config", "identity.json");
+#if TOGETHER_QA
+            if (Environment.GetEnvironmentVariable("DCCM_OverridePath_CORE_CONFIG") is {Length:>0} labConfig)
+                return Path.Combine(labConfig,"identity.json");
+#endif
             var baseDir = AppContext.BaseDirectory;
             var root = Directory.GetParent(baseDir)?.Parent?.Parent?.Parent?.FullName ?? baseDir;
             var dir = Path.Combine(root, "mods", "CellsTogether");
@@ -920,6 +955,15 @@ namespace DeadCellsMultiplayerMod
 
         internal static string GetDefaultUsername()
         {
+#if TOGETHER_QA
+            // Keep screenshots and chat evidence independent of the signed-in
+            // account. Shared copies still exercise duplicate-name labels.
+            if(Environment.GetEnvironmentVariable("QA_RUN")?.StartsWith("hh2relay-",StringComparison.Ordinal)==true &&
+               Environment.GetEnvironmentVariable("TOGETHER_QA_INSTANCE") is ("host" or "guest" or "guest3" or "guest4"))
+                return Environment.GetEnvironmentVariable("RELAY_QA_LOCAL")=="1" ? "旅伴" :
+                    Environment.GetEnvironmentVariable("TOGETHER_QA_INSTANCE") switch
+                    { "host"=>"赤枫", "guest"=>"月影", "guest3"=>"飞羽", "guest4"=>"青松", _=>"旅伴" };
+#endif
             var steamName = TryGetSteamPersonaName();
             if (!string.IsNullOrWhiteSpace(steamName))
                 return CleanUsername(steamName);

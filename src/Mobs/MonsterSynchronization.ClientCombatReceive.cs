@@ -19,6 +19,9 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
     {
         private static void ConsumeIncomingMobHits(NetNode net)
         {
+#if TOGETHER_QA
+            if(net.QaHoldHitBatch())return;
+#endif
             s_mobHitMergeScratch.Clear();
             if (net.TryConsumeMobHits(out var incoming) && incoming != null && incoming.Count > 0)
             {
@@ -35,7 +38,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             if (s_mobHitMergeScratch.Count == 0)
                 return;
 
-            MobSyncTrace.LogRecvHits(net.IsHost ? "hitsOnHost" : "hitsOnClient", s_mobHitMergeScratch);
+            MobSyncTrace.LogRecvHits(net.DrivesCombat ? "hitsOnHost" : "hitsOnClient", s_mobHitMergeScratch);
 
             if (IsSyncQuiescedForTransition())
             {
@@ -61,12 +64,13 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
 
             try
             {
-                MobSyncTrace.LogRecvDies(net.IsHost ? "diesOnHost" : "diesOnClient", dies);
+                MobSyncTrace.LogRecvDies(net.DrivesCombat ? "diesOnHost" : "diesOnClient", dies);
 
                 // Host is authoritative for mob death. Ignore remote client die packets.
-                if (net.IsHost)
+                if (net.DrivesCombat)
                     return;
 
+                HoldFlyingHardyDeaths(net,dies);
                 ApplyIncomingMobDies(dies);
             }
             finally
@@ -260,7 +264,10 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                     if (!ShouldAcceptPacketGenerationLocked(hit.Generation, ref rejectedCount, ref rejectedGeneration))
                         continue;
 
-                    if (isHost && !IsKnownRemoteHitSenderOnHost(net, hit.UserId))
+                    // Legacy MOBHIT has no serial. Current MOBEVENT swings
+                    // are individual requests even when delivered as a batch.
+                    if (isHost && (!IsKnownRemoteHitSenderOnHost(net, hit.UserId) ||
+                        hit.HitSerial > 0 && !AcceptNewHit(net!, hit)))
                         continue;
 
                     var mob = ResolveMobFromHitLocked(hit);
@@ -279,7 +286,8 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                     if (!TryGetMobLifeAndMaxSafe(mob, out var prevLife, out var maxLife))
                         continue;
 
-                    if (isHost && (IsNativeMobDamageBlockedByConcealment(mob) || !double.IsFinite(hit.DamageHint) || hit.DamageHint<=0))
+                    if (isHost && (ModEntry.Instance?.ArenaCanDamage(mob,hit.UserId)==false ||
+                        IsNativeMobDamageBlockedByConcealment(mob) || !double.IsFinite(hit.DamageHint) || hit.DamageHint<=0))
                     {
                         // A guest's absolute HP is never an input to host combat.
                         SendMobHitReceipt(net,hit.Generation,hit.UserId,hit.MobIndex,hit.HitSerial,prevLife,GetCurrentFrame(mob));
@@ -330,7 +338,8 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                         syncId,
                         isBoss,
                         replaySpecialHit,
-                        hit.DamageHint,hit.HitSerial,hit.Generation));
+                        hit.DamageHint,hit.HitSerial,hit.Generation,
+                        hit.MobIndex==syncId && mob is dc.en.mob.boss.Queen?hit.QueenTag:null));
                 }
             }
 
@@ -357,6 +366,12 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                 if (mob == null)
                     continue;
 
+                // The batch was resolved before any native hit ran. An earlier
+                // guest can already have killed or disposed this ordinary mob.
+                // Do not wake it or synthesize a one-point strike on the corpse.
+                if (isHost && !update.IsBoss && (GetMobLifeOrFallback(mob, 0) <= 0 || mob.destroyed))
+                    continue;
+
                 if (isHost)
                     TryWakeMobForForcedSimulation(mob);
 
@@ -369,76 +384,118 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                     update=new PendingMobHitApply(mob,update.SourceUserId,before,remaining,max,remaining==0,
                         update.SyncId,update.IsBoss,false,update.DamageHint,update.HitSerial,update.Generation);
                 }
+                // The batch was decoded before any of its hits were applied. Only
+                // this immediate baseline can attribute the loss to the right player.
+                // Keep vanilla replay, target HP and all damage parameters unchanged.
+                int receiptBefore = isHost ? GetMobLifeOrFallback(mob, 0) : update.PreviousLife;
+                int teamTarget = isHost && receiptBefore > 0 && update.HitSerial > 0 &&
+                    IsMobHostileToPlayers(mob) ? mob.__uid : -1;
                 var appliedLife = update.TargetLife;
-                if (isHost && update.SyncId>0) remoteHitter[update.SyncId]=update.SourceUserId;
-                if (update.ReplaySpecialHit)
+                var claim=isHost && receiptBefore>0 && update.SourceUserId>0
+                    ? remoteHitter.Begin(update.SyncId,update.SourceUserId) : default;
+                bool resolved=false;
+                try
                 {
-                    // Boss phase scripts remain the one conservative exception: replaying a
-                    // reconstructed hit in the middle of a queued boss skill can strand that script.
-                    // Normal mobs and elites always use native host damage, even while attacking, so
-                    // their armor/invulnerability/elite callbacks stay vanilla-authoritative.
-                    if (isHost && update.IsBoss && HasLocalQueuedOrChargingSkill(mob))
+                    if (isHost && mob is dc.en.mob.boss.Beholder eye && !eye.destroyed &&
+                        (eye.isDying || eye.bHidden || !eye.canBeHitBy(ModEntry.me)))
+                    {
+                        // A hit can have left the other computer just before the
+                        // tentacle shield closed. Return the current HP receipt,
+                        // even if the boss is in a queued skill or finishing hit.
+                        appliedLife=eye.life;
+                    }
+                    else if (update.ReplaySpecialHit)
+                    {
+                        // Boss phase scripts remain the one conservative exception: replaying a
+                        // reconstructed hit in the middle of a queued boss skill can strand that script.
+                        // Normal mobs and elites always use native host damage, even while attacking, so
+                        // their armor/invulnerability/elite callbacks stay vanilla-authoritative.
+                        if (isHost && update.IsBoss && HasLocalQueuedOrChargingSkill(mob))
+                        {
+                            // A second intent in this batch may already have
+                            // changed HP. A blocked hit must never restore the
+                            // pre-batch value captured when decoding.
+                            appliedLife=receiptBefore;
+                        }
+                        else
+                        {
+                            TryWakeMobForForcedSimulation(mob);
+#if TOGETHER_QA
+                            if (Environment.GetEnvironmentVariable("TOGETHER_SCENARIO")=="relay")
+                                Log.Information("[RelayQA] replay id={Id} x={X} y={Y} dmg={Damage} canHit={Can} inv={Inv} hidden={Hidden} out={Out} byHero={By} affects={Affects}",
+                                    update.SyncId,mob.cx,mob.cy,update.DamageHint,mob.canBeHit(),mob.hasAffect(5),mob.hidden,mob.isOutOfGame,mob.canBeHitBy(ModEntry.me),string.Join(',',Enumerable.Range(0,45).Where(i=>mob.hasAffect(i))));
+#endif
+#if TOGETHER_QA
+                            int qaBefore=net?.QaHitTogether==true ? mob.life : -1;
+#endif
+                            if(isHost && mob is dc.en.mob.boss.Queen queen && update.QueenTag!=null &&
+                               IsSameNativeEntity(update.Mob,queen))
+                                ReplayQueenVisitor(queen,update);
+                            else TryReplayIncomingSpecialHitReaction(mob, update.DamageHint);
+#if TOGETHER_QA
+                            if(qaBefore>=0)ModEntry.Instance?.QaHitReplay(update.Generation,update.SyncId,update.SourceUserId,update.HitSerial,qaBefore,mob.life);
+#endif
+                            appliedLife = GetMobLifeOrFallback(mob, update.TargetLife);
+                        }
+                    }
+                    else if (update.ForceDie)
+                    {
+                        TryWakeMobForForcedSimulation(mob);
+                        if (isHost)
+                        {
+                            if (update.IsBoss)
+                            {
+                                TryApplyHostBossFinishingHit(mob, update.TargetMaxLife);
+                            }
+                            else
+                            {
+                                try
+                                {
+                                    if (!mob.destroyed)
+                                    {
+                                        mob.life = 0;
+                                        mob.onDie();
+                                    }
+                                    else
+                                    {
+                                        mob.life = 0;
+                                    }
+                                }
+                                catch
+                                {
+                                }
+                            }
+
+                            appliedLife = GetMobLifeOrFallback(mob, 0);
+                        }
+                        else
+                        {
+                            ApplyAuthoritativeLifeState(mob, 0, update.TargetMaxLife);
+                            appliedLife = 0;
+                        }
+                    }
+                    else
                     {
                         ApplyAuthoritativeLifeState(mob, update.TargetLife, update.TargetMaxLife);
                         appliedLife = GetMobLifeOrFallback(mob, update.TargetLife);
                     }
-                    else
-                    {
-                        TryWakeMobForForcedSimulation(mob);
-                        TryReplayIncomingSpecialHitReaction(mob, update.DamageHint);
-                        appliedLife = GetMobLifeOrFallback(mob, update.TargetLife);
-                    }
+                    resolved=true;
                 }
-                else if (update.ForceDie)
+                finally
                 {
-                    TryWakeMobForForcedSimulation(mob);
-                    if (isHost)
-                    {
-                        if (update.IsBoss)
-                        {
-                            TryApplyHostBossFinishingHit(mob, update.TargetMaxLife);
-                        }
-                        else
-                        {
-                            try
-                            {
-                                if (!mob.destroyed)
-                                {
-                                    mob.life = 0;
-                                    mob.onDie();
-                                }
-                                else
-                                {
-                                    mob.life = 0;
-                                }
-                            }
-                            catch
-                            {
-                            }
-                        }
-
-                        appliedLife = GetMobLifeOrFallback(mob, 0);
-                    }
-                    else
-                    {
-                        ApplyAuthoritativeLifeState(mob, 0, update.TargetMaxLife);
-                        appliedLife = 0;
-                    }
-                }
-                else
-                {
-                    ApplyAuthoritativeLifeState(mob, update.TargetLife, update.TargetMaxLife);
-                    appliedLife = GetMobLifeOrFallback(mob, update.TargetLife);
+                    if(claim.Id>0)remoteHitter.Finish(claim,resolved && appliedLife<receiptBefore);
                 }
 
                 if (isHost)
                 {
                     #if TOGETHER_QA
-                    Log.Information("[QA6] damage id={Id} owner={Owner} from={Life} to={After}",update.SyncId,update.SourceUserId,update.PreviousLife,appliedLife);
+                    Log.Information("[QA6] damage id={Id} owner={Owner} from={Life} to={After}",update.SyncId,update.SourceUserId,receiptBefore,appliedLife);
 #endif
-                    SendMobHitReceipt(net,update.Generation,update.SourceUserId,update.SyncId,update.HitSerial,appliedLife,GetCurrentFrame(mob));
-                    if (appliedLife>=update.PreviousLife) remoteHitter.Remove(update.SyncId);
-                    TryApplyHostMobHitCombatRefresh(mob, update.SourceUserId, update.PreviousLife, appliedLife, update.ReplaySpecialHit);
+                    SendMobHitReceipt(net,update.Generation,update.SourceUserId,update.SyncId,update.HitSerial,appliedLife,GetCurrentFrame(mob),receiptBefore);
+                    if (teamTarget >= 0 && net != null)
+                        ModEntry.Instance?.RecordTeamHit(net,update.SourceUserId,update.SyncId,teamTarget,
+                            receiptBefore,appliedLife,update.HitSerial);
+                    TryApplyHostMobHitCombatRefresh(mob, update.SourceUserId, receiptBefore, appliedLife, update.ReplaySpecialHit);
                 }
 
                 if (isHost)

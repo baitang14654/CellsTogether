@@ -23,7 +23,7 @@ internal static class TeammateTravelPolicy
         TeammateTravelState.Stale=>"队友位置未更新",
         TeammateTravelState.PeerDown=>"队友已倒地",
         TeammateTravelState.PeerBusy=>"队友加载或暂停中",
-        TeammateTravelState.NoAuthoritativeMap=>"没有可用地图，请跟随房主",
+        TeammateTravelState.NoAuthoritativeMap=>"目标地图暂不可传送",
         TeammateTravelState.PortalOnly=>"请使用裂隙入口",
         TeammateTravelState.DoorUnavailable=>"没有可用的房门",
         TeammateTravelState.PeerAirborne=>"等队友站稳",

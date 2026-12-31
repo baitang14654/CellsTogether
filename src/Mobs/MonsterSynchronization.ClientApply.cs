@@ -246,7 +246,9 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
 
         private static void ApplyAuthoritativeBossTransform(Mob boss, ClientMobState target)
         {
-            if (boss == null)
+            // @27280 drives the dive via bump(). Interpolation overwrote
+            // bdy, crossed the ground and skipped #7245's two waves.
+            if (boss == null || HoldingServantDive(boss))
                 return;
 
             var hasGravity = true;
@@ -314,8 +316,10 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             var alpha = System.Math.Max(ClientBossMinimumInterpolationAlpha, GetClientInterpolationAlpha());
             var nextX = hardSnap ? predictedX : currentX + deltaX * alpha;
             var nextY = currentY;
+            bool onDashFloor = boss is dc.en.mob.boss.TimeKeeper keeper &&
+                KeeperDashOnFloor(keeper,nextX,predictedY,target.Dy);
             if (safeGroundedLanding)
-                nextY = predictedY - ClientGroundedSafeLandingLiftPx;
+                nextY = onDashFloor ? predictedY : predictedY - ClientGroundedSafeLandingLiftPx;
             else if (syncVerticalPosition)
                 nextY = hardSnap ? predictedY : currentY + deltaY * alpha;
 
@@ -350,9 +354,11 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             {
                 if (IsClientNetworkAttackActive(boss))
                 {
-                    boss.dx = double.IsFinite(target.Dx)
-                        ? System.Math.Clamp(target.Dx, -ClientBossVisualVelocityMaxRawMagnitude, ClientBossVisualVelocityMaxRawMagnitude)
-                        : 0.0;
+                    // #21253 controls horizontal motion. #7468 ends it once dx reaches zero.
+                    if (!onDashFloor)
+                        boss.dx = double.IsFinite(target.Dx)
+                            ? System.Math.Clamp(target.Dx, -ClientBossVisualVelocityMaxRawMagnitude, ClientBossVisualVelocityMaxRawMagnitude)
+                            : 0.0;
                     if (syncVerticalPosition)
                     {
                         boss.dy = double.IsFinite(target.Dy)
@@ -544,7 +550,8 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                     current.ReceivedFrame,
                     forcePositionSnap: false,
                     forceVerticalPositionSnap: false,
-                    hasAuthoritativeStatePayload: current.HasAuthoritativeStatePayload);
+                    hasAuthoritativeStatePayload: current.HasAuthoritativeStatePayload,
+                    strides: current.Strides);
             }
         }
 
@@ -767,7 +774,11 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                 return;
 
             if (targetMaxLife > 0 && mob.maxLife != targetMaxLife)
+            {
+                if(targetLife>0 && LobbySession.NetRef is {DrivesCombat:false} follower &&
+                   BossSyncHelpers.IsBossMob(mob) && ModEntry.Instance?.WrongArenaBar(follower,mob,targetMaxLife)==true)return;
                 mob.maxLife = targetMaxLife;
+            }
             EnsureClientMobLifeBarScale(mob);
 
             var clampedLife = targetLife;
@@ -919,6 +930,13 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             if (!ShouldProcessClientVisualState(self))
                 return;
 
+            // In v35 #10980 the hand's animation track owns the native
+            // release. An older network pose during the gap between grab
+            // and drain replaces #29302's queued GrabLoop. The Hero then
+            // drops as soon as the last frame without a thumb track plays.
+            if (self is dc.en.mob.boss.Dooku held && ModEntry.Instance?.LocalDrainPose(held)==true)
+                return;
+
             var responsiveDir = ComputeResponsiveFacingDir(self, target);
             if (responsiveDir != 0)
                 self.dir = responsiveDir;
@@ -935,7 +953,26 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             if (!shouldApplyAnimThisFrame)
                 return;
 
-            if (ApplyAnimPayload(self, target.AnimPayload) && BossSyncHelpers.IsBossMob(self))
+            var payload=target.AnimPayload;
+            if(!BossSyncHelpers.IsBossMob(self))
+            {
+                var age=GetCurrentFrame(self)-target.ReceivedFrame;
+                var walking=ReplicaGait.Moving(payload);
+                var infer=ReplicaGait.InferWalk(payload,target.Strides,age);
+                if(walking || infer)
+                {
+                    if(self.isUnconscious() || IsNativeMobConcealed(self) ||
+                       self is dc.en.mob.Shield && HasMobCooldownKey(self,ShieldDashKey))return;
+                    if(infer && self.hasGravity && self.spr!=null && SpriteHasAnimGroup(self.spr,"walk"))
+                        payload="walk~0~1";
+                    else if(walking && age>18 && self.spr!=null && SpriteHasAnimGroup(self.spr,"idle"))
+                        payload="idle~0~1";
+                }
+                else if(payload.Length==0 && (target.Strides==0 || age>12) && self.spr!=null &&
+                    self.spr.groupName?.ToString()=="walk" && SpriteHasAnimGroup(self.spr,"idle"))
+                    payload="idle~0~1";
+            }
+            if (ApplyAnimPayload(self, payload) && BossSyncHelpers.IsBossMob(self))
                 MarkClientBossSkillCallbackLease(self);
         }
 
@@ -977,15 +1014,22 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             // This ensures boss transformations and phase changes are visually synced
             if (BossSyncHelpers.IsBossMob(mob) && !string.IsNullOrWhiteSpace(safePayload))
             {
+                // #7245 pc33 skips the whole landing if a later pose
+                // has already advanced the sprite to atkCLand.
+                if(HoldingServantDive(mob))return false;
                 return ApplyBossAnimPayloadForce(mob, safePayload);
             }
-            lock (Sync)
+            bool moving=ReplicaGait.Moving(safePayload);
+            bool repeated = false;
+            if (!moving)
             {
-                if (clientLastAppliedAnimPayloadByMob.TryGetValue(mob, out var lastApplied) &&
-                    string.Equals(lastApplied, safePayload, StringComparison.Ordinal))
-                {
+                lock (Sync)
+                    repeated = clientLastAppliedAnimPayloadByMob.TryGetValue(mob, out var lastApplied) &&
+                        string.Equals(lastApplied, safePayload, StringComparison.Ordinal);
+                // A one-shot attack must not be restarted after it finishes. Idle,
+                // like walk, can be replaced locally while the network is quiet.
+                if (repeated && !safePayload.StartsWith("idle~", StringComparison.Ordinal))
                     return false;
-                }
             }
 
             if (!TryGetParsedAnimPayloadCached(safePayload, out var parsed))
@@ -1006,7 +1050,15 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                 if (string.IsNullOrWhiteSpace(currentGroup))
                     currentGroup = spr.groupName?.ToString() ?? string.Empty;
 
-                if (!string.Equals(currentGroup, parsed.Group, StringComparison.Ordinal))
+                // #28744 rejects Shield.walk when the replica's AI is locked.
+                // Keep a real loop, never restart a running track or a queued rise.
+                bool same=top!=null && string.Equals(currentGroup,parsed.Group,StringComparison.Ordinal);
+                if (repeated && !same && top != null && currentGroup is not ("walk" or "run"))
+                    return false;
+                if ((moving || parsed.Group == "idle") && !same && animManager.stack?.length > 1)
+                    return false;
+                if (moving ? ReplicaGait.Repair(true,same,top?.isStateAnim==true,top?.paused==true,
+                        animManager.stack?.length??0) : !same)
                 {
                     // A host anim name the local lib does not contain (lib swapped mid-transition,
                     // different asset variant) must be skipped, not handed to slib to throw on.
@@ -1017,13 +1069,12 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                     top = GetTopAnimInstance(animManager);
                 }
 
-                if (top != null)
-                {
-                    if (top.reverse != parsed.Reverse)
-                        top.reverse = parsed.Reverse;
-                    if (System.Math.Abs(top.speed - parsed.Speed) > ClientAnimSpeedEpsilon)
-                        top.speed = parsed.Speed;
-                }
+                if (top == null || !string.Equals(top.group?.ToString(), parsed.Group, StringComparison.Ordinal))
+                    return false;
+                if (top.reverse != parsed.Reverse)
+                    top.reverse = parsed.Reverse;
+                if (!double.IsFinite(top.speed) || System.Math.Abs(top.speed - parsed.Speed) > ClientAnimSpeedEpsilon)
+                    top.speed = parsed.Speed;
             }
             catch
             {

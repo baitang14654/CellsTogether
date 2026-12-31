@@ -10,27 +10,49 @@ namespace DeadCellsMultiplayerMod;
 
 internal static partial class LobbySession
 {
-    internal const int ReviveInteractKeyCode = 82; // R (keyboard)
+    internal const int ReviveInteractKeyCode = RescueBinding.DefaultKey;
 
-    /// <summary>
-    /// Dedicated press-to-revive input: keyboard R rising edge only (never combat attack keys,
-    /// so fighting near a downed teammate never accidentally sacrifices half of max HP).
-    /// </summary>
-    internal static bool IsBloodRevivePressed(Hero? hero)
+    internal static RescueBinding BloodRescueBinding(Hero hero)
     {
-        if (hero == null)
-            return false;
-
+        int? focus=null;
         try
         {
-            if (dc.hxd.Key.Class.isPressed(ReviveInteractKeyCode))
+            if(hero.focused is {destroyed:false} target)focus=target.__uid;
+            if(hero.controller?.parent is not {} controller)return new(-1,focus);
+            var bindings=controller.get_bindings();
+            if(bindings.primary==null)return new(-1,focus);
+            uint occupied=0;
+            bool Scan(ArrayBytes_Int? map)
+            {
+                if(map==null)return true;
+                int size=map.length;
+                if(size is <0 or >512)return false;
+                var bytes=map.bytes;
+                if(size>0 && bytes==0)return false;
+                for(int i=0;i<size;i++)
+                    occupied=RescueBinding.Occupy(occupied,i,Marshal.ReadInt32(bytes,i<<2));
                 return true;
+            }
+            if(Scan(bindings.primary) && Scan(bindings.secondary) && Scan(bindings.third))
+                return RescueBinding.Choose(focus,occupied);
         }
-        catch
-        {
-        }
+        catch { }
+        return new(-1,focus);
+    }
 
-        return false;
+    internal static bool IsBloodRevivePressed(Hero? hero,RescueBinding binding)
+    {
+        if(hero==null || binding.Key<=0)return false;
+        try
+        {
+            if(hero.controller is not {} access || access.manualLock || access.parent is not {} controller ||
+               controller.isLocked || controller.exclusiveId!=null && controller.exclusiveId!=access.id ||
+               GetCurrentUnixTimeSeconds()<controller.suspendTimer ||
+               (controller.mode & Controller.Class.ENABLE_KEY)==0)return false;
+            return dc.hxd.Key.Class.isPressed(binding.Key) &&
+                   !dc.hxd.Key.Class.isDown(17) && !dc.hxd.Key.Class.isDown(18);
+        }
+        catch { return false; }
     }
 
     /// <summary>Hold-to-revive: keyboard R plus gamepad face buttons / primary-secondary (same binding resolution as menus).</summary>

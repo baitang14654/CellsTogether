@@ -18,8 +18,9 @@ internal enum OutsideCone { Miss, CheckSight, Retain }
 internal readonly record struct HybridPosition(int Player, long Lease, nint Level, long At,
     int Cx, int Cy, double Xr, double Yr, double Height)
 {
-    internal bool Matches(int player, long lease, nint level, long now) =>
-        Player is >= 2 and <= 4 && Player == player && Lease != 0 && Lease == lease &&
+    internal bool Matches(int player, long lease, nint level, long now, CombatSeat? arena=null) =>
+        (Player is >= 2 and <= 4 || Player==1 && arena is {HostedArena:true} && arena.Epoch==lease) &&
+        Player == player && Lease != 0 && Lease == lease &&
         Level != 0 && Level == level && now - At is >= 0 and <= 1000 &&
         Cx >= 0 && Cy >= 0 && Xr is >= 0 and <= 1 && Yr is >= 0 and <= 1 &&
         double.IsFinite(Height) && Height > 0;
@@ -96,7 +97,16 @@ public partial class MobsSynchronization
         nint ptr = TryGetNativeEntityPointer(entity);
         if (ptr == 0) return false;
         lock (s_hybridHeroProbePtrs)
-            return s_hybridHeroProbePtrs.Contains(ptr);
+        {
+            if (!s_hybridHeroProbePtrs.Contains(ptr)) return false;
+            // Native callbacks may outlive a retired proxy. Keep guarding the
+            // unconstructed Hero, but never mask a live character allocated
+            // later at the same native address.
+            if (s_hybridHeroProbeToGhost.ContainsKey(ptr)) return true;
+            if (entity.GetType()==typeof(Hero) && !IsSameNativeEntity(entity,ModEntry.me)) return true;
+            s_hybridHeroProbePtrs.Remove(ptr);
+            return false;
+        }
     }
 
     internal static bool TryGetHybridHeroProbeGhost(Entity? entity, out GhostKing ghost)
@@ -125,6 +135,15 @@ public partial class MobsSynchronization
         // Mutating Hero/Entity hooks are no-ops when invoked on our unconstructed spatial
         // Hero probe during scoped host AI/reveal calls. Actual effects run on the guest's
         // own native Hero; host's real Hero is never touched.
+        // AttackUtils.hitInit dereferences inventory before Hero.onDamage.
+        // A spatial probe must never enter this pipeline (Death #30208).
+        dc.tool.atk.Hook__AttackUtils.hit += (orig, attack, victim) =>
+        {
+            if (!IsHybridHeroProbe(victim)) orig(attack,victim);
+        };
+        // #29309 calls Hero.setDepth on a temporary remote victim. Its
+        // separate head is not constructed. The real guest owns its depth.
+        Hook_Hero.setDepth += (orig, self, z) => { if (!IsHybridHeroProbe(self)) orig(self,z); };
         Hook_Hero.lockControlsS += (orig, self, t) => { if (IsHybridHeroProbe(self)) return; orig(self, t); };
         Hook_Hero.unlockControls += (orig, self) => { if (IsHybridHeroProbe(self)) return; orig(self); };
         Hook_Hero.bump += (orig, self, x, y, ignoreResist) => { if (IsHybridHeroProbe(self)) return; orig(self, x, y, ignoreResist); };
@@ -184,13 +203,12 @@ public partial class MobsSynchronization
     // A downed body has a rendering offset and must never be used as a standing player.
     internal static void CaptureHybridPosition(NetNode net, GhostKing ghost, int player, bool downed)
     {
-        if (hybridMode == HybridMode.Off || !net.IsHost) return;
+        if (hybridMode == HybridMode.Off || !net.LeadsEnemyActions) return;
         try
         {
-            if (downed || ghost.destroyed || ghost._level == null)
+            if (downed || ghost.destroyed || ghost._level == null || net.MobLease(player)==0)
             {
-                if (!ghost.destroyed && hybridProbes.TryGetValue(ghost, out var last)) RestoreGhostShape(ghost, last);
-                hybridProbes.Remove(ghost);
+                ReleaseHybridPosition(ghost);
                 return;
             }
             var probe = hybridProbes.GetOrCreateValue(ghost);
@@ -208,7 +226,7 @@ public partial class MobsSynchronization
             }
 
             if (hybridMode == HybridMode.Apply &&
-                ModEntry.me is { bodyHei: > 0 } local && ghost.affects != null && net.CombatPlayerLease(player) != 0)
+                ModEntry.me is { bodyHei: > 0 } local && ghost.affects != null)
             {
                 var body = GetSpatialBody(probe, ghost);
                 SyncSpatialBodyFromGhost(body, ghost, local);
@@ -225,13 +243,12 @@ public partial class MobsSynchronization
             }
             else RestoreGhostShape(ghost, probe);
 
-            probe.Position = new(player, net.CombatPlayerLease(player), ghost._level.HashlinkPointer,
+            probe.Position = new(player, net.MobLease(player), ghost._level.HashlinkPointer,
                 Environment.TickCount64, ghost.cx, ghost.cy, ghost.xr, ghost.yr, ghost.hei);
         }
         catch (Exception ex)
         {
-            if (hybridProbes.TryGetValue(ghost, out var last)) RestoreGhostShape(ghost, last);
-            hybridProbes.Remove(ghost);
+            ReleaseHybridPosition(ghost);
             if (Environment.TickCount64 < nextSnapshotWarning) return;
             nextSnapshotWarning = Environment.TickCount64 + 5000;
             Log.Warning("[HybridHero] snapshot unavailable for {Player}: {Reason}", player, ex.Message);
@@ -306,7 +323,7 @@ public partial class MobsSynchronization
         try
         {
             var wm = new dc.tool.hero.HeroWeaponsManager(created);
-            if (wm.mainWeapons == null) wm.mainWeapons = new dc.hl.types.ArrayObj();
+            if (wm.mainWeapons == null) wm.mainWeapons = (dc.hl.types.ArrayObj)ModCore.Utilities.ArrayUtils.CreateDyn().array;
             created.weaponsManager = wm;
         }
         catch { }
@@ -325,10 +342,15 @@ public partial class MobsSynchronization
         return created;
     }
 
+    internal static void ReleaseHybridPosition(GhostKing ghost)
+    {
+        if (!hybridProbes.TryGetValue(ghost,out var probe)) return;
+        hybridProbes.Remove(ghost);
+        RestoreGhostShape(ghost,probe);
+    }
+
     private static void RestoreGhostShape(GhostKing ghost, SpatialProbe probe)
     {
-        if (!probe.ShapeAligned) return;
-        probe.ShapeAligned = false;
         if (probe.Body != null)
         {
             nint ptr = TryGetNativeEntityPointer(probe.Body);
@@ -339,6 +361,9 @@ public partial class MobsSynchronization
             }
         }
         probe.Body = null;
+        if (!probe.ShapeAligned) return;
+        probe.ShapeAligned = false;
+        if (ghost.destroyed) return;
         ghost.hei = probe.PriorHeight;
         ghost.radius = probe.PriorRadius;
     }
@@ -348,11 +373,11 @@ public partial class MobsSynchronization
         body = null!;
         if (ghost == null || ghost.destroyed || level == null ||
             hybridMode != HybridMode.Apply || !hybridProbes.TryGetValue(ghost, out var probe) ||
-            !probe.ShapeAligned || probe.Body is not {} h || probe.Session is not { IsHost: true, IsAlive: true } n ||
+            !probe.ShapeAligned || probe.Body is not {} h || probe.Session is not { LeadsEnemyActions: true, IsAlive: true } n ||
             n != LobbySession.NetRef || !SameNativeMobLevel(h._level, level) ||
             ModEntry.IsEntityDownedForCombat(ghost) || ghost.life <= 0 || !ghost._targetable ||
-            !probe.Position.Matches(ResolveHostTargetUserId(ghost, n.id), n.CombatPlayerLease(probe.Position.Player),
-                level.HashlinkPointer, Environment.TickCount64))
+            !probe.Position.Matches(ResolveHostTargetUserId(ghost, n.id), n.MobLease(probe.Position.Player),
+                level.HashlinkPointer, Environment.TickCount64,n.LocalSeat))
             return false;
         // Keep probe spatial coordinates & read-only fields synchronized to the latest frame.
         SyncSpatialBodyFromGhost(h, ghost, ModEntry.me);
@@ -367,7 +392,7 @@ public partial class MobsSynchronization
     {
         ghost = null!;
         if (origin == null || origin.destroyed || origin._level is not { destroyed: false } level ||
-            !IsHost(LobbySession.NetRef))
+            LobbySession.NetRef is not {IsAlive:true,LeadsEnemyActions:true})
             return false;
         var clients = ModEntry.clients;
         var clientIds = ModEntry.clientIds;
@@ -410,7 +435,7 @@ public partial class MobsSynchronization
         bool pushed = false;
         try
         {
-            heroList = level.entitiesByClass?.get(Hero.Class.__clid) as dc.hl.types.ArrayObj;
+            heroList = level.entitiesByClass?.get(Hero.Class.__eclids.getDyn(0)) as dc.hl.types.ArrayObj;
             if (heroList != null)
             {
                 heroList.push(probe);
@@ -467,7 +492,7 @@ public partial class MobsSynchronization
     internal static bool TryPickHostRemoteGhostForEntity(Entity entity, double maxRangeXPx, double maxRangeYPx, out GhostKing ghost)
     {
         ghost = null!;
-        if (entity == null || entity.destroyed || !IsHost(LobbySession.NetRef))
+        if (entity == null || entity.destroyed || LobbySession.NetRef is not {IsAlive:true,LeadsEnemyActions:true})
             return false;
         if (entity is Mob m)
         {
@@ -557,7 +582,7 @@ public partial class MobsSynchronization
         bool original = DetectAt(mob, target, keep, out bool originalCone);
         if (hybridMode == HybridMode.Off || target is not GhostKing ghost ||
             !hybridProbes.TryGetValue(ghost, out var probe) || probe.Busy ||
-            LobbySession.NetRef is not { IsHost: true, IsAlive: true } net || probe.Session != net)
+            LobbySession.NetRef is not { LeadsEnemyActions: true, IsAlive: true } net || probe.Session != net)
             return original;
 
         long now = Environment.TickCount64;
@@ -566,8 +591,8 @@ public partial class MobsSynchronization
         try
         {
             var pos = probe.Position;
-            if (!pos.Matches(ResolveHostTargetUserId(ghost, net.id), net.CombatPlayerLease(pos.Player),
-                    mob._level.HashlinkPointer, now) || !CanHostMobChooseRemotePlayer(ghost, mob) ||
+            if (!pos.Matches(ResolveHostTargetUserId(ghost, net.id), net.MobLease(pos.Player),
+                    mob._level.HashlinkPointer, now,net.LocalSeat) || !CanHostMobChooseRemotePlayer(ghost, mob) ||
                 !SameThreatRoom(mob, ghost) || BossSyncHelpers.IsBossEncounterCombatant(mob) ||
                 IsBossOwnedTransientPart(mob) ||
                 !hybridSupport.GetOrAdd(mob.GetType(), HybridDetection.Supports))

@@ -31,7 +31,6 @@ using ModCore.Events;
 using ModCore.Utilities;
 using DeadCellsMultiplayerMod.Mobs.MobsSynchronization;
 using DeadCellsMultiplayerMod.Interface.ModuleInitializing;
-using DeadCellsMultiplayerMod.MultiplayerModUI.Minimap;
 using DeadCellsMultiplayerMod.MultiplayerModUI.lifeUI;
 using DeadCellsMultiplayerMod.MultiplayerModUI.LevelExit;
 using DeadCellsMultiplayerMod.MultiplayerModUI.Connection;
@@ -157,7 +156,6 @@ namespace DeadCellsMultiplayerMod
         private string? _lastSentHeroSkin;
         private string? _lastSentHeroHeadSkin;
 
-        public static MiniMap miniMap = null!;
 
         public static bool kingInitialized = false;
 
@@ -198,7 +196,7 @@ namespace DeadCellsMultiplayerMod
         private const double ReviveAttemptCooldownSeconds = 0.5;
         private const double ReviveHoldSeconds = 0.7;
         private const double ReviveHomunculusBodyMaxDistancePx = 64.0;
-        private const double ReviveRemotePositionValidationPx = 96.0;
+        private const double ReviveRemotePositionValidationPx = ReviveUseDistancePx + 24.0;
         private const double RemoteDownedStateStaleSeconds = 6.0;
         private const double DownedStateResendSeconds = 0.4;
         private const double DownedHeadStateResendSeconds = 1.0 / 30.0;
@@ -278,7 +276,7 @@ namespace DeadCellsMultiplayerMod
                     }
                 }
 
-                var triggers = level.entitiesByClass?.get(HiddenTrigger.Class.__clid) as ArrayObj;
+                var triggers = level.entitiesByClass?.get(HiddenTrigger.Class.__eclids.getDyn(0)) as ArrayObj;
                 if (triggers != null)
                 {
                     for (var i = 0; i < triggers.length; i++)
@@ -328,21 +326,7 @@ namespace DeadCellsMultiplayerMod
             "EnterModifiedGiantRoom", "EnterDualBehemoth", "EnterDookuBossRoom", "StartCollectorFight", "StartCollectorFightAlt",
             "MeetCollectorEnd", "EnterRoomMedusa", "EnterTimeKeeperRoomFirst"
         };
-        private string? _lastBossCineSentLevelId;
-        private long _lastBossCineSentTick;
-        private const double BossCineSendCooldownSeconds = 2.0;
-        private readonly Dictionary<string, long> _pendingBossCineApplyByLevel = new(StringComparer.OrdinalIgnoreCase);
-        private readonly Dictionary<string, long> _suppressBossCineEchoByLevel = new(StringComparer.OrdinalIgnoreCase);
-        // Legacy boss presentation completion is level-scoped. Boss Rush explicitly clears this
-        // marker when a fresh native room trigger starts the next encounter.
         private readonly HashSet<string> _completedBossCineLevels = new(StringComparer.OrdinalIgnoreCase);
-        private readonly HashSet<string> _appliedBossHeroTeleportLevels = new(StringComparer.OrdinalIgnoreCase);
-        private const double BossCineApplyPendingTtlSeconds = 20.0;
-        private const double BossCineEchoSuppressSeconds = 12.0;
-        private const double BossHeroTeleportYOffsetPx = 20.0;
-        private const double BossHeroTeleportEchoSuppressSeconds = 1.5;
-        private int _suppressBossCineSendDepth;
-        private long _suppressBossTriggerNetSendUntilTick;
 
 
         void IOnAfterLoadingCDB.OnAfterLoadingCDB(dc._Data_ cdb)
@@ -376,7 +360,8 @@ namespace DeadCellsMultiplayerMod
             if (slotIndex < 0 || slotIndex >= clientLabels.Length)
                 return string.Empty;
 
-            return clientLabels[slotIndex] ?? string.Empty;
+            var text=clientLabels[slotIndex] ?? string.Empty;
+            return text[(text.LastIndexOf('\n')+1)..];
         }
 
 
@@ -394,6 +379,7 @@ namespace DeadCellsMultiplayerMod
 
         internal static void ResetClientSlots()
         {
+            GhostHero.ClearLabels();
             for (int i = 0; i < clients.Length; i++)
             {
                 var head = clientHeads[i];
@@ -429,6 +415,11 @@ namespace DeadCellsMultiplayerMod
 
         public void OnGameEndInit()
         {
+            if (LobbySession.RelayProfile is {} relayRoot)
+            {
+                dc.tool.File.Class.PATH=(relayRoot+System.IO.Path.DirectorySeparatorChar).AsHaxeString();
+                Logger.Information("[Relay] Profile active {Directory}, build {Build}",dc.tool.File.Class.PATH.ToString(),BuildInfo.Version);
+            }
             _ready = true;
             // Main.ME.options does not exist during Initialize(); this is the earliest point the
             // save-slot override can stick, and it is still before the title screen loads a User.
@@ -445,7 +436,11 @@ namespace DeadCellsMultiplayerMod
             _debugExplorerRevealAppliedSignature = string.Empty;
             _nextDebugExplorerRevealRetryTick = 0;
             _debugExplorerRevealAllCount = 0;
-            TryEnsureSteamApiInitialized("OnGameEndInit", logFailure: true);
+            if(TryEnsureSteamApiInitialized("OnGameEndInit", logFailure: true))
+            {
+                try { LobbySession.RefreshContent(); }
+                catch(Exception ex){Logger.Warning("[Relay] Steam DLC check failed: {Problem}",ex.Message);}
+            }
             TryParseConnectLobbyFromCommandLine();
         }
 
@@ -484,6 +479,12 @@ namespace DeadCellsMultiplayerMod
         public override void Initialize()
         {
             Instance = this;
+            try
+            {
+                LobbySession.InstallRoomContentFilter();
+                Logger.Information("[Relay] Native DLC filter ready={Ready}",LobbySession.RoomFilterReady);
+            }
+            catch(Exception e){ Logger.Warning(e,"[Relay] Could not bind the native Steam DLC query"); }
 
             // Per-process save slot override for local co-op testing (two game processes on one
             // machine). options.curSlot lives in a shared config file, so both instances converge
@@ -541,8 +542,8 @@ namespace DeadCellsMultiplayerMod
                 () => _ = new MobsSynchronization(this));
             InitializeOptionalModule(
                 DebugModuleId.MinimapReveal,
-                "Minimapreveal",
-                () => _ = new Minimapreveal());
+                "PartyMap",
+                InstallPartyMap);
             InitializeOptionalModule(
                 DebugModuleId.LevelExitSync,
                 "LevelExitSync",
@@ -627,6 +628,7 @@ namespace DeadCellsMultiplayerMod
             entry.Logger.Information("[NetMod][MobSyncStack] mode=host-authoritative-vanilla-ai-transport-neutral-replica-keyframes");
             entry.Logger.Information("[NetMod][SteamCallbacks] mode=main-thread-only-no-timer");
             InstallTogether();
+            InstallLighthouseReturn();
             Hook_Game.init += Hook_gameinit;
             Hook_GlowKey.applyGlowData += Hook_GlowKey_applyGlowData;
             Hook_Hero.wakeup += hook_hero_wakeup;
@@ -645,18 +647,19 @@ namespace DeadCellsMultiplayerMod
             Hook_Game.onDispose += Hook_Game_onDispose;
             Hook__Save.save += Hook__Save_save;
             Hook_AnimManager.play += Hook_AnimManager_play;
-            Hook_MiniMap.track += Hook_MiniMap_track;
             Hook__LevelStruct.get += Hook__LevelStruct_get;
             Hook_LevelGen.generateGraph += Hook_LevelGen_generateGraph;
             Hook_Boot.update += hook_boot_update;
             Hook_Game.pause += Hook_Game_pause;
             Hook_Hero.kill += Hook_Hero_kill;
             Hook_Hero.onDie += Hook_Hero_onDie;
+            Hook_Hero.applyAttackResult += FilterRelayHit;
             Hook_Hero.onDamage += Hook_Hero_onDamage;
             Hook_Hero.checkCursedWeaponHit += Hook_Hero_checkCursedWeaponHit;
             Hook_Hero.startDeathCine += Hook_Hero_startDeathCine;
             Hook_Hero.onHeroDie += Hook_Hero_onHeroDie;
             Hook_Hero.canBeHitBy += Hook_Hero_canBeHitBy;
+            InstallBeastCatchGuard();
             Hook_Game.hasCinematic += Hook_Game_hasCinematic;
             Hook_ZDoor.onActivate += Hook_ZDoor_onActivate;
             Hook_BossRushDoor.initGfx += Hook_BossRushDoor_initGfx;
@@ -709,7 +712,8 @@ namespace DeadCellsMultiplayerMod
             };
             dc.en.Hook_Mob.interruptSkills += (orig, mob) =>
             {
-                if (s_constructingFakeDeathCineDepth > 0 && _net?.IsAlive == true)
+                if (s_constructingFakeDeathCineDepth > 0 && _net?.IsAlive == true ||
+                    startingPersonalScene is {} level && SameNativeProxy(mob?._level,level))
                     return;
                 orig(mob);
             };
@@ -864,9 +868,9 @@ namespace DeadCellsMultiplayerMod
                 lp != null &&
                 lp == me;
 
-            // Never enter a ZDoor while a shared scroll TierSelect or vote round is active,
+            // Never enter a ZDoor while a local scroll selection or pickup is active,
             // otherwise the level switch destroys/orphans the scroll dialog or drops a stat point.
-            if (localMultiplayerActivation && !mob && (AwaitingScroll || round != null || RecoveryBlocksManualGameplay || !MayMergeNativeWorld(_net) && !replayDoor && !s_authorizedBarrierTravel))
+            if (localMultiplayerActivation && !mob && (AwaitingScroll || RecoveryBlocksManualGameplay || !MayMergeNativeWorld(_net) && !replayDoor && !s_authorizedBarrierTravel))
                 return;
 
             if (localMultiplayerActivation)
@@ -993,13 +997,15 @@ namespace DeadCellsMultiplayerMod
 
         private void Hook_HiddenTrigger_trigger(Hook_HiddenTrigger.orig_trigger orig, HiddenTrigger self, Entity dh)
         {
-            if (self!=null && dh==me && !self.used && SharedTrigger(self) && !AllowStory(self,"trigger")) return;
+            // HiddenTrigger.fixedUpdate iterates every team member. A remote
+            // presentation body must never enter a story on the local hero's behalf.
+            if (dh is GhostKing || dh is Hero && me!=null && !SameNativeProxy(me,dh)) return;
             var senderLevelId = Area.Length==0 ? levelId?.Trim() ?? "" : Area;
             // Never re-fire a boss-room intro trigger once the intro has already completed or
             // the arena boss is already defeated (e.g. a peer walking across the room or
             // teleporting to a teammate post-kill). Re-entering EnterRoomBoss on a destroyed
             // boss crashes HashLink with Null access .fastCheck.
-            if (_suppressBossCineSendDepth == 0 &&
+            if (
                 self != null &&
                 dh == me &&
                 !string.Equals(senderLevelId, "BossRushZone", StringComparison.OrdinalIgnoreCase) &&
@@ -1070,94 +1076,44 @@ namespace DeadCellsMultiplayerMod
                     }
                 }
             }
-            if (_suppressBossCineSendDepth==0 && self!=null && !self.used && dh==me &&
-                _net is {IsHost:false,IsAlive:true,HasRemote:true} guest && !replayingScene &&
-                self.genericEventId?.ToString() is {} room && BossRoomGenericEventIds.Contains(room) &&
-                (senderLevelId=="BossRushZone" || !IsBossCineCompleted(senderLevelId)))
+            // Free routes have no mandatory rally, including when P1 is on
+            // this floor. Only a native contact by this hero starts a fight.
+            if (self != null && dh == me && me != null && _net is {IsAlive:true} live &&
+                LobbySession._inActualRun && self.genericEventId?.ToString() is {} eventId &&
+                new ArenaGate(eventId,self.cx,self.cy).Matches(senderLevelId) && FreeArena(self._level))
             {
-                if (RequestSceneDue(SceneKey(self),Environment.TickCount64))
+                if (self.used || !AtEntrance(self) || !CanAnswerGathering() || _localFakeDead) return;
+                SelectArenaWorld(CurrentNativeWorld(self._level));
+                if (arenaView is {Done:true}) { self.used=true; return; }
+                if (arenaView is {Health:not null} fight && !fight.Includes(live.id) &&
+                    !SameNativeProxy(enteringGate,self))
                 {
-                    guest.SendTogether($"bossAsk|{CurrentWorldScope}|boss|{SceneKey(self)}");
+                    // Walking to the door is also consent. The same phase and
+                    // landing checks apply to walking and to a late F5.
+                    arenaWantsJoin=true;
+                    TryJoinArena(live,self._level,Environment.TickCount64);
+                    return;
                 }
+                orig(self,dh);
+                if (!DidBossTriggerStart(self._level.game,self)) return;
+                if (senderLevelId!="Lighthouse") MarkBossCineCompleted(senderLevelId);
+                BeginLocalArena(live,self,eventId);
                 return;
             }
-            string? senderGenericEventId = null;
-            double? senderPreX = null;
-            double? senderPreY = null;
-            int? senderPreDir = null;
-            double? senderPostX = null;
-            double? senderPostY = null;
-            int? senderPostDir = null;
-            var senderWasUsed = false;
 
-            if (self != null)
+            if (self == null || self.used || dh != me || me == null ||
+                self.genericEventId?.ToString() is not {} room || !BossRoomGenericEventIds.Contains(room) ||
+                _net is not {IsAlive:true,HasRemote:true} net || !LobbySession._inActualRun)
             {
-                senderGenericEventId = self.genericEventId?.ToString()?.Trim();
-                try { senderWasUsed = self.used; } catch { }
+                orig(self, dh);
+                return;
             }
 
-            if (dh != null && me != null && dh == me)
-                TryCaptureBossCineHeroPosition(me, out senderPreX, out senderPreY, out senderPreDir);
-
+            if (WaitForArenaGroup(net, self, room)) return;
+            if (senderLevelId=="BossRushZone") ClearBossCineCompleted(senderLevelId);
             orig(self, dh);
-
-            if (_suppressBossCineSendDepth > 0)
-                return;
-            if (_suppressBossTriggerNetSendUntilTick != 0 &&
-                Stopwatch.GetTimestamp() < _suppressBossTriggerNetSendUntilTick)
-                return;
-            if (_netRole == NetRole.None || _net == null || !_net.IsAlive)
-                return;
-            if (self == null || dh == null || me == null || dh != me)
-                return;
-
-            if (!IsBossLevel(senderLevelId))
-                return;
-
-            // Boss Rush can reuse one level for multiple native room triggers. Clear only the
-            // legacy presentation marker for a genuinely fresh Boss Rush trigger; do not add a
-            // sequence barrier, AI pause, forced victory, or client-side re-entry.
-            if (!senderWasUsed && string.Equals(senderLevelId, "BossRushZone", StringComparison.OrdinalIgnoreCase))
-            {
-                ClearBossCineCompleted(senderLevelId);
-                _appliedBossHeroTeleportLevels.Remove(senderLevelId);
-                _lastBossCineSentLevelId = null;
-                _lastBossCineSentTick = 0;
-            }
-
-            if (IsBossCineCompleted(senderLevelId) ||
-                IsBossCineSendSuppressed(senderLevelId) ||
-                HasAppliedBossHeroTeleport(senderLevelId))
-                return;
-            if (string.IsNullOrWhiteSpace(senderGenericEventId))
-                return;
-            if (!BossRoomGenericEventIds.Contains(senderGenericEventId))
-                return;
-            if (!DidBossTriggerStart(dc.pr.Game.Class.ME, self))
-                return;
-
-            TryCaptureBossCineHeroPosition(me, out senderPostX, out senderPostY, out senderPostDir);
-            if (_net.IsHost)
-            {
-                var pullX = senderPostX ?? senderPreX;
-                var pullY = senderPostY ?? senderPreY;
-                var pullDir = senderPostDir ?? senderPreDir ?? 1;
-                if (pullX.HasValue && pullY.HasValue)
-                    RecordAndBroadcastHostBossArenaEntry(_net, senderLevelId, senderGenericEventId, pullX.Value, pullY.Value, pullDir);
-            }
-            if (senderPreX.HasValue && senderPreY.HasValue)
-                _net.SendBossHeroTeleport(senderPreX.Value, senderPreY.Value, senderPreDir ?? 0);
-
-            if (TrySendBossCinePayload(BuildBossCinePayload(
-                senderLevelId,
-                senderGenericEventId,
-                senderPreX,
-                senderPreY,
-                senderPreDir,
-                senderPostX,
-                senderPostY,
-                senderPostDir)))
-                MarkBossCineCompleted(senderLevelId);
+            if (!DidBossTriggerStart(dc.pr.Game.Class.ME,self)) return;
+            MarkBossCineCompleted(senderLevelId);
         }
 
         private void Hook_User_unserialize(Hook_User.orig_unserialize orig, User self, dc.hxbit.Serializer v)
@@ -1178,6 +1134,14 @@ namespace DeadCellsMultiplayerMod
 #if TOGETHER_QA
             Logger.Information("[QA6][COUNTER] dispose streak={Count}",self?.user?.consecutiveCompletedRuns);
 #endif
+            // An old Game can finish closing after the next one has taken over.
+            // Its native cleanup must not touch the current guests' shared state.
+            var current = game ?? dc.pr.Game.Class.ME;
+            if (current != null && !SameNativeProxy(current, self))
+            {
+                orig(self);
+                return;
+            }
             ClearRoom();
             DeadCellsMultiplayerMod.Mobs.Bosses.BossHpScaling.ResetSerializedHistory();
             _reviveOnArrival = false;
@@ -1191,15 +1155,19 @@ namespace DeadCellsMultiplayerMod
                 GameDataSync.SwapToLocalSerializerSync();
             }
 
-            orig(self);
+            try { orig(self); }
+            finally { ReleaseDisposedGame(self); }
+        }
 
+        private void ReleaseDisposedGame(dc.pr.Game? self)
+        {
             // Clear stale hero/game references when the active game is disposed (e.g. returning to
             // TitleScreen after a host disconnect), so late packets received on TitleScreen never
             // operate on a destroyed Level/Game and trigger Null access .curCine crashes.
             try
             {
-                if (ReferenceEquals(game, self))
-                    game = null;
+                if (game != null && !SameNativeProxy(game, self)) return;
+                game = null;
 
                 var heroRef = me;
                 if (heroRef != null)
@@ -1211,7 +1179,7 @@ namespace DeadCellsMultiplayerMod
                                               heroRef._level == null ||
                                               heroRef._level.destroyed ||
                                               heroRef._level.game == null ||
-                                              ReferenceEquals(heroRef._level.game, self);
+                                              SameNativeProxy(heroRef._level.game, self);
                     }
                     catch
                     {
@@ -1279,9 +1247,20 @@ namespace DeadCellsMultiplayerMod
                 nativeSlot=owner ?? (menuRole==NetRole.Host ? SelectedNativeSlot(NetRole.Host) : null);
                 try
                 {
-                    orig(u,onlyGameData);
+                    var outer=activeTradeWrite;
+                    activeTradeWrite=null;
+                    if(pendingTradeWrite is {} expected && expected.Check.Begin(
+                        SameNativeProxy(expected.Expected,u),nativeSlot is {Role:NetRole.Host,ReadOnly:false},
+                        !onlyGameData,nativeSlot?.Number??-1))
+                        activeTradeWrite=expected.Check;
+                    try {orig(u,onlyGameData);}
+                    finally
+                    {
+                        activeTradeWrite?.End();
+                        activeTradeWrite=outer;
+                    }
                     if (_net?.IsHost==true && LobbySession._inActualRun && me?._level?.game?.user is {} hostUser)
-                        RememberRoom(hostUser);
+                        RememberRoom(hostUser,savedLevel:true);
                 }
                 finally { nativeSlot=previous; }
             }
@@ -1333,6 +1312,9 @@ namespace DeadCellsMultiplayerMod
                 if (_netRole == NetRole.Client || LobbySession.CurrentRole == NetRole.Client)
                     GameDataSync.ApplySavedGuestCosmetics(self?.user ?? dc.Main.Class.ME?.user);
                 var seed=self is null ? forcedSeed : ConsumeAuthoritativeFollowSeed(self,mapName,forcedSeed);
+#if TOGETHER_QA
+                PrepareRushProfile(self?.user,mapName);
+#endif
                 var build=self==null?null:PrepareNativeWorld(self,mapName,ref seed);
                 s_nativeWorldBuild=build;
                 orig(self!, cine, id, activate, seed);
@@ -1439,6 +1421,7 @@ namespace DeadCellsMultiplayerMod
                 // Rewinding hxbit UID here aliases unrelated native objects on reload.
                 // Keep this process's monotonically allocated serialization identities.
 
+                if(s_nativeWorldBuild is {LocalGeneration:true})return orig(user,l,rng);
                 // Level RNG is host-authoritative. Applying it "if already cached" was not enough
                 // over real Steam/IP latency: a client could enter the generator a frame before the
                 // seed packet and permanently diverge even though the later run seed matched.
@@ -1487,6 +1470,7 @@ namespace DeadCellsMultiplayerMod
             Logger.Information("[NetMod] LevelGen.generateGraph hook role={Role} level={LevelId}", _netRole, graphLevelId);
 
             var root = orig(self, user!, l, rng);
+            if(s_nativeWorldBuild is {LocalGeneration:true})return root!;
             var graph = root?.@struct;
             if (graph == null &&
                 _levelStructForGraphSync != null &&
@@ -1558,13 +1542,6 @@ namespace DeadCellsMultiplayerMod
             return root!;
         }
 
-
-        private void Hook_MiniMap_track(Hook_MiniMap.orig_track orig, MiniMap self, Entity col, int? iconId, dc.String forcedIconColor, int? blink, bool? customTile, Tile text, dc.String itemKind, dc.String isInfectedFood)
-        {
-
-            miniMap = self;
-            orig(self, col, iconId, forcedIconColor, blink, customTile, text, itemKind, isInfectedFood);
-        }
 
         private AnimManager Hook_AnimManager_play(Hook_AnimManager.orig_play orig, AnimManager self, dc.String plays, int? queueAnim, bool? g)
         {
@@ -1687,12 +1664,7 @@ namespace DeadCellsMultiplayerMod
             // and death batch queued here. The consumers reject old generations.
             if (_net?.IsHost==true) _net.ClearMobSyncQueues();
             ClearBossRelay();
-            _pendingBossCineApplyByLevel.Clear();
-            _suppressBossCineEchoByLevel.Clear();
             _completedBossCineLevels.Clear();
-            _appliedBossHeroTeleportLevels.Clear();
-            _lastBossCineSentLevelId = null;
-            _lastBossCineSentTick = 0;
             ClearRoom();
             bool revive = downedRoomMove==null && (_reviveOnArrival || _localFakeDead) &&
                 !_allDownedRestartQueued && _net?.IsAlive==true;
@@ -1700,6 +1672,9 @@ namespace DeadCellsMultiplayerMod
             me = self;
             me._targetable = true;
             orig(self, oldLevel);
+#if TOGETHER_QA
+            QaPassageArrival(self,oldLevel);
+#endif
             if(_net?.IsAlive==true)ResetFatalFall(self);
             Mobs.MobsSynchronization.MobsSynchronization.OnActivatedMap(Area);
             FinishDownedRoomMove(self,true);
@@ -1708,7 +1683,7 @@ namespace DeadCellsMultiplayerMod
                 DelayRemoteKingCreationAfterNativeRender();
                 Logger.Information("[Together] Passage hero ready map={Map}",Area);
             }
-            if (revive && (!_reviveOnArrival || Area != _departedArea))
+            if (revive && (!_reviveOnArrival || HasCompletedDownedExit(self)))
             {
                 try { RespawnAtEntrance(self); }
                 catch (Exception ex) { Logger.Warning(ex, "[Together] Failed to restore player at entrance"); }
@@ -1729,7 +1704,8 @@ namespace DeadCellsMultiplayerMod
             var net = _net;
             var localId = net?.id ?? 0;
             _ghost = new GhostHero(localId, game!, me, Logger, this);
-            _ghost.SetLabel(me, LobbySession.Username);
+            localCaption = net?.PartyLabel(localId,LobbySession.Username) ?? LobbySession.Username;
+            _ghost.SetLabel(me,localCaption);
             _ghostOwnerHero = me;
             _ghostOwnerGame = game;
             _ghostBootstrapNet = net;
@@ -1774,6 +1750,9 @@ namespace DeadCellsMultiplayerMod
             Tools.GameTrace.Event("hero", "wakeup cell={CX},{CY} level={Level}", cx, cy, SafeTrace(() => lvl?.map?.id?.ToString()));
             _debugExplorerRevealAppliedSignature = string.Empty;
             orig(self, lvl, cx, cy);
+#if TOGETHER_QA
+            qaWakeHero=SameNativeProxy(self,me) && me._targetable ? me.__uid : -1;
+#endif
             EnsureHeroVisibilityAfterRoomChange(me);
             SendCurrentRoomTarget(force: true);
             MarkDiveNetGuardAfterSpawnOrRoomChange();
@@ -1784,6 +1763,9 @@ namespace DeadCellsMultiplayerMod
         {
             game = self;
             orig(self);
+#if TOGETHER_QA
+            qaGameInitialized=SameNativeProxy(game,self);
+#endif
         }
 
         public void OnHeroInit()
@@ -1863,9 +1845,6 @@ namespace DeadCellsMultiplayerMod
             MarkPassageStage("frame:tick-menu");
             LobbySession.TickMenu(dt);
             MarkPassageStage("frame:boss-cine");
-            DetectAndSendBossCine();
-            ApplyReceivedBossHeroTeleport();
-            ApplyReceivedBossCine();
             SuppressRemoteBossDeathCineIfNeeded();
             EnforceBossIntroCineControlUnlock();
             TraceActiveCineTypeChange();
@@ -1886,8 +1865,14 @@ namespace DeadCellsMultiplayerMod
         void IOnHeroUpdate.OnHeroUpdate(double dt)
         {
             MarkPassageStage("hero:enter");
+#if TOGETHER_QA
+            qaAvatarUpdates++;
+#endif
             if (!TryGetReadyLocalHero(out _, out var localHero))
                 return;
+#if TOGETHER_QA
+            qaReadyUpdates++;
+#endif
 
             me = localHero;
             var hitchStart = RuntimeHitchWatch.Start();
@@ -1973,11 +1958,22 @@ namespace DeadCellsMultiplayerMod
             if (IsModFakeDeathCine(self?.curCine))
                 return false;
 
+            // #1130 locks mob attacks, #6802 rejects a native replay before
+            // damage. Keep save, UI, local hero and other levels' queries intact.
+            if(self!=null && _net is {IsAlive:true,DrivesCombat:true} n && LobbySession._inActualRun &&
+               (modalMenuOpen && self.curCine is not {destroyed:false} || IsPersonalStory(self.curCine)) &&
+               PersonalScene.ContinueCombat(true,
+                   Mobs.MobsSynchronization.MobsSynchronization.InMobDecision(self.curLevel),
+                   Mobs.MobsSynchronization.MobsSynchronization.InRemoteMobStrike(self.curLevel),
+                   self.paused,IsRemoteKingTransitionActive,IsRecoveryBarrierBlocking(n),n.CombatPartySize))
+                return false;
+
             return orig(self);
         }
 
         private bool Hook_Hero_canBeHitBy(Hook_Hero.orig_canBeHitBy orig, Hero self, dc.Entity by)
         {
+            if(blockedBeastCatch is {} boss && SameNativeProxy(boss,by))return false;
             if (_netRole != NetRole.None && self != null)
             {
                 try
@@ -2012,6 +2008,7 @@ namespace DeadCellsMultiplayerMod
 
         internal void PrepareForContinueLaunch()
         {
+            loadingHealth=null;
             ResumingLevel=true;
             DisposeCoopGhostRuntime();
             // Continue keeps the live net session; discard old-world remote combat work
@@ -2033,22 +2030,22 @@ namespace DeadCellsMultiplayerMod
         /// After Continue/LoadSave (and any path that clears <see cref="_ghost"/>), recreate the
         /// GhostHero factory and wait for remote coords to spawn a fresh GhostKing on the live level.
         /// </summary>
-        private void EnsureCoopRuntimeBootstrap()
+        private void EnsureCoopRuntimeBootstrap(bool duringPersonalStory=false)
         {
             if (_netRole == NetRole.None)
                 return;
 
             var net = _net;
-            if (net == null || !TryGetReadyLocalHero(out var localGame, out var localHero))
+            if (net == null || !TryGetReadyLocalHero(out var localGame, out var localHero,duringPersonalStory))
                 return;
 
             me = localHero;
-            me._targetable = true;
+            if(!duringPersonalStory)me._targetable = true;
             game = localGame;
 
             if (_ghost != null &&
-                (!ReferenceEquals(_ghostOwnerHero, me) ||
-                 !ReferenceEquals(_ghostOwnerGame, localGame)))
+                (!SameNativeProxy(_ghostOwnerHero, me) ||
+                 !SameNativeProxy(_ghostOwnerGame, localGame)))
             {
                 DisposeCoopGhostRuntime();
             }
@@ -2056,7 +2053,8 @@ namespace DeadCellsMultiplayerMod
             if (_ghost == null)
             {
                 _ghost = new GhostHero(net.id, localGame, me, Logger, this);
-                _ghost.SetLabel(me, LobbySession.Username);
+                localCaption = net.PartyLabel(net.id,LobbySession.Username);
+                _ghost.SetLabel(me,localCaption);
                 _ghostOwnerHero = me;
                 _ghostOwnerGame = localGame;
                 _ghostBootstrapNet = null;
@@ -2091,7 +2089,7 @@ namespace DeadCellsMultiplayerMod
             try { ReceiveGhostCoords(); } catch { }
         }
 
-        private bool TryGetReadyLocalHero(out dc.pr.Game localGame, out Hero localHero)
+        private bool TryGetReadyLocalHero(out dc.pr.Game localGame, out Hero localHero,bool duringPersonalStory=false)
         {
             localGame = null!;
             localHero = null!;
@@ -2101,7 +2099,7 @@ namespace DeadCellsMultiplayerMod
             if (candidateGame == null || candidateHero == null)
                 return false;
 
-            if (!IsHeroRuntimeReadyForCoop(candidateGame, candidateHero))
+            if (!IsHeroRuntimeReadyForCoop(candidateGame, candidateHero,duringPersonalStory))
                 return false;
 
             localGame = candidateGame;
@@ -2109,7 +2107,7 @@ namespace DeadCellsMultiplayerMod
             return true;
         }
 
-        private static bool IsHeroRuntimeReadyForCoop(dc.pr.Game localGame, Hero hero)
+        private static bool IsHeroRuntimeReadyForCoop(dc.pr.Game localGame, Hero hero,bool duringPersonalStory=false)
         {
             try
             {
@@ -2120,14 +2118,16 @@ namespace DeadCellsMultiplayerMod
                     return false;
 
                 var gameHero = localGame.hero;
-                if (gameHero != null && !ReferenceEquals(gameHero, hero))
+                // Continue may re-wrap a live HashLink object. A different
+                // wrapper must not keep the restored session waiting forever.
+                if (gameHero != null && !SameNativeProxy(gameHero, hero))
                     return false;
 
                 var level = hero._level;
                 if (level == null || level.map == null)
                     return false;
 
-                if (level.game != null && !ReferenceEquals(level.game, localGame))
+                if (level.game != null && !SameNativeProxy(level.game, localGame))
                     return false;
 
                 var currentLevel = localGame.curLevel;
@@ -2150,7 +2150,8 @@ namespace DeadCellsMultiplayerMod
                 if (cooldown == null || cooldown.fastCheck == null)
                     return false;
 
-                return localGame.curCine == null;
+                return localGame.curCine == null || duringPersonalStory &&
+                    Instance?.IsPersonalStory(localGame.curCine)==true;
             }
             catch
             {

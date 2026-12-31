@@ -29,17 +29,38 @@ internal readonly record struct ShotPoint(int Owner,int Kind,int X,int Y,int Dir
 
 internal sealed class ShotLedger
 {
+    // Interleave the four senders within the existing wire range.
+    internal static int NextId(int player,ref int sequence)
+    {
+        if(player is <1 or >4)throw new ArgumentOutOfRangeException(nameof(player));
+        if(sequence is <0 or >=2_500_000)sequence=0;
+        return 4*(sequence++)+player;
+    }
+
     private sealed class Entry(ShotPoint point,long now)
     {
         public ShotPoint Point=point;
+        public readonly long First=now;
         public long Updated=now;
-        public bool Finished,Claimed;
+        public bool Finished,Claimed,Paired;
     }
     private readonly Dictionary<int,Entry> entries=[];
-    public void Observe(int id,ShotPoint point,long now)
+    // Travel can give an existing shot a new owner id, but only after the
+    // seat clears this ledger. Unknown owners may be filled in as mobs bind.
+    internal bool Consistent(int id,ShotPoint point) =>
+        !entries.TryGetValue(id,out var row) || row.Point.Kind==0 ||
+        row.Point.Kind==point.Kind && (row.Point.Owner==0 || point.Owner==0 || row.Point.Owner==point.Owner);
+
+    public void Observe(int id,ShotPoint point,long now,bool paired=false)
     {
-        if (!entries.TryGetValue(id,out var entry)) entries[id]=new(point,now);
-        else if (!entry.Finished) { entry.Point=point; entry.Updated=now; }
+        if (!entries.TryGetValue(id,out var entry)) entries[id]=entry=new(point,now);
+        else if (!entry.Finished)
+        {
+            entry.Point=point.Owner==0 ? point with { Owner=entry.Point.Owner } : point;
+            entry.Updated=now;
+        }
+        // A retained shot may predate the new seat's first local receipt.
+        if(paired)entry.Paired=true;
     }
     public void End(int id,long now)
     {
@@ -49,14 +70,29 @@ internal sealed class ShotLedger
         if (!entries.TryGetValue(id,out var e)) entries[id]=new(default,now){Finished=true};
         else if(!e.Finished){e.Finished=true;e.Updated=now;}
     }
+    internal bool InLaunchWindow(int id,long now) =>
+        entries.TryGetValue(id,out var e) && !e.Finished && now-e.First is >=0 and <120;
     public bool Finished(int id) => entries.TryGetValue(id,out var e) && e.Finished;
-    public int Nearest(ShotPoint point,long now,Predicate<int> skip,bool includeEnded)
+    // Pairing and the owner's parry decision are independent. A missile
+    // consumed by the local Hero can still fly on the owner. Removing its
+    // local object must not make a later column inherit that trajectory.
+    internal int BindReplica(ShotPoint point,long now,Predicate<int> skip,bool includeEnded)
+    {
+        int id=Find(point,now,skip,includeEnded,true);
+        if(id>0)entries[id].Paired=true;
+        return id;
+    }
+
+    public int Nearest(ShotPoint point,long now,Predicate<int> skip,bool includeEnded) =>
+        Find(point,now,skip,includeEnded,false);
+
+    private int Find(ShotPoint point,long now,Predicate<int> skip,bool includeEnded,bool replica)
     {
         int best=0;
         double score=double.PositiveInfinity;
         foreach (var (id,e) in entries)
         {
-            if (skip(id) || now-e.Updated>650 || !includeEnded && e.Finished) continue;
+            if (replica && e.Paired || skip(id) || now-e.Updated>650 || !includeEnded && e.Finished) continue;
             double d=e.Point.Score(point,128);
             if (d<score) { score=d; best=id; }
         }

@@ -44,115 +44,46 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             return false;
         }
 
-        /// <summary>
-        /// When a mob is off-screen we still must push state for HP changes and death (host → clients).
-        /// </summary>
-        private static bool IsMobClientVisibleForSync(int mobSyncId)
+        private static MobAudience Viewers(int mobSyncId)
         {
-            if (mobSyncId < 0)
-                return false;
-
             lock (Sync)
-            {
-                return hostClientInterestUsersBySyncId.TryGetValue(mobSyncId, out var users) &&
-                       users != null &&
-                       users.Count > 0;
-            }
+                return hostClientInterestUsersBySyncId.GetValueOrDefault(mobSyncId);
         }
 
-        /// <summary>
-        /// Client → host affect payloads must still send when HP/death matters while off-screen.
-        /// </summary>
-        private static void SetHostClientInterestLocked(int mobSyncId, int userId, bool isInterested)
+        private static bool IsMobClientVisibleForSync(int mobSyncId) => Viewers(mobSyncId).Any;
+
+        private static void SetHostClientInterestLocked(int mobSyncId, int userId, bool isInterested, bool onScreen)
         {
-            if (mobSyncId < 0 || userId <= 0)
+            if (mobSyncId < 0 || userId is < 1 or > 4)
                 return;
-
-            if (!isInterested)
+            var viewers = hostClientInterestUsersBySyncId.GetValueOrDefault(mobSyncId)
+                .With(userId, isInterested, onScreen);
+            if (viewers.Any)
             {
-                if (!hostClientInterestUsersBySyncId.TryGetValue(mobSyncId, out var existing))
-                    return;
-
-                existing.Remove(userId);
-                if (existing.Count <= 0)
-                {
-                    hostClientInterestUsersBySyncId.Remove(mobSyncId);
-
-                    // Phase 16: the last interested client just left this mob, so it is now eligible
-                    // for the relevance-before-observation fast-path skip. Drop the observed and
-                    // last-sent caches carried over from the old interest window: their payload
-                    // strings were built against a possibly-changed mob and would be reused as-is by
-                    // TryBuildHostMobDeltaSnapshot on a later re-interest ForceState, which would
-                    // send stale type/state/animation data. Removing them forces the next
-                    // observation (or ForceState build) to reconstruct a fresh authoritative payload.
-                    hostObservedMobStatesBySyncId.Remove(mobSyncId);
-                    hostLastSentMobStatesBySyncId.Remove(mobSyncId);
-                }
+                hostClientInterestUsersBySyncId[mobSyncId] = viewers;
                 return;
             }
 
-            if (!hostClientInterestUsersBySyncId.TryGetValue(mobSyncId, out var users) || users == null)
+            // Re-entering interest must rebuild type, state and animation even
+            // if no other observers touched this actor in the meantime.
+            if (hostClientInterestUsersBySyncId.Remove(mobSyncId))
             {
-                users = new HashSet<int>();
-                hostClientInterestUsersBySyncId[mobSyncId] = users;
+                hostObservedMobStatesBySyncId.Remove(mobSyncId);
+                hostLastSentMobStatesBySyncId.Remove(mobSyncId);
             }
-
-            users.Add(userId);
         }
 
-        private static void ClearHostClientInterestLocked()
-        {
-            foreach (var users in hostClientInterestUsersBySyncId.Values)
-                users?.Clear();
+        private static void ClearHostClientInterestLocked() => hostClientInterestUsersBySyncId.Clear();
 
-            hostClientInterestUsersBySyncId.Clear();
-        }
-
-        private static readonly List<int> s_hostInterestPurgeSyncIdsScratch = new();
-
-        /// <summary>
-        /// Phase 17: purge every interest entry owned by a single client. Called from the host
-        /// disconnect funnel (HandleNetworkDisconnectGhostCleanup) so a disconnected client can
-        /// never keep mobs "interested" — stale userIds otherwise held the Phase 16 relevance gate
-        /// open and kept the host observing/sending for mobs nobody is looking at, until the next
-        /// level reset.
-        /// </summary>
+        // A disconnect, menu return, or map change can happen without a final MOBDRAW.
         internal static void RemoveHostClientInterestForUser(int userId)
         {
-            if (userId <= 0)
+            if (userId is < 1 or > 4)
                 return;
-
             lock (Sync)
             {
-                if (hostClientInterestUsersBySyncId.Count == 0)
-                    return;
-
-                s_hostInterestPurgeSyncIdsScratch.Clear();
-                foreach (var pair in hostClientInterestUsersBySyncId)
-                {
-                    var users = pair.Value;
-                    if (users == null)
-                        continue;
-                    users.Remove(userId);
-                    if (users.Count == 0)
-                        s_hostInterestPurgeSyncIdsScratch.Add(pair.Key);
-                }
-
-                if (s_hostInterestPurgeSyncIdsScratch.Count == 0)
-                    return;
-
-                for (var i = 0; i < s_hostInterestPurgeSyncIdsScratch.Count; i++)
-                {
-                    var syncId = s_hostInterestPurgeSyncIdsScratch[i];
-                    hostClientInterestUsersBySyncId.Remove(syncId);
-                    // Phase 16 invariant: the last interested client left, so drop the observed and
-                    // last-sent caches. A later re-interest ForceState then rebuilds a fresh
-                    // authoritative payload instead of reusing one built for the old client.
-                    hostObservedMobStatesBySyncId.Remove(syncId);
-                    hostLastSentMobStatesBySyncId.Remove(syncId);
-                }
-
-                s_hostInterestPurgeSyncIdsScratch.Clear();
+                foreach (var syncId in hostClientInterestUsersBySyncId.Keys.ToArray())
+                    SetHostClientInterestLocked(syncId, userId, false, false);
             }
         }
 
@@ -284,6 +215,18 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                 return false;
             }
 
+            // Keep the comparison point at the last transmitted position. If we
+            // advance it before throttling, a mob that stops between two sends
+            // appears unchanged on retry and the replica misses its last step.
+            if (!forceFullState && hadPrevious && !lifeChanged && !payloadChanged &&
+                !animChanged && !teleportDiscontinuity && previous.Dir == dir &&
+                !IsHostMobMoveDue(mob, mobSyncId, resolvedPriority))
+            {
+                lock (Sync)
+                    EnqueueHostMobDirtyLocked(mobSyncId, HostMobDirtyFlags.Move);
+                return false;
+            }
+
             lock (Sync)
             {
                 hostLastSentMobStatesBySyncId[mobSyncId] = current;
@@ -301,7 +244,9 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                     x,
                     y,
                     dir,
-                    animChanged ? animPayload : string.Empty,
+                    // The start of an ordinary walk is droppable too. Repeat that
+                    // compact pose on movement so a lost edge repairs itself.
+                    animChanged || ReplicaGait.Moving(animPayload) ? animPayload : string.Empty,
                     identityToken,
                     ft,
                     dx,
@@ -371,10 +316,21 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
         {
             if (mob == null)
                 return HostMobSyncPriority.Dormant;
-            if (BossSyncHelpers.IsBossMob(mob) || HasValidLivingPlayerCombatTarget(mob))
+            if (BossSyncHelpers.IsBossMob(mob) || mob.elite)
                 return HostMobSyncPriority.Active;
 
-            if (TryGetMobSyncId(mob, out var syncId) && syncId >= 0 && IsMobClientVisibleForSync(syncId))
+            // A client can simulate an entire corridor while only looking at
+            // its end. Keep all AI and hit processing; give distant off-camera
+            // walkers the normal mid-range motion cadence and catch-up pass.
+            var engaged = HasValidLivingPlayerCombatTarget(mob);
+            if (TryGetMobSyncId(mob, out var syncId) && syncId >= 0 && Viewers(syncId) is {Any:true} viewers)
+            {
+                var near = remoteInterest.TryGetValue(mob, out var lease) && lease.Until >= Environment.TickCount64 ||
+                    ModEntry.me is {} local && IsWithinRangeBox(mob, local, HostRemoteActivationRangeXPx, HostRemoteActivationRangeYPx);
+                return viewers.RefreshesMovement(near, engaged)
+                    ? HostMobSyncPriority.Active : HostMobSyncPriority.MidRange;
+            }
+            if (engaged)
                 return HostMobSyncPriority.Active;
 
             TryGetMobVisibilityState(mob, out var isOnScreen, out var isOutOfGame, out var onScreenRecent);
@@ -410,7 +366,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             // Phase 2: stamp the stable boss identity (host-only; 0 for non-bosses) so the client can
             // rebind this boss across native phase/proxy rebuilds by identity instead of proximity.
             var bossEntityId = GetOrAssignHostBossEntityId(mob);
-            return BossStateSync.AppendBossState(AppendShrineOrigin(mob,metaPayload), mob, bossEntityId);
+            return BossStateSync.AppendBossState(AppendTowerPose(mob,AppendShrineOrigin(mob,metaPayload)), mob, bossEntityId);
         }
 
         private static bool IsApproximatelyEqual(double a, double b, double epsilon)
@@ -486,12 +442,12 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
         private void Hook_Mob_contactAttack(Hook_Mob.orig_contactAttack orig, Mob self, Entity pow)
         {
             var net = LobbySession.NetRef;
-            if (IsHost(net) && IsInvalidPlayerTargetEntity(pow))
+            if (MayPublishAttack(net,self) && IsInvalidPlayerTargetEntity(pow))
                 return;
 
             orig(self, pow);
 
-            if (!IsHost(net) || !IsPreservablePlayerCombatTargetForMob(self, pow))
+            if (!MayPublishAttack(net,self) || !IsPreservablePlayerCombatTargetForMob(self, pow))
                 return;
 
             if (ShouldSendHostContactPacket(self, pow))
@@ -501,12 +457,12 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
         private void Hook_Mob_onTouch(Hook_Mob.orig_onTouch orig, Mob self, Entity atk)
         {
             var net = LobbySession.NetRef;
-            if (IsHost(net) && IsInvalidPlayerTargetEntity(atk))
+            if (MayPublishAttack(net,self) && IsInvalidPlayerTargetEntity(atk))
                 return;
 
             orig(self, atk);
 
-            if (!IsHost(net) || !IsSyncMob(self) || !IsPreservablePlayerCombatTargetForMob(self, atk))
+            if (!MayPublishAttack(net,self) || !IsSyncMob(self) || !IsPreservablePlayerCombatTargetForMob(self, atk))
                 return;
 
             EnsureMobTracked(self);
@@ -553,8 +509,14 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
 #endif
         private void Hook_OldMobSkill_execute(Hook_OldMobSkill.orig_execute orig, OldMobSkill self, double? a)
         {
+            if(self?.owner is dc.en.mob.boss.Queen selecting && CancelUnboundQueenObject(selecting,self))return;
             var net = LobbySession.NetRef;
             var ownerMob = self?.owner as Mob;
+            if (net is {IsAlive:true} && IsDeathUltimate(ownerMob,self))
+            {
+                ExecuteDeathUltimate((dc.en.mob.boss.death.Death)ownerMob!,()=>orig(self!,a));
+                return;
+            }
             if (ShouldBlockAutonomousClientBossSkill(net, ownerMob) ||
                 (ownerMob is dc.en.mob.boss.giant.HandBase && IsClient(net) &&
                  MissingHandPattern(ownerMob,self?.id?.ToString()??"")))
@@ -565,10 +527,37 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                 return;
             }
 
+            DookuStep? step=null;
+            int? fixedGripPeer=null;
             Entity? committed = IsHost(net) ? ConsumeHostBossOldSkillFocus(self, ownerMob) : null;
+            // @29341 increments targetIndex inside the original execute.
+            int? beastCue=ownerMob is dc.en.mob.boss.DookuBeast beast && IsHost(net)
+                ? CaptureBeastCue(beast,self?.id?.ToString()??""):null;
+            if(IsHost(net) && ownerMob is dc.en.mob.boss.DookuBeast throwing && self?.id?.ToString()=="wallRocks")
+                CaptureBeastHand(throwing);
+            if(IsHost(net) && ownerMob is dc.en.mob.boss.Queen device &&
+               self?.id?.ToString() is "disableGrenade" or "killPet" or "destroyTurret")
+                beastCue=QueenDeviceCenter(device,self.id.ToString());
+            if(ownerMob is dc.en.mob.boss.giant.HandBase shoulder && self?.id?.ToString()=="chargeSuper" &&
+               IsHost(net) && net is {HasRemote:true,DrivesCombat:true,LeadsResidentMotion:false})
+                beastCue=TakeGiantCharge(shoulder);
+            if(ownerMob is dc.en.mob.boss.MamaTick tick && IsHost(net) && self!=null &&
+               TickBladeCue.Slash(self.id?.ToString()) && EarlyArenaLive(tick,net) &&
+               self.areas is {length:1} areas && areas.getDyn(0) is dc.tool.Area rectangle)
+            {
+                if(self.chargeArea==null)beastCue=TickBladeCue.Miss;
+                else if(ModEntry.SameNativeProxy(self.chargeArea,rectangle))beastCue=TickBladeCue.Strike;
+            }
+            if(ownerMob is dc.en.mob.boss.GardenerBoss garden)
+            {
+                if(IsHost(net))beastCue=GardenFinish(garden,self,net);
+                else if(self!=null && IsHostCommittedFinish(self) && !BindGardenArea(garden,self))return;
+            }
             if (IsClient(net) && ownerMob != null && IsSyncMob(ownerMob))
             {
-                if (!EnsureClientMobSkillTargetOrAbort(ownerMob, self, requireTarget: true))
+                bool emptyGrip=self!=null && IsHostCommittedFinish(self) &&
+                    ReplicaEmptyGrab(ownerMob,self.id?.ToString()??"");
+                if (!emptyGrip && !EnsureClientMobSkillTargetOrAbort(ownerMob, self, requireTarget: true))
                 {
 #if TOGETHER_QA
                     Qa660MamaGate(ownerMob,self,"target");
@@ -576,6 +565,11 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                     return;
                 }
 
+                if(ownerMob is dc.en.mob.Archer && self!=null && HasReplicaVolley(ownerMob,self.id?.ToString()??""))
+                {
+                    self.chargeF=0;
+                    return;
+                }
                 if(TryGetReplicaCompletion(ownerMob,self?.id?.ToString()??"",out var action) &&
                    !action.TryExecute(self!=null && IsHostCommittedFinish(self)))
                 {
@@ -587,7 +581,11 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
 
                 try
                 {
-                    orig(self, a);
+                    if(ownerMob is dc.en.mob.boss.Dooku dooku && self!.id?.ToString()=="grab")
+                        ExecuteGrip(net!,dooku,null,()=>orig(self,a));
+                    else if(ownerMob is dc.en.mob.boss.Queen queen && self!.id?.ToString()=="grabHero")
+                        ExecuteQueenGrab(net!,queen,null,()=>orig(self,a));
+                    else orig(self, a);
 #if TOGETHER_QA
                     Qa660MamaGate(ownerMob,self,"original-returned");
 #endif
@@ -607,40 +605,138 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                 // (which would interrupt this queued swing) or touching the Hero-only nemesis.
                 if(ownerMob!=null && IsHost(net))
                 {
-                    if(committed!=null)ownerMob.aTarget=committed;
-                    RunNativeHostDecision(ownerMob,()=>WithScopedBossHeroProbe(ownerMob,()=>orig(self,a),includeHeroClassList:true));
+                    if(ownerMob is dc.en.mob.boss.Dooku dooku && self!.id?.ToString()=="grab")
+                    {
+                        fixedGripPeer=FinishGrab(net!,ownerMob,self!,out committed);
+                        if(committed!=null)ownerMob.aTarget=committed;
+                        RunNativeHostDecision(ownerMob,()=>WithScopedBossHeroProbe(ownerMob,
+                            ()=>ExecuteGrip(net!,dooku,committed,()=>orig(self,a)),includeHeroClassList:true));
+                    }
+                    else if(ownerMob is dc.en.mob.boss.Dooku combo && self!.id?.ToString()=="cc1" &&
+                            net is {HasRemote:true,DrivesCombat:true,LeadsResidentMotion:false} &&
+                            combo.started && combo._level?.map?.id?.ToString()=="DookuArena")
+                    {
+                        if(committed!=null)combo.aTarget=committed;
+                        beastCue=CaptureDookuSlash(combo,()=>RunNativeHostDecision(combo,()=>
+                            WithScopedBossHeroProbe(combo,()=>orig(self,a),includeHeroClassList:true)));
+                    }
+                    else if(ownerMob is dc.en.mob.boss.Queen queen && self!.id?.ToString()=="grabHero")
+                    {
+                        fixedGripPeer=FinishGrab(net!,ownerMob,self!,out committed);
+                        if(committed!=null)ownerMob.aTarget=committed;
+                        RunNativeHostDecision(ownerMob,()=>WithScopedBossHeroProbe(ownerMob,
+                            ()=>ExecuteQueenGrab(net!,queen,committed,()=>orig(self,a)),includeHeroClassList:true));
+                    }
+                    else if(ownerMob is dc.en.mob.boss.Queen keeper && self!.id?.ToString()=="killPet" &&
+                            ModEntry.Instance?.QueenReplySeat(net!,keeper)!=null)
+                    {
+                        if(committed!=null)keeper.aTarget=committed;
+                        RunNativeHostDecision(keeper,()=>FinishQueenPet(keeper,()=>orig(self,a)));
+                    }
+                    else if(ownerMob is dc.en.mob.boss.Queen falling && self!.id?.ToString()=="fallTp" &&
+                            SameOriginalSkill(falling.fallTpSkill,self) &&
+                            ModEntry.Instance?.QueenReplySeat(net!,falling)!=null)
+                    {
+                        if(committed!=null)falling.aTarget=committed;
+                        beastCue=CaptureQueenReturn(falling,()=>RunNativeHostDecision(falling,()=>orig(self,a)));
+                    }
+                    else
+                    {
+                        if(committed!=null)ownerMob.aTarget=committed;
+                        if(ownerMob is dc.en.mob.boss.Dooku mover && self?.id?.ToString()=="shadowStep")
+                        {
+                            step=new(mover);
+                            var prior=steppingDooku;
+                            steppingDooku=step;
+                            try { RunNativeHostDecision(ownerMob,()=>WithScopedBossHeroProbe(ownerMob,()=>orig(self,a),includeHeroClassList:true)); }
+                            finally { steppingDooku=prior; }
+                        }
+                        else if(ownerMob is dc.en.mob.AmazonTactic bow && self?.id?.ToString()=="airShoot" &&
+                                ModEntry.Instance is {} volley)
+                            volley.ScheduleAirVolley(bow,0,()=>RunNativeHostDecision(bow,()=>
+                                WithScopedBossHeroProbe(bow,()=>orig(self,a),includeHeroClassList:true)));
+                        else if(ownerMob is dc.en.mob.boss.KingsHand banner && self?.id?.ToString()=="castMegaBomb" &&
+                                ModEntry.Instance is {} entry && net is {HasRemote:true,DrivesCombat:true,LeadsResidentMotion:false})
+                            beastCue=entry.CaptureStandards(banner,()=>RunNativeHostDecision(banner,()=>
+                                WithScopedBossHeroProbe(banner,()=>orig(self,a),includeHeroClassList:true)));
+                        else if(ownerMob is dc.en.mob.boss.KingsHand bomber && self?.id?.ToString()=="grenade" &&
+                                IsThroneGrenade(bomber,self))
+                            beastCue=CaptureThroneGrenades(bomber,()=>RunNativeHostDecision(bomber,()=>
+                                WithScopedBossHeroProbe(bomber,()=>orig(self,a),includeHeroClassList:true)));
+                        else if(ownerMob is dc.en.mob.boss.death.Death reaper && self?.id?.ToString()=="scytheThrow" &&
+                                SameOriginalSkill(self,reaper.scytheThrow) && reaper._level?.map?.id?.ToString()=="DeathArena" &&
+                                net is {HasRemote:true,DrivesCombat:true,LeadsResidentMotion:false})
+                            beastCue=WithScythe(reaper,null,()=>RunNativeHostDecision(reaper,()=>
+                                WithScopedBossHeroProbe(reaper,()=>orig(self,a),includeHeroClassList:true)));
+                        else if((ownerMob is dc.en.mob.HauntedArmor && self?.id?.ToString()=="throw" ||
+                                 ownerMob is dc.en.mob.BoneThrower && self?.id?.ToString()=="ThrowBone") &&
+                                BeastArenaAdd(ownerMob) && net is {HasRemote:true,DrivesCombat:true,LeadsResidentMotion:false})
+                            beastCue=WithAddLaunch(ownerMob,null,()=>RunNativeHostDecision(ownerMob,()=>
+                                WithScopedBossHeroProbe(ownerMob,()=>orig(self,a),includeHeroClassList:true)));
+                        else RunNativeHostDecision(ownerMob,()=>WithScopedBossHeroProbe(ownerMob,()=>orig(self,a),includeHeroClassList:true));
+                    }
                 }
                 else orig(self,a);
             }
 
             var skillId = self?.id?.ToString() ?? string.Empty;
 #if TOGETHER_QA
+            if(ownerMob!=null)TowerExecuted(ownerMob,skillId,self!=null && IsHostCommittedFinish(self));
+            if(ownerMob is dc.en.mob.Medusa snake && MedusaStage.IsSkill(skillId))
+                ModEntry.Instance?.QaMedusaCast(snake,skillId,IsHost(net) || self!=null && IsHostCommittedFinish(self));
+            if(ownerMob is dc.en.mob.boss.Behemoth bridge)QaBridgeExecuted(bridge,skillId);
+            if(ownerMob is dc.en.mob.boss.MamaTick claw)QaTickExecuted(claw,skillId);
             if(ownerMob!=null)ModEntry.Qa651NativeExecuted(ownerMob,skillId);
 #endif
 
             if (ownerMob == null || string.IsNullOrWhiteSpace(skillId))
                 return;
 
-            if (IsClient(net))
+            if (IsClient(net) && !MayPublishAttack(net,ownerMob))
             {
                 RegisterClientQueuedOldSkillMarker(ownerMob, skillId);
                 return;
             }
 
-            if (!IsHost(net))
+            if (!MayPublishAttack(net,ownerMob))
                 return;
 
-            TrySendHostMobAttack(ownerMob, OldSkillChargeCompletePacketPrefix + skillId, false, null, committed);
+            if(ownerMob is dc.en.mob.boss.DookuBeast grabbing && skillId=="grab")
+            {
+                beastCue=CaptureBeastGrabLanding(grabbing);
+                if(beastCue is not >0)return;
+#if TOGETHER_QA
+                Log.Information("[BeastPadQA] offer id={Id} at={At} data={Data}",
+                    ApiTryGetSyncId(grabbing),Environment.TickCount64,beastCue.Value);
+#endif
+            }
+            if(IsHost(net) && ownerMob is (dc.en.mob.boss.MamaTick or dc.en.mob.boss.BeholderTtcl))
+                beastCue??=CaptureEarlyChargeKey(ownerMob,self,skillId);
+            if(IsHost(net) && ownerMob is dc.en.mob.boss.Queen reflecting && skillId=="repelBullets")
+                beastCue=ModEntry.Instance?.EndQueenCounters(reflecting);
+            if(IsHost(net) && ownerMob is dc.en.mob.boss.Queen activeQueen)
+                FinishQueenObject(activeQueen,self);
+            TrySendHostMobAttack(ownerMob, OldSkillChargeCompletePacketPrefix + skillId, false, beastCue, committed, fixedGripPeer);
+            if(step!=null)
+                foreach(var send in step.FollowUps)send();
         }
 
         private void Hook_OldMobSkill_update(Hook_OldMobSkill.orig_update orig, OldMobSkill self)
         {
             var net = LobbySession.NetRef;
             var ownerMob = self?.owner as Mob;
+            if (IsClient(net) && IsDeathUltimate(ownerMob,self))
+            {
+                UpdateReplicaDeathCharge(orig,self!);
+                return;
+            }
             if (IsClient(net) && ownerMob != null && IsSyncMob(ownerMob))
             {
                 bool activeOrCharging = false;
                 try { activeOrCharging = self!.chargeF > 0.0 || self.isCharging(); } catch { }
+                if(activeOrCharging && ownerMob is dc.en.mob.Pitcher pitcher && TickHardy(pitcher,self!,orig))return;
+                if(activeOrCharging && ownerMob is dc.en.mob.boss.Queen reacting &&
+                   TickQueenDevice(reacting,self!,orig))return;
                 // Shield.hx starts movement in the charge callback, before execute.
                 // Wait for the host finish, otherwise a faster local timer can hit twice.
                 if (activeOrCharging && ownerMob is dc.en.mob.Shield && self!.id?.ToString()=="dash" &&
@@ -655,8 +751,20 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
 
                 try
                 {
-                    if(activeOrCharging && WaitForBossCharge(ownerMob,self!.id?.ToString()??""))
-                        UpdateReplicaCharge(self,orig,ClientAreaCompletion(ownerMob,self.id!.ToString()!,false));
+                    if(activeOrCharging && WaitForAuthoritativeCharge(ownerMob,self!.id?.ToString()??""))
+                    {
+                        if(ownerMob is dc.en.mob.AmazonTactic aiming && self.id?.ToString()=="shoot" &&
+                           (!HasServantReticle(aiming) || aiming.curTargetEntity is not {destroyed:false} tracked ||
+                            !SameNativeMobLevel(aiming._level,tracked._level)))
+                        {
+                            CancelServantShot(aiming,self);
+                            return;
+                        }
+                        var prior=tickingReplicaDrain;
+                        tickingReplicaDrain=self.id?.ToString()=="soulEater" ? ownerMob as dc.en.mob.boss.Dooku : null;
+                        try { UpdateReplicaCharge(self,orig,ClientAreaCompletion(ownerMob,self.id!.ToString()!,false)); }
+                        finally { tickingReplicaDrain=prior; }
+                    }
                     else orig(self!);
                 }
                 catch (Exception ex)
@@ -676,7 +784,13 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                    IsPreservablePlayerCombatTargetForMob(ownerMob,focus.Player) &&
                    SameThreatRoom(ownerMob,focus.Player))
                     ownerMob.aTarget=focus.Player;
-                RunNativeHostDecision(ownerMob,()=>WithScopedBossHeroProbe(ownerMob,()=>orig(self),includeHeroClassList:true));
+                if(charging && ownerMob is dc.en.mob.AmazonTactic archer && self.id?.ToString()=="teleport")
+                    RunNativeHostDecision(ownerMob,()=>WithScopedBossHeroProbe(ownerMob,
+                        ()=>TickArcherTravel(archer,()=>orig(self)),includeHeroClassList:true));
+                else if(charging && ownerMob is dc.en.mob.boss.Dooku dooku && self.id?.ToString()=="soulEater")
+                    RunNativeHostDecision(ownerMob,()=>WithScopedBossHeroProbe(ownerMob,
+                        ()=>UpdateRemoteDrain(dooku,()=>orig(self)),includeHeroClassList:true));
+                else RunNativeHostDecision(ownerMob,()=>WithScopedBossHeroProbe(ownerMob,()=>orig(self),includeHeroClassList:true));
                 return;
             }
             orig(self!);
@@ -713,15 +827,42 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
         {
             var net = LobbySession.NetRef;
             var ownerMob = self?.owner as Mob;
+            if(ownerMob is dc.en.mob.AmazonBrutal && self is not null and not OldMobSkill &&
+               self.id?.ToString()=="teleport" && HeldServantTravel(self))return false;
+            // @30048 and @30061 prepare the next attack inside execute.
+            // The matching ordered host windup will replay that call once.
+            if(IsClient(net) && ownerMob is dc.en.mob.boss.Beholder stage &&
+               ReplayingEyePhase(stage) && ModEntry.SameNativeProxy(stage.tentaclesAtk,self))return false;
+            if(IsClient(net) && ownerMob is dc.en.mob.boss.TimeKeeper replica && self!=null &&
+               IsHostCommittedFinish(self) && self.id?.ToString() is ("front" or "shuriken") &&
+               EarlyBossLive(replica,net))return false;
             if (ShouldBlockAutonomousClientBossSkill(net, ownerMob) ||
                 (ownerMob is dc.en.mob.boss.giant.HandBase && IsClient(net) &&
                  MissingHandPattern(ownerMob,self?.id?.ToString()??"")))
                 return false;
 
             var prepared = false;
+            int? preview=null;
             try
             {
-                if (IsHost(net) && ownerMob != null && BossSyncHelpers.IsBossEncounterCombatant(ownerMob))
+                if(IsHost(net) && ownerMob is dc.en.mob.boss.Beholder eye && self is not OldMobSkill &&
+                   self?.id?.ToString()=="dash" && EarlyArenaLive(eye,net) && ModEntry.SameNativeProxy(eye.dashAtk,self))
+                    WithScopedBossHeroProbe(eye,()=>
+                    {
+                        preview=EyePreview(eye);
+                        prepared=orig(self,data);
+                    },includeHeroClassList:true);
+                else if(ownerMob is dc.en.mob.boss.MamaTick tick && self is OldMobSkill impale && impale.id?.ToString()=="impale")
+                {
+                    if(IsHost(net))WithScopedBossHeroProbe(tick,()=>
+                        prepared=PrepareTick(tick,impale,()=>orig(impale,data)),includeHeroClassList:true);
+                    else prepared=PrepareTick(tick,impale,()=>orig(impale,data));
+                }
+                else if(ownerMob is dc.en.mob.boss.Queen speaker && self is OldMobSkill taunt &&
+                        SameOriginalSkill(speaker.tauntAtk,taunt) && net!=null &&
+                        ModEntry.Instance?.QueenReplySeat(net,speaker)!=null)
+                    prepared=PrepareQueenTaunt(speaker,()=>orig(taunt,data));
+                else if (IsHost(net) && ownerMob != null && BossSyncHelpers.IsBossEncounterCombatant(ownerMob))
                     WithScopedBossHeroProbe(ownerMob, () => prepared = orig(self, data), includeHeroClassList: true);
                 else
                     prepared = orig(self, data);
@@ -734,10 +875,13 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                 return false;
             }
 
+            if(prepared && self is OldMobSkill {chargeF:>0} active && IsHost(net) &&
+               ownerMob is dc.en.mob.boss.Queen queen && active.id?.ToString() is "disableGrenade" or "repelBullets")
+                PublishQueenThreat(queen,active,net!);
             if (!prepared || self is OldMobSkill)
                 return prepared;
 
-            if (!IsHost(net))
+            if (!MayPublishAttack(net,ownerMob))
                 return true;
 
             var skillId = self?.id?.ToString() ?? string.Empty;
@@ -746,8 +890,30 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
 
             Entity? explicitTarget = null;
             try { explicitTarget = ownerMob.aTarget; } catch { }
+            if(ownerMob is dc.en.mob.boss.TimeKeeper clock && skillId is ("front" or "shuriken") &&
+               IsHost(net) && EarlyBossLive(clock,net))
+            {
+                data=KeeperChainKey(clock,skillId,true);
+                if(executingKeeperChain is {} chain && chain.Owns(clock,skillId))
+                {
+                    chain.FollowUp=()=>TrySendHostMobAttack(clock,OldSkillPreparePacketPrefix+skillId,
+                        false,data,explicitTarget);
+                    return true;
+                }
+            }
+            if(ownerMob is dc.en.mob.boss.Collector lift && IsCollectorRoomSkill(lift,self) && IsHost(net))
+                data=new CollectorRoomCue(lift.phase,lift.drinkPhase).Encode();
+            else if(ownerMob is dc.en.mob.boss.Collector caster && IsHost(net) &&
+                    CollectorCastOf(caster,self) is {} windup)
+            {
+                data=windup.Encode();
+                if(caster.nemesisTarget!=null)explicitTarget=caster.nemesisTarget;
+            }
+            if(IsHost(net) && ownerMob is dc.en.mob.boss.Beholder parent && skillId=="tentacles" &&
+               ModEntry.SameNativeProxy(parent.tentaclesAtk,self) && EarlyArenaLive(parent,net))
+                data=HostEyeWave(parent,data);
             TrySendHostMobAttack(ownerMob, OldSkillPreparePacketPrefix + NativeCollectorSlot(ownerMob,self,skillId),
-                false, data, explicitTarget);
+                false, preview??data, explicitTarget);
             return true;
         }
 
@@ -755,7 +921,29 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
         {
             var net = LobbySession.NetRef;
             var ownerMob = self?.owner as Mob;
-            int? nativeFinishData = null;
+            if (net is {IsAlive:true} && IsDeathUltimate(ownerMob,self))
+            {
+                if(PermittedDeathExecute(ownerMob!))orig(self!,ratio);
+                return;
+            }
+            // #27415/17 read swap.data or dodge.data (a signed direction,
+            // independent of facing). Save it before #1505 resets charge.
+            int? nativeFinishData = IsHost(net) && ownerMob is dc.en.mob.Merman swimmer &&
+                self?.id?.ToString() is "swap" or "dodge" && BeastArenaAdd(swimmer) &&
+                self.data is (1 or -1) ? self.data : null;
+            // Capture the departure point. @27415 moves by three whole
+            // cells before execute returns and the next state is sampled.
+            (double X,double Y)? swapOrigin=nativeFinishData!=null && ownerMob is dc.en.mob.Merman swimmerAt &&
+                self?.id?.ToString()=="swap" ? (GetWorldX(swimmerAt),GetWorldY(swimmerAt)) : null;
+            KeeperChain? keeperChain=null;
+            bool lifting=ownerMob is dc.en.mob.boss.Collector moving && IsCollectorRoomSkill(moving,self);
+#if TOGETHER_QA
+            int priorRoom=lifting?((dc.en.mob.boss.Collector)ownerMob!).phase:0;
+#endif
+            if(IsClient(net) && ownerMob is dc.en.mob.boss.Collector waiting &&
+               HasCollectorCast(waiting,self) && !IsHostCommittedFinish(self!))return;
+            if(lifting && IsClient(net) && !IsHostCommittedFinish(self!) &&
+               HasCollectorWindup((dc.en.mob.boss.Collector)ownerMob!))return;
             if (ShouldBlockAutonomousClientBossSkill(net, ownerMob) ||
                 (ownerMob is dc.en.mob.boss.giant.HandBase && IsClient(net) &&
                  MissingHandPattern(ownerMob,self?.id?.ToString()??"")))
@@ -768,7 +956,8 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                 if(self is not OldMobSkill && self!=null && HoldPlainReplicaFinish(net,ownerMob,self) &&
                    !IsHostCommittedFinish(self))return;
 
-                if (!EnsureClientMobSkillTargetOrAbort(ownerMob, self, requireTarget: true))
+                if (!(lifting && IsHostCommittedFinish(self!)) &&
+                    !ReplayingEyeWave(ownerMob,self) && !EnsureClientMobSkillTargetOrAbort(ownerMob, self, requireTarget: true))
                     return;
 
                 try
@@ -783,12 +972,35 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             }
             else
             {
-                if(IsHost(net) && ownerMob is dc.en.mob.boss.Beholder eye && self is not OldMobSkill &&
+                if(lifting && IsHost(net) && ownerMob is dc.en.mob.boss.Collector lift)
+                {
+                    nativeFinishData=new CollectorRoomCue(lift.phase,lift.drinkPhase).Encode();
+                    orig(self!,ratio);
+                }
+                else if(IsHost(net) && ownerMob is dc.en.mob.boss.DookuBeast wall &&
+                        self is not OldMobSkill && self?.id?.ToString()=="grabWall")
+                    nativeFinishData=RecordWallRelease(wall,
+                        ()=>WithScopedBossHeroProbe(wall,()=>orig(self,ratio),includeHeroClassList:true));
+                else if(IsHost(net) && ownerMob is dc.en.mob.boss.Collector caster &&
+                        CollectorCastOf(caster,self) is {} cue)
+                    nativeFinishData=CaptureCollectorCast(caster,cue,()=>orig(self!,ratio));
+                else if(IsHost(net) && ownerMob is dc.en.mob.boss.Beholder eye && self is not OldMobSkill &&
                     self?.id?.ToString()=="dash")
                     nativeFinishData=RunPreparedHostEyeDash(eye,()=>WithScopedBossHeroProbe(ownerMob,()=>orig(self,ratio),includeHeroClassList:true));
                 else if(IsHost(net) && ownerMob is dc.en.mob.boss.Collector collector && self is not OldMobSkill &&
                         NativeCollectorSlot(ownerMob,self,self?.id?.ToString()??"")==MobSyncPlainSkillPolicy.CollectorLob)
                     nativeFinishData=CaptureCollectorThrow(collector,()=>WithScopedBossHeroProbe(ownerMob,()=>orig(self,ratio),includeHeroClassList:true));
+                else if(IsHost(net) && ownerMob is dc.en.mob.boss.TimeKeeper keeper && self is not OldMobSkill &&
+                        self?.id?.ToString() is ("dash" or "smokeBomb"))
+                    nativeFinishData=CaptureKeeperMove(keeper,OldSkillExecutePacketPrefix+self.id.ToString(),
+                        ()=>WithScopedBossHeroProbe(keeper,()=>orig(self,ratio),includeHeroClassList:true));
+                else if(IsHost(net) && ownerMob is dc.en.mob.boss.TimeKeeper comboKeeper && self is not OldMobSkill &&
+                        self?.id?.ToString() is ("front" or "shuriken") && EarlyBossLive(comboKeeper,net))
+                    nativeFinishData=CaptureKeeperChain(comboKeeper,self.id.ToString(),
+                        ()=>WithScopedBossHeroProbe(comboKeeper,()=>orig(self,ratio),includeHeroClassList:true),out keeperChain);
+                else if(IsHost(net) && ownerMob is dc.en.mob.boss.Queen petOwner && self?.id?.ToString()=="killPet" &&
+                        ModEntry.Instance?.QueenReplySeat(net!,petOwner)!=null)
+                    FinishQueenPet(petOwner,()=>orig(self,ratio));
                 else if(IsHost(net) && ownerMob != null && BossSyncHelpers.IsBossEncounterCombatant(ownerMob))
                     WithScopedBossHeroProbe(ownerMob,()=>orig(self,ratio),includeHeroClassList:true);
                 else orig(self, ratio);
@@ -799,6 +1011,14 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
 
             var skillId = self?.id?.ToString() ?? string.Empty;
 #if TOGETHER_QA
+            if(ownerMob is dc.en.mob.AmazonBrutal && skillId=="teleport")
+                TowerExecuted(ownerMob,skillId,self!=null && IsHostCommittedFinish(self));
+            if(lifting && ownerMob is dc.en.mob.boss.Collector lifted)
+                ModEntry.Instance?.QaCollectorMoved(lifted,priorRoom,IsHost(net) || IsHostCommittedFinish(self!));
+            if(ownerMob is dc.en.mob.boss.Beholder pulse && skillId=="shock")QaEyeShock(pulse);
+            if(ownerMob is dc.en.mob.boss.Collector slot && self!=null)
+                ModEntry.Instance?.QaCollectorSlot(slot,NativeCollectorSlot(slot,self,skillId),
+                    IsHost(net) || IsHostCommittedFinish(self));
             if(ownerMob!=null)ModEntry.Qa651NativeExecuted(ownerMob,skillId);
             if(ModEntry.Qa660CollectorTrace && ownerMob is dc.en.mob.boss.Collector original && skillId=="throwBomb")
                 Log.Information("[QA660-Col] gate=native-slot id={Id} slot={Slot} fromHost={FromHost}",
@@ -808,30 +1028,74 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             if (ownerMob == null || string.IsNullOrWhiteSpace(skillId))
                 return;
 
-            if (IsClient(net))
+            if (IsClient(net) && !MayPublishAttack(net,ownerMob))
             {
                 RegisterClientQueuedOldSkillMarker(ownerMob, skillId);
                 return;
             }
 
-            if (!IsHost(net))
+            if (!MayPublishAttack(net,ownerMob))
                 return;
 
-            TrySendHostMobAttack(ownerMob, OldSkillExecutePacketPrefix + NativeCollectorSlot(ownerMob,self,skillId), false, nativeFinishData);
+            if(IsHost(net) && ownerMob is dc.en.mob.boss.DookuBeast summoner && skillId=="spawnMobs")
+                nativeFinishData=ReadBeastDraw(summoner);
+            TrySendHostMobAttack(ownerMob, OldSkillExecutePacketPrefix + NativeCollectorSlot(ownerMob,self,skillId), false,
+                nativeFinishData,ownerMob is dc.en.mob.boss.Collector ranged && CollectorCastOf(ranged,self)!=null
+                    ? ranged.nemesisTarget:null,swapOrigin:swapOrigin);
+            keeperChain?.FollowUp?.Invoke();
         }
 
         private bool Hook_OldMobSkill_prepareOnOwnerTarget(Hook_OldMobSkill.orig_prepareOnOwnerTarget orig, OldMobSkill self, bool? data, int? e)
         {
             var net = LobbySession.NetRef;
             var ownerMob = self?.owner as Mob;
+            if(IsClient(net) && ownerMob is dc.en.mob.boss.Queen guarding &&
+               VisitorCounterContact(guarding,self))return false;
             if (ShouldBlockAutonomousClientBossSkill(net, ownerMob) ||
                 (ownerMob is dc.en.mob.boss.giant.HandBase && IsClient(net) &&
                  MissingHandPattern(ownerMob,self?.id?.ToString()??"")))
                 return false;
 
             Entity? prior=null, intended=null;
-            if(IsHost(net) && ownerMob!=null && self!=null && BossSyncHelpers.IsBossMob(ownerMob) &&
-                !bossOldSkillFocus.TryGetValue(self,out _) && !ShouldSuppressHostRetarget(ownerMob))
+            if(IsHost(net) && ownerMob is dc.en.mob.boss.Queen returning &&
+               SameOriginalSkill(self,returning.parryCounterAtk) && visitorCounterTarget is {} striker &&
+               IsPreservablePlayerCombatTargetForMob(returning,striker) && SameThreatRoom(returning,striker))
+            {
+                prior=returning.aTarget;
+                returning.aTarget=intended=striker;
+            }
+            else if(IsHost(net) && ownerMob is dc.en.mob.boss.Dooku dooku && self?.id?.ToString()=="soulEater" &&
+               (dooku.grabbedHero as Entity ?? ModEntry.Instance?.DrainTarget(dooku)) is {} victim)
+            {
+                prior=ownerMob.aTarget;
+                ownerMob.aTarget=intended=victim;
+            }
+            // #29902 and #29302 use nemesisTarget, not the scored focus.
+            // Pin a live, same-room native selection at prepare, including a
+            // Hero dodging the box. A late rescore made the telegraph aim
+            // at one player while the hit belonged to someone else.
+            else if(IsHost(net) && (ownerMob is dc.en.mob.boss.Queen && self?.id?.ToString()=="grabHero" ||
+                    ownerMob is dc.en.mob.boss.Dooku && self?.id?.ToString()=="grab") &&
+                ownerMob.nemesisTarget is {} selected &&
+                IsPreservablePlayerCombatTargetForMob(ownerMob,selected) && SameThreatRoom(ownerMob,selected))
+            {
+                prior=ownerMob.aTarget;
+                ownerMob.aTarget=intended=selected;
+            }
+            // #7260 has already selected the reticle. Never replace the
+            // player tracked by @27275 with a later threat-score winner.
+            else if(IsHost(net) && ownerMob is dc.en.mob.AmazonTactic {curTargetIsHero:true} archer &&
+                    self?.id?.ToString()=="shoot")
+            {
+                var reticleActor=archer.curTargetEntity;
+                if(TryGetHybridHeroProbeGhost(reticleActor,out var tracked))reticleActor=tracked;
+                if(reticleActor==null || !IsPreservablePlayerCombatTargetForMob(archer,reticleActor) ||
+                    !SameThreatRoom(archer,reticleActor))return false;
+                prior=ownerMob.aTarget;
+                ownerMob.aTarget=intended=reticleActor;
+            }
+            else if(IsHost(net) && ownerMob!=null && self!=null && BossSyncHelpers.IsBossMob(ownerMob) &&
+                !IsDeathUltimate(ownerMob,self) && !bossOldSkillFocus.TryGetValue(self,out _) && !ShouldSuppressHostRetarget(ownerMob))
             {
                 prior=ownerMob.aTarget;
                 if(TryGetScoredNativeFocus(ownerMob,prior,out var winner))ownerMob.aTarget=intended=winner;
@@ -861,7 +1125,11 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             if (!prepared)
                 return false;
 
-            if (!IsHost(net))
+            // #4959 can turn a replica towards its local hero even before
+            // the first charge update. Keep the authored warning facing.
+            if(ownerMob is dc.en.mob.boss.MamaTick && self!=null)FaceTickSwipe(self);
+
+            if (!MayPublishAttack(net,ownerMob))
                 return true;
 
             var skillId = self?.id?.ToString() ?? string.Empty;
@@ -872,6 +1140,10 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             try { explicitTarget = ownerMob.aTarget; } catch { }
             if(self!=null && BossSyncHelpers.IsBossMob(ownerMob))
             {
+                // #4959 already published the instantaneous #4962. There
+                // is no subsequent windup or outstanding target lease.
+                if(ownerMob is dc.en.mob.boss.GardenerBoss gardener && GardenerCue.Immediate(skillId) &&
+                   self.chargeMaxF<=0 && IsHost(net) && EarlyBossLive(gardener,net))return true;
                 bossOldSkillFocus.Remove(self);
                 explicitTarget=ResolveMobAttackTargetEntity(ownerMob,explicitTarget);
                 if(explicitTarget!=null && IsPreservablePlayerCombatTargetForMob(ownerMob,explicitTarget) &&
@@ -883,7 +1155,22 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                     hostBossActionFocus.Add(ownerMob,focus);
                 }
             }
-            TrySendHostMobAttack(ownerMob, OldSkillPreparePacketPrefix + skillId, false, e, explicitTarget);
+            int? fixedPeer=self!=null && TargetedGrab(ownerMob,skillId)
+                ? BeginGrab(net!,ownerMob,self,explicitTarget):null;
+            if(IsHost(net) && ownerMob is dc.en.mob.boss.MamaTick mt && skillId=="impale" &&
+               EarlyArenaLive(mt,net))
+            {
+                e=CaptureEarlyChargeKey(mt,self,skillId);
+                if((e.GetValueOrDefault()&0xff000000)==EarlyArenaCue.Rush)return true;
+            }
+            if(IsHost(net) && ownerMob is dc.en.mob.boss.Queen reacting && QueenReply.Device(skillId))
+            {
+                if(skillId is "disableGrenade" or "repelBullets")return true;
+                e=QueenDeviceCenter(reacting,skillId,true);
+            }
+            if(IsHost(net) && ownerMob is dc.en.mob.boss.Queen speaker && skillId=="taunt")
+                e=TakeQueenLine(speaker);
+            TrySendHostMobAttack(ownerMob, OldSkillPreparePacketPrefix + skillId, false, e, explicitTarget,fixedPeer);
             return true;
         }
 
@@ -895,10 +1182,12 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
 
             orig(self, a, requiresTargetInArea, data);
 
+            if(dookuChoice is {} choice && IsSameNativeEntity(self,choice.Boss) && a?.id?.ToString()=="cc2")
+                choice.HasFinisher=true;
             if (self == null || a == null)
                 return;
 
-            if (!IsHost(net))
+            if (!MayPublishAttack(net,self))
                 return;
 
             var skillId = a.id?.ToString() ?? string.Empty;
@@ -1014,7 +1303,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
 #if TOGETHER_QA
             if(ownerMob!=null)ModEntry.Qa651NativeExecuted(ownerMob,skillId);
 #endif
-            if (IsHost(net) && ownerMob != null && !string.IsNullOrWhiteSpace(skillId))
+            if (MayPublishAttack(net,ownerMob) && ownerMob != null && !string.IsNullOrWhiteSpace(skillId))
                 TrySendHostMobAttack(ownerMob, NewSkillExecutePacketPrefix + skillId, false, null);
         }
 

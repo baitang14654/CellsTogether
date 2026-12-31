@@ -186,6 +186,28 @@ namespace DeadCellsMultiplayerMod
             Logger.Information("[NetMod] Client connecting via Steam P2P to hostSteamId={HostSteamId}", hostSteamId);
         }
 
+        // Remote loss detaches LobbySession before the countdown finishes. The
+        // borrowed world still needs the save block until native Game disposal.
+        // At the title, retire only that orphan. Don't send BYE or reset a new lobby.
+        internal void ReleaseDetachedClientAtTitle()
+        {
+            if(!PersonalSaveBoundary.CanReleaseGuestAtTitle(
+                clientEntry:_netRole==NetRole.Client && _net is not {IsHost:true},
+                attached:LobbySession.CurrentRole!=NetRole.None || LobbySession.NetRef!=null,
+                liveGame:LobbySession._inActualRun || dc.pr.Game.Class.ME is {destroyed:false},
+                leaving:LobbySession._hostDisconnectCountdownActive || LobbySession._hostDisconnectSavePending,
+                scoped:nativeSlot!=null || LobbySession._forceMultiplayerSaveStore))return;
+
+            var orphan=_net;
+            orphan?.Dispose();
+            ResetNetworkState();
+            _net=null;
+            _netRole=NetRole.None;
+            RestoreNativeUserAfterGuest();
+            // Keep liveSaveSlot. Delayed saves of the old room User must still fail.
+            Logger.Information("[NetMod][SaveGuard] retired detached client at title");
+        }
+
         public void StopNetworkFromMenu()
         {
             var roleBeforeStop = _netRole;

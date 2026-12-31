@@ -92,7 +92,7 @@ public partial class MobsSynchronization
     // A confirmed host cast proves this skill is unlocked on the authoritative boss.
     // The client never drives bossLevelUp (#4448); rebuild the native skill table for the
     // required phase without firing phase transitions or mutating bossLevel permanently.
-    private static void EnsureDynamicBossSkill(Mob? mob, string? skill)
+    private static void EnsureDynamicBossSkill(Mob? mob, string? skill,int authoredPhase=0)
     {
         if (mob == null || string.IsNullOrEmpty(skill) || !IsClient(LobbySession.NetRef) ||
             mob.destroyed || mob.life <= 0 || !SameNativeMobLevel(mob._level, ModEntry.me?._level))
@@ -126,6 +126,7 @@ public partial class MobsSynchronization
         var className = boss.GetType().Name;
         int syncedPhase = 0;
         BossStateSync.TryGetLastSyncedBossPhase(boss, out syncedPhase);
+        if(boss is MamaTick && authoredPhase is 3 or 5 && TickBladeCue.Slash(skill))syncedPhase=authoredPhase;
         int needed = DynamicBossSkills.RequiredBossLevel(className, skill, syncedPhase);
         if (needed <= 0)
             return;
@@ -133,7 +134,8 @@ public partial class MobsSynchronization
         bool hasSkill = false;
         try { hasSkill = boss.hasOldSkill(skill.AsHaxeString()); } catch { }
         int lastBuilt = s_dynamicBossSkillBuiltLevel.TryGetValue(boss, out var box) ? box.Value : boss.bossLevel;
-        if (!DynamicBossSkills.NeedsRebuild(className, skill, needed, lastBuilt, hasSkill))
+        if (!(authoredPhase>0 && boss is MamaTick && lastBuilt!=needed) &&
+            !DynamicBossSkills.NeedsRebuild(className, skill, needed, lastBuilt, hasSkill))
             return;
 
         int previous = boss.bossLevel;

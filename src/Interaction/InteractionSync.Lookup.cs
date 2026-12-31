@@ -15,33 +15,58 @@ namespace DeadCellsMultiplayerMod.Interaction;
 
 public partial class InteractionSync
 {
-    private static T? FindNearestByPos<T>(Level level, double x, double y, double maxDistSq) where T : Entity
+    // A nearby object may precede the exact one, even in a different (trigger) list.
+    // Counts alone cannot detect a destroyed entity being replaced in the same frame.
+    // Retry a stale lookup once before accepting an approximate match. Normal polling
+    // and exact live matches never need a second scan of the level's entity array.
+    private static T? FindClosestInteraction<T>(Level level, double x, double y, double radius,
+        bool includeTriggers = false, bool refreshOnMiss = false, bool square = false,
+        Func<T, (double X, double Y)>? anchor = null) where T : Entity
     {
-        var candidates = GetInteractionCandidates<T>(level);
-        if (candidates == null || candidates.Count == 0)
-            return null;
-
-        T? nearest = null;
-        double nearestSq = maxDistSq;
-        for (var i = 0; i < candidates.Count; i++)
+        if (!IsFinitePosition(x, y)) return null;
+        for (int pass = 0; ; pass++)
         {
-            var e = candidates[i];
-            if (e==null || e.destroyed || e._level!=level) continue;
-            try
+            bool stale = false;
+            T? nearest = null;
+            double best = square ? double.PositiveInfinity : radius * radius;
+            Consider(GetInteractionCandidates<T>(level));
+            if (includeTriggers && best != 0) Consider(GetInteractionTriggerCandidates<T>(level));
+            if (pass != 0 || best == 0 || (!stale && !(refreshOnMiss && nearest == null)))
+                return nearest;
+            RebuildInteractionCache(level);
+
+            void Consider(IReadOnlyList<T>? list)
             {
-                var (ex,ey)=GetEntityPixelPos(e);
-                var dx=ex-x;
-                var dy=ey-y;
-                var dSq = dx * dx + dy * dy;
-                if (dSq < nearestSq)
+                if (list == null) return;
+                for (int i = 0; i < list.Count; i++)
                 {
-                    nearestSq = dSq;
-                    nearest = e;
+                    var item = list[i];
+                    try
+                    {
+                        if (item == null || item.destroyed || item._level != level)
+                        {
+                            stale = true;
+                            continue;
+                        }
+                        var (px, py) = anchor == null ? GetEntityPixelPos(item) : anchor(item);
+                        double dx = px - x, dy = py - y;
+                        if (square && (System.Math.Abs(dx) >= radius || System.Math.Abs(dy) >= radius)) continue;
+                        double distance = dx * dx + dy * dy;
+                        if (distance < best)
+                        {
+                            best = distance;
+                            nearest = item;
+                            if (best == 0) return;
+                        }
+                    }
+                    catch
+                    {
+                        // A proxy may disappear while reading it. Other candidates remain valid.
+                        stale = true;
+                    }
                 }
             }
-            catch { }
         }
-        return nearest;
     }
 
     private static object? TryGetLevelTriggers(Level level)
@@ -75,38 +100,6 @@ public partial class InteractionSync
         if (triggers is ArrayDyn ad)
             return ad.getDyn(i) as T;
         return null;
-    }
-
-    private static T? FindNearestTriggerByPos<T>(Level level, double x, double y, double maxDistSq) where T : Entity
-    {
-        try
-        {
-            var triggers = GetInteractionTriggerCandidates<T>(level);
-            if (triggers == null || triggers.Count == 0)
-                return null;
-
-            T? nearest = null;
-            var nearestSq = maxDistSq;
-            for (var i = 0; i < triggers.Count; i++)
-            {
-                var t = triggers[i];
-                if (t==null || t.destroyed || t._level!=level) continue;
-                var (tx,ty)=GetEntityPixelPos(t);
-                var dx=tx-x;
-                var dy=ty-y;
-                var dSq = dx * dx + dy * dy;
-                if (dSq < nearestSq)
-                {
-                    nearestSq = dSq;
-                    nearest = t;
-                }
-            }
-            return nearest;
-        }
-        catch
-        {
-            return null;
-        }
     }
 
     private static LevelInteractionCache GetInteractionCache(Level level)

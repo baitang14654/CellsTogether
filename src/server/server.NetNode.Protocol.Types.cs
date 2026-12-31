@@ -21,6 +21,7 @@ public sealed partial class NetNode
         public readonly string? Username;
         public readonly string? HeadAnim;
         public readonly bool HasHeadAnim;
+        internal long PositionReceivedMs { get; init; }
 
         public RemoteSnapshot(
             int id,
@@ -161,6 +162,20 @@ public sealed partial class NetNode
             Dx = dx;
             Dy = dy;
         }
+
+        // Both records belong to the same entity and floor. Missing fields are
+        // deltas. An explicit "~" clears effects and must survive coalescing.
+        internal MobStateSnapshot WithDelta(MobStateSnapshot next)
+        {
+            if (Time > next.Time && (next.Time > 0 || next.Life > 0)) return this;
+            if (!string.IsNullOrWhiteSpace(Type) && !string.IsNullOrWhiteSpace(next.Type) &&
+                next.Type != Type) return next;
+            return new(Index, next.X, next.Y, next.Dir, next.Life, next.MaxLife,
+                string.IsNullOrEmpty(next.AnimPayload) ? AnimPayload : next.AnimPayload,
+                string.IsNullOrWhiteSpace(next.Type) ? Type : next.Type,
+                string.IsNullOrEmpty(next.StatePayload) ? StatePayload : next.StatePayload,
+                Generation, next.Time, next.Dx, next.Dy);
+        }
     }
 
     public readonly struct MobMoveSnapshot
@@ -175,7 +190,9 @@ public sealed partial class NetNode
         public readonly double Dx;
         public readonly double Dy;
 
-        public MobMoveSnapshot(int index, double x, double y, int dir, string animPayload, int generation = 0, double time = 0.0, double dx = 0.0, double dy = 0.0)
+        public readonly int ResidentFocus;
+
+        public MobMoveSnapshot(int index, double x, double y, int dir, string animPayload, int generation = 0, double time = 0.0, double dx = 0.0, double dy = 0.0, int residentFocus = 0)
         {
             Index = index;
             Generation = generation;
@@ -186,6 +203,15 @@ public sealed partial class NetNode
             Time = time;
             Dx = dx;
             Dy = dy;
+            ResidentFocus = residentFocus is >=2 and <=4 ? residentFocus : 0;
+        }
+
+        internal static MobMoveSnapshot Merge(MobMoveSnapshot previous, MobMoveSnapshot next)
+        {
+            if (previous.Time > next.Time) return previous;
+            if (string.IsNullOrEmpty(previous.AnimPayload) || !string.IsNullOrEmpty(next.AnimPayload)) return next;
+            return new(next.Index, next.X, next.Y, next.Dir, previous.AnimPayload, next.Generation,
+                next.Time, next.Dx, next.Dy, next.ResidentFocus);
         }
     }
 
@@ -203,8 +229,9 @@ public sealed partial class NetNode
         public readonly double HostFrame;
 
         public readonly int ResolvedDamage;
+        internal readonly string? QueenTag;
 
-        public MobHit(int userId, int mobIndex, int hp, double x, double y, string type = "", int generation = 0, double damageHint = 0.0,int hitSerial=0,double hostFrame=0,int resolvedDamage=-1)
+        public MobHit(int userId, int mobIndex, int hp, double x, double y, string type = "", int generation = 0, double damageHint = 0.0,int hitSerial=0,double hostFrame=0,int resolvedDamage=-1,string? queenTag=null)
         {
             UserId = userId;
             MobIndex = mobIndex;
@@ -216,6 +243,7 @@ public sealed partial class NetNode
             DamageHint = double.IsFinite(damageHint) && damageHint > 0.0 ? damageHint : 0.0;
             HitSerial=hitSerial;
             ResolvedDamage=resolvedDamage;
+            QueenTag=queenTag;
             HostFrame=double.IsFinite(hostFrame)&&hostFrame>0?hostFrame:0;
         }
     }
@@ -352,7 +380,9 @@ public sealed partial class NetNode
         public readonly bool IsOnScreen;
         public readonly string LevelId;
 
-        public ExitReadyState(int userId, int doorCx, int doorCy, bool pressed, bool insideCircle, bool isOutOfGame, bool isOnScreen, string? levelId = null)
+        internal readonly DoorConsent Consent;
+
+        internal ExitReadyState(int userId,int doorCx,int doorCy,bool pressed,bool insideCircle,bool isOutOfGame,bool isOnScreen,string levelId,DoorConsent consent)
         {
             UserId = userId;
             DoorCx = doorCx;
@@ -361,7 +391,8 @@ public sealed partial class NetNode
             InsideCircle = insideCircle;
             IsOutOfGame = isOutOfGame;
             IsOnScreen = isOnScreen;
-            LevelId = levelId ?? string.Empty;
+            LevelId = levelId;
+            Consent = consent;
         }
     }
 
@@ -419,8 +450,9 @@ public sealed partial class NetNode
         internal readonly int? ExistingDestinationSeed;
         internal readonly ulong ExistingDestinationLayout;
 
+        internal readonly DoorReceipt Receipt;
         internal ExitTransitionCommit(long sequence,int doorCx,int doorCy,string? fromLevelId,string? destinationLevelId,
-            NativeWorldWitness source,long afterRecipe,int? existingDestinationSeed,ulong existingDestinationLayout)
+            NativeWorldWitness source,long afterRecipe,int? existingDestinationSeed,ulong existingDestinationLayout,DoorReceipt receipt)
         {
             Sequence=sequence;DoorCx=doorCx;DoorCy=doorCy;
             FromLevelId=fromLevelId??string.Empty;
@@ -428,6 +460,7 @@ public sealed partial class NetNode
             Source=source; AfterRecipe=afterRecipe;
             ExistingDestinationSeed=existingDestinationSeed;
             ExistingDestinationLayout=existingDestinationLayout;
+            Receipt = receipt;
         }
     }
 

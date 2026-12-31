@@ -37,6 +37,7 @@ internal static class RunLaunchCoordinator
     private static int _hostExecutedSequence;
     private static int _remoteExecutedSequence;
     private static int _consumedRemoteSequence;
+    private static (Guid Session, long ThroughRun) _cancelledRemote;
 
     private static Guid _ackSessionId;
     private static long _ackRunId;
@@ -49,6 +50,7 @@ internal static class RunLaunchCoordinator
     private static long _queuedRunId;
     private static int _queuedSequence;
     private static bool _queuedAccepted;
+    private static readonly RushDoorBarrier rushQueued=new();
     private static string _queuedError = string.Empty;
     private static int _localQueuedSequence;
 
@@ -191,13 +193,6 @@ internal static class RunLaunchCoordinator
                 return _hostDescriptor;
             }
 
-            EnsureLobbyLocked("host_create_launch");
-            if (!CommitLaunchStateLocked("host_launch_commit"))
-            {
-                throw new InvalidOperationException(
-                    $"Cannot commit a host launch while session phase is {_state.Phase}.");
-            }
-
             if (_hostSessionId == Guid.Empty)
                 _hostSessionId = Guid.NewGuid();
 
@@ -211,7 +206,7 @@ internal static class RunLaunchCoordinator
 
             var descriptor = new RunLaunchDescriptor(
                 _hostSessionId,
-                ++_nextRunId,
+                checked(_nextRunId + 1),
                 sequence,
                 BuildInfo.NetworkProtocolVersion,
                 seed,
@@ -234,6 +229,14 @@ internal static class RunLaunchCoordinator
             if (!descriptor.TryValidate(out var validationError))
                 throw new InvalidOperationException("Invalid host run descriptor: " + validationError);
 
+            EnsureLobbyLocked("host_create_launch");
+            if (!CommitLaunchStateLocked("host_launch_commit"))
+            {
+                throw new InvalidOperationException(
+                    $"Cannot commit a host launch while session phase is {_state.Phase}.");
+            }
+
+            _nextRunId = descriptor.RunId;
             _hostDescriptor = descriptor;
             _hostExecutedSequence = 0;
             _localReadySequence = 0;
@@ -260,12 +263,19 @@ internal static class RunLaunchCoordinator
     internal static bool TryAcceptRemoteDescriptor(
         RunLaunchDescriptor descriptor,
         out RunLaunchAck ack,
-        out bool isNewCommit)
+        out bool isNewCommit,
+        NetNode? client = null)
     {
         lock (Sync)
         {
             isNewCommit = false;
             var error = ValidateRemoteDescriptorLocked(descriptor);
+            // ReceiveContent freezes the room's DLC mask. In particular a
+            // stale beacon, rejected update or cancellation must not freeze
+            // anything. Keep the identity check and the freeze under Sync.
+            if (error.Length == 0 && client != null &&
+                (descriptor.DlcFlags > RoomDlc.All || !client.ReceiveContent((int)descriptor.DlcFlags)))
+                error = "room content does not match this run";
             if (!string.IsNullOrEmpty(error))
             {
                 ack = new RunLaunchAck(
@@ -279,18 +289,6 @@ internal static class RunLaunchCoordinator
 
             if (_remoteDescriptor != null && _remoteDescriptor.HasSameIdentity(descriptor))
             {
-                var updateError = ValidateDescriptorUpdateLocked(_remoteDescriptor, descriptor);
-                if (!string.IsNullOrEmpty(updateError))
-                {
-                    ack = new RunLaunchAck(
-                        descriptor.SessionId,
-                        descriptor.RunId,
-                        descriptor.Sequence,
-                        false,
-                        updateError);
-                    return false;
-                }
-
                 var wasEnriched = !_remoteDescriptor.InitialLevelSeed.HasValue &&
                                   descriptor.InitialLevelSeed.HasValue;
                 _remoteDescriptor = descriptor;
@@ -314,18 +312,6 @@ internal static class RunLaunchCoordinator
                 return true;
             }
 
-            if (_remoteDescriptor != null && descriptor.Sequence < _remoteDescriptor.Sequence)
-            {
-                var staleError = $"stale run sequence {descriptor.Sequence}; current is {_remoteDescriptor.Sequence}";
-                ack = new RunLaunchAck(
-                    descriptor.SessionId,
-                    descriptor.RunId,
-                    descriptor.Sequence,
-                    false,
-                    staleError);
-                return false;
-            }
-
             EnsureLobbyLocked("client_receive_launch");
             if (!CommitLaunchStateLocked("client_launch_commit"))
             {
@@ -340,6 +326,7 @@ internal static class RunLaunchCoordinator
             }
 
             _remoteDescriptor = descriptor;
+            _localQueuedSequence = 0;
             _remoteExecutedSequence = 0;
             _localReadySequence = 0;
             _remoteReadySequence = 0;
@@ -451,7 +438,7 @@ internal static class RunLaunchCoordinator
     }
 
     /// <summary>Host side: record a client RUNQUEUED confirmation (or failure) for the current commit.</summary>
-    internal static void ReceiveClientQueued(RunLaunchQueued queued)
+    internal static void ReceiveClientQueued(RunLaunchQueued queued,int sender,long lease)
     {
         lock (Sync)
         {
@@ -469,6 +456,7 @@ internal static class RunLaunchCoordinator
                 return;
             }
 
+            if(_hostDescriptor.BossRush)rushQueued.Observe(queued.Sequence,sender,lease,queued.Queued);
             _queuedSessionId = queued.SessionId;
             _queuedRunId = queued.RunId;
             _queuedSequence = queued.Sequence;
@@ -497,6 +485,13 @@ internal static class RunLaunchCoordinator
     }
 
     /// <summary>Non-blocking host check used by the in-world door coordinator (polled per frame).</summary>
+    internal static bool AllRushPeersQueued(int sequence,DoorReceipt receipt,NetNode net)
+    {
+        lock(Sync)
+            return _role==NetRole.Host && _hostDescriptor is {BossRush:true} d &&
+                d.Sequence==sequence && rushQueued.All(sequence,receipt,net.CombatPlayerLease);
+    }
+
     internal static bool HasClientQueued(int sequence)
     {
         lock (Sync)
@@ -858,6 +853,8 @@ internal static class RunLaunchCoordinator
             _hostDescriptor = null;
             _hostExecutedSequence = 0;
             ClearAckLocked();
+            ClearQueuedLocked();
+            _localReadySequence = _remoteReadySequence = 0;
             ReturnToLobbyLocked("host_launch_cancelled");
             Monitor.PulseAll(Sync);
             return cancel;
@@ -877,8 +874,13 @@ internal static class RunLaunchCoordinator
                 return false;
             }
 
+            // A beacon resend may have taken a copy before RUNCANCEL.
+            // RunId is issued monotonically within the host session. A fresh
+            // precommit may reuse its menu sequence, never its old RunId.
+            _cancelledRemote = (cancel.SessionId, cancel.RunId);
             _remoteDescriptor = null;
-            _remoteExecutedSequence = 0;
+            _localQueuedSequence = _remoteExecutedSequence = 0;
+            _localReadySequence = _remoteReadySequence = 0;
             _consumedRemoteSequence = Math.Min(_consumedRemoteSequence, cancel.Sequence - 1);
             ReturnToLobbyLocked("remote_launch_cancelled");
             Monitor.PulseAll(Sync);
@@ -900,17 +902,24 @@ internal static class RunLaunchCoordinator
         {
             return $"launch protocol {descriptor.ProtocolVersion} does not match {BuildInfo.NetworkProtocolVersion}";
         }
+        if (descriptor.SessionId == _cancelledRemote.Session && descriptor.RunId <= _cancelledRemote.ThroughRun)
+            return "launch predates or repeats a cancelled run";
         if (_remoteDescriptor != null &&
             descriptor.Sequence == _remoteDescriptor.Sequence &&
             !_remoteDescriptor.HasSameIdentity(descriptor))
         {
             return "run sequence was reused with a different identity";
         }
+        if (_remoteDescriptor != null && descriptor.Sequence < _remoteDescriptor.Sequence)
+            return $"stale run sequence {descriptor.Sequence}; current is {_remoteDescriptor.Sequence}";
+        if (_remoteDescriptor != null && _remoteDescriptor.HasSameIdentity(descriptor))
+            return ValidateDescriptorUpdate(_remoteDescriptor, descriptor);
 
         return string.Empty;
     }
 
-    private static string ValidateDescriptorUpdateLocked(
+    // Pure validation shared by the publisher cache and the receiver.
+    internal static string ValidateDescriptorUpdate(
         RunLaunchDescriptor current,
         RunLaunchDescriptor incoming)
     {
@@ -964,6 +973,7 @@ internal static class RunLaunchCoordinator
         _hostExecutedSequence = 0;
         _remoteExecutedSequence = 0;
         _consumedRemoteSequence = 0;
+        _cancelledRemote = default;
         _localReadySequence = 0;
         _remoteReadySequence = 0;
         _localQueuedSequence = 0;
@@ -1074,6 +1084,7 @@ internal static class RunLaunchCoordinator
         _queuedSessionId = Guid.Empty;
         _queuedRunId = 0;
         _queuedSequence = 0;
+        rushQueued.Clear();
         _queuedAccepted = false;
         _queuedError = string.Empty;
     }

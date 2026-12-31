@@ -29,6 +29,26 @@ internal readonly record struct WorldRecoveryTicket(long Epoch,string Room,Nativ
     internal string Wire()=>FormattableString.Invariant(
         $"wbegin|{Epoch}|{Room}|{Target.Run}|{Target.Map}|{Target.Seed}|{Target.Branch}|{Target.Generation}|{Target.Layout:x16}|{Peers}|{Repairs}|{MapOfRecipe}|{RecipeSerial}|{SnapshotDigest}|{SnapshotRows}|{(Manual?1:0)}");
 
+    internal string Acknowledge(bool applied)=>FormattableString.Invariant(
+        $"wback|{Epoch}|{Room}|{(applied?2:1)}|{(applied?SnapshotDigest:"-")}");
+
+    internal bool ReadEnd(string[] p,int sender,out int ready,out bool current)
+    {
+        ready=0;current=false;
+        if(sender!=1 || p.Length!=6 || p[0]!="wend" || p[5] is not ("0" or "1") ||
+           !long.TryParse(p[1],NumberStyles.None,CultureInfo.InvariantCulture,out var serial) || serial!=Epoch ||
+           p[2]!=Room || !int.TryParse(p[3],NumberStyles.None,CultureInfo.InvariantCulture,out var accepted) ||
+           !int.TryParse(p[4],NumberStyles.None,CultureInfo.InvariantCulture,out var failed) ||
+           (accepted&~Peers)!=0 || (failed&~Repairs)!=0 || (accepted&failed)!=0 ||
+           p[5]=="0" && (accepted&Repairs)!=0)return false;
+        ready=accepted;
+        current=p[5]=="1";
+        return true;
+    }
+
+    internal string End(int ready,int unrepaired,bool current)=>FormattableString.Invariant(
+        $"wend|{Epoch}|{Room}|{ready}|{unrepaired}|{(current?1:0)}");
+
     internal static bool TryRead(string[] a,out WorldRecoveryTicket ticket)
     {
         ticket=default;
@@ -51,6 +71,14 @@ internal sealed class WorldRecoveryGate(WorldRecoveryTicket ticket,long started)
     internal int Paused {get;private set;}
     internal int Verified {get;private set;}
 
+    internal bool Accept(string[] p,int sender,ReadOnlySpan<long> offeredTo,long currentLease) =>
+        p.Length==5 && p[0]=="wback" && sender is >=2 and <=4 && sender<offeredTo.Length &&
+        currentLease>0 && offeredTo[sender]==currentLease &&
+        long.TryParse(p[1],NumberStyles.None,CultureInfo.InvariantCulture,out var serial) &&
+        serial==Ticket.Epoch && p[2]==Ticket.Room &&
+        int.TryParse(p[3],NumberStyles.None,CultureInfo.InvariantCulture,out int phase) &&
+        Observe(sender,phase,p[4]);
+
     internal bool Observe(int id,int phase,string proof)
     {
         int bit=WorldRecoveryTicket.Bit(id);
@@ -71,6 +99,36 @@ internal sealed class WorldRecoveryGate(WorldRecoveryTicket ticket,long started)
     internal bool CanFinish(long now,int connected)=> ((Ticket.Peers&connected)&~Ready(connected))==0 || now-Started>=DeadlineMs;
     internal int Unrepaired(int connected)=>(Ticket.Repairs&connected)&~Verified;
     internal int MissingPause(int connected)=>(Ticket.Peers&connected)&~Paused;
+}
+
+// This request is scoped to the host's current branch. A seed or
+// layout mismatch within the branch can itself justify a repair.
+internal readonly record struct ManualRecoveryRequest(long Serial,string Room,int Run,string Map,int Branch)
+{
+    internal static string Wire(long serial,string room,NativeWorldWitness here) =>
+        FormattableString.Invariant($"wman|{serial}|{room}|{here.Run}|{here.Map}|{here.Branch}");
+    internal string Refuse()=>FormattableString.Invariant($"wmanNo|{Serial}|{Room}");
+    internal bool Matches(NativeWorldWitness here)=>here.IsValid && here.Run==Run && here.Map==Map && here.Branch==Branch;
+
+    internal static bool Refused(string[] p,int sender,string room,long pending,long until,long now)=>
+        sender==1 && p.Length==3 && p[0]=="wmanNo" && p[2]==room && until>now && pending>0 &&
+        long.TryParse(p[1],NumberStyles.None,CultureInfo.InvariantCulture,out var serial) && serial==pending;
+
+    internal static bool TryAccept(string[] p,int sender,string room,long lease,long now,
+        Dictionary<int,(long Lease,long Serial,long Next)> rates,out ManualRecoveryRequest request)
+    {
+        request=default;
+        if(sender is <2 or >4 || lease<=0 || p.Length!=6 || p[0]!="wman" || p[2]!=room ||
+           !long.TryParse(p[1],NumberStyles.None,CultureInfo.InvariantCulture,out var serial) || serial<=0 ||
+           !int.TryParse(p[3],NumberStyles.None,CultureInfo.InvariantCulture,out int run) || run<=0 ||
+           !NativeWorldRecipe.Name(p[4],64) ||
+           !int.TryParse(p[5],NumberStyles.None,CultureInfo.InvariantCulture,out int branch) ||
+           rates.TryGetValue(sender,out var old) && old.Lease==lease &&
+           (serial<=old.Serial || now<old.Next))return false;
+        rates[sender]=(lease,serial,now+10000);
+        request=new(serial,room,run,p[4],branch);
+        return true;
+    }
 }
 
 internal sealed class WorldMismatchWindow

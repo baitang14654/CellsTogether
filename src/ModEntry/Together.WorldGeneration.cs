@@ -31,6 +31,7 @@ public partial class ModEntry
         internal string[]? Unlocked,Revealed;
         internal NativeWorldRoute? Route;
         internal NativeWorldWitness? ArchivedGuest;
+        internal bool LocalGeneration;
     }
     [ThreadStatic] private static WorldBuild? s_nativeWorldBuild;
     private (NetNode Net,string Map,long After,long Until)? worldDoorReservation;
@@ -225,6 +226,13 @@ public partial class ModEntry
             int v=ReadNativeLore("npc",id?.ToString(),()=>orig(story,id)??int.MinValue);
             return v==int.MinValue?null:v;
         };
+        // #5099 filters every proposed boss by its native biome visit
+        // count, even for a custom route. The in-memory guest User has no
+        // history after #5644. Project the host's answers only during this
+        // level build, never award visits or bypass native content checks.
+        dc.Hook_UserStats.getReachedBiomeCount += (orig,stats,id)=>
+            s_nativeWorldBuild is null ? orig(stats,id) :
+                ReadNativeLore("biome",id?.ToString(),()=>orig(stats,id));
         dc.Hook_UserStats.hasSeenMob += (orig,stats,id)=>
         {
             var build=s_nativeWorldBuild;
@@ -287,6 +295,7 @@ public partial class ModEntry
         int run=gameData.gameSeed;
         if(n.IsHost)
         {
+            n.CommitContent();
             var pre=CaptureWorldInputs(user);
             return new WorldBuild(n,room,map,run,n.NextNativeWorldRecipeSerial(),GameDataSync.GetBossRuneInt(user),
                 gameData.isCustom,pre.Permanent,pre.Lore,pre.Story,new(StringComparer.Ordinal),null)
@@ -297,6 +306,16 @@ public partial class ModEntry
         {
             DenyNativeWorld(n,"room User was not isolated before native generation",true);
             return null;
+        }
+
+        // The next native level must start with empty combat queues. Waiting
+        // until the first witness tick makes its initial registry use the
+        // previous area's authority and transiently rebind every replica.
+        if(n.LocalSeat is {} prior && (prior.World.Map!=map || prior.World.Run!=run))
+        {
+            n.LocalSeat=null;
+            seatMenus=0;
+            lastSeatAt=0;
         }
 
         long after=worldDoorReservation is {} pending && pending.Net==n &&
@@ -314,6 +333,20 @@ public partial class ModEntry
             n.RequestLevelGraph(map);
         }
         var recipe=n.GetNativeWorldRecipe(room,requestedRun,map,after);
+        // A confirmed cinematic needs the local terminal scenery and the
+        // progression already granted by the script, never a pre-fight recipe.
+        if (NeedsEndingLevel(n,g,map) ||
+            ConsumeFreeExit(n,run,map) && (recipe==null || !GameDataSync.HasNativeRecipeGraphs(recipe)))
+        {
+            // The host has not played this route. Keep the native generator's own
+            // seed/graph pair intact, including any linked rooms generated inside it.
+            // A graph from some other load is never substituted mid-generation.
+            var state=CaptureWorldInputs(user);
+            Logger.Information("[Relay] Generating {Map} locally for this party run {Run}",map,run);
+            return new WorldBuild(n,room,map,run,0,GameDataSync.GetBossRuneInt(user),
+                gameData.isCustom,state.Permanent,state.Lore,state.Story,new(StringComparer.Ordinal),null)
+                {LocalGeneration=true};
+        }
         if(recipe==null && after==0 && IsJoinPassage(n) && savedMaps!=null &&
            Environment.TickCount64<mapsUntil && savedMapWitness is {IsValid:true,Branch:0} archived &&
            archived.Map==map && archived.Run==run && worldRecoveryTarget.SameGrid(archived))
@@ -346,7 +379,7 @@ public partial class ModEntry
             return null;
         }
         int localContent=LobbySession.NativeWorldContentMask();
-        if(recipe.Content!=0 && localContent!=0 && recipe.Content!=localContent)
+        if(recipe.Content!=localContent)
         {
             DenyNativeWorld(n,$"installed content differs before {map}: local mask={localContent}, host={recipe.Content}",true);
             return null;
@@ -487,6 +520,12 @@ public partial class ModEntry
             Logger.Information("[WorldSeed] Published native world {World} serial={Serial} graph={Graph}",observed.Summary(),build.Serial,graph);
             return;
         }
+        if(build.LocalGeneration)
+        {
+            localWorldRecipe=null;
+            Logger.Information("[Relay] Entered native world {Grid}",observed.Summary());
+            return;
+        }
         if(build.ArchivedGuest is {} archive)
         {
             if(!archive.SameGrid(observed))
@@ -513,6 +552,11 @@ public partial class ModEntry
         worldSyncHold=(n,reason,Environment.TickCount64+18000);
         Logger.Warning("[WorldSeed] Withheld world sync: {Reason}",reason);
         if(abort)LobbySession.AbortClientWorldSync(reason);
+#if TOGETHER_QA
+        // The lobby abort is final for this scenario. Avoid burning the full
+        // arena timeout waiting for an actor that cannot join this process.
+        if(abort && qaRushActor!=null)QaFail("Boss Rush world rejected: "+reason);
+#endif
     }
 
     internal static bool MayMergeNativeWorld(NetNode? n)=>
