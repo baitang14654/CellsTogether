@@ -1,6 +1,24 @@
-# 共生 · Cells Together ｜《死亡细胞》2–4 人联机
+# 共生 · Cells Together ｜ Dead Cells Online Co-op
 
-<img align="right" width="28%" src="src/docs/cover.jpg" alt="共生，四位同行的囚犯">
+**简体中文** · [**English guide**](README.en.md) · [下载完整版 / Download](https://github.com/baitang14654/CellsTogether/releases/download/v1.0.36/CellsTogether-1.0.36-Full.zip) · [Steam 创意工坊 / Workshop](https://steamcommunity.com/sharedfiles/filedetails/?id=3860823531) · [1.0.36 更新说明](https://github.com/baitang14654/CellsTogether/releases/tag/v1.0.36)
+
+<img align="right" width="32%" src="src/docs/cover.jpg" alt="共生联机合作，近战与弓手从两侧同时攻击巨人的拳头">
+
+**「这一次，你不必一个人。」**
+
+一个人打不过的首领，那就叫上朋友。<br>
+一个人探索不完的地图，那就分头行动。<br>
+一个人倒在地上，还有队友愿意冒险把你救起来。
+
+**共生是《死亡细胞》的 2–4 人联机合作模组。** 用 Steam 好友邀请、房间码或局域网开一局。每个人都有自己的角色、装备和流派。你们可以从牢房一路并肩杀到黑色大桥，也可以分头探图，听见一句「救命」再赶回来。
+
+**Play Dead Cells with friends.** Split up, jump into a boss fight halfway through and spend your own HP to revive a teammate. [English setup guide →](README.en.md#start-your-first-run)
+
+[**和朋友开第一局**](#和朋友开第一局) · [**B 站 · 关注喵白糖呀**](https://space.bilibili.com/302241789) · [**爱发电 · 支持共生开发**](https://afdian.com/a/baitangya)
+
+<br clear="right">
+
+## 你的队友，就是新的战斗机制
 
 **「我还剩 51 点血，够救你一次。」**
 
@@ -8,15 +26,7 @@
 
 现在你只剩 **1 点血**。看守者转头扑向你，刚被救起来的弓手补上了最后一箭。
 
-**约上朋友一起打怪、打 Boss。** 共生支持 2–4 人通过 Steam 好友或局域网联机。你们可以集火同一个敌人，也能分头杀出一条路，等队友喊救命再赶到战场。
-
-[**下载完整版**](https://github.com/baitang14654/CellsTogether/releases/download/v1.0.36/CellsTogether-1.0.36-Full.zip)　[Steam 创意工坊](https://steamcommunity.com/sharedfiles/filedetails/?id=3860823531)　[1.0.36 更新说明](https://github.com/baitang14654/CellsTogether/releases/tag/v1.0.36)
-
-[**B 站 · 关注喵白糖呀**](https://space.bilibili.com/302241789)　[**爱发电 · 支持共生开发**](https://afdian.com/a/baitangya)
-
-<br clear="right">
-
-## 一起打怪，最后一刀算谁的？
+### 一起打怪，最后一刀算谁的？
 
 你贴身砍了精英怪一刀，朋友的箭紧跟着命中。两个人打的是 **同一只怪、同一条血**。
 
@@ -24,7 +34,7 @@
 
 想比比谁清得快？选「自由分队」，四个人可以分成两队，各清一张图。普通怪按所在区域的人数算血量，两人一组时是 **1.25 倍**，四人会合后是 **1.75 倍**。友伤默认关闭，放心往队友身边的怪堆里扔手雷。
 
-## 一起打 Boss，谁躲招，谁救人？
+### 一起打 Boss，谁躲招，谁救人？
 
 **「它盯上我了，你去拉人！」** 看一眼屏幕上方，就知道 Boss 正盯着谁。站在远处不停射箭也可能被盯上。距离、最近打出的伤害和 Boss 已经追了多久，都会影响它接下来选谁。已经瞄准的招式仍朝原目标打，别急着回头。
 
@@ -36,7 +46,7 @@
 
 > 场内的人全倒了，场外还活着的队友也有机会赶来救场。转阶段或没有安全落点时，增援需要稍等。复杂剧情和特殊 Boss 建议先集合。
 
-## 一口药、一张卷轴，也能打出配合
+### 一口药、一张卷轴，也能打出配合
 
 | 队里有人喊 | 你能怎么帮 |
 | --- | --- |
@@ -63,11 +73,13 @@
 
 </details>
 
-## 两种路线
+## 两种路线，按你们的节奏来
+
+你想先去有罪者的大道，朋友却还在牢房里找隐藏房间。是等他一起走，还是约好在黑色大桥见？建房时就能选。
 
 | 路线 | 怎么走 | 适合谁 |
 | --- | --- | --- |
-| **共同出发** | 存活队员在同一出口各自确认，出现提示时可按 **F5** 同行 | 第一次开黑，想一起看剧情、挑战复杂 Boss |
+| **共同出发** | 存活队员在同一出口各自确认，出现提示时可按 **F5** 同行。跳过共同剧情需要全员同意 | 第一次开黑，想一起看剧情、挑战复杂 Boss |
 | **自由分队** | 普通出口可以各走各的。按 **Esc** 查看队友在哪张图，条件允许时可传送会合 | 一半人想冲关，另一半人想把每面墙都敲一遍 |
 
 <details>
@@ -89,7 +101,7 @@
 
 </details>
 
-## 来聊聊你们打得最险的一局
+## 一起翻车，一起救场，然后再来一局
 
 你们队里，谁最常喊「救我」，谁又总是第一个冲回来？欢迎来 [B 站找喵白糖呀](https://space.bilibili.com/302241789) 聊聊。喜欢这份联机模组，也可以在 [爱发电支持白糖呀](https://afdian.com/a/baitangya)，帮我继续打磨共生的多人战斗。
 
