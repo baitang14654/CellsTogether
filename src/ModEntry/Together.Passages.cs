@@ -28,12 +28,12 @@ public partial class ModEntry
         internal readonly NetNode.ExitTransitionCommit Commit=commit;
         internal readonly long Start=start;
         internal readonly long[] Leases=leases;
-        internal readonly long[] StillReady=new long[5];
-        internal readonly long[] LastOrder=new long[5];
-        internal readonly long[] LastResend=new long[5];
+        internal readonly long[] StillReady=new long[PartyLimits.Slots];
+        internal readonly long[] LastOrder=new long[PartyLimits.Slots];
+        internal readonly long[] LastResend=new long[PartyLimits.Slots];
         internal string From=>Commit.FromLevelId;
         internal string To=>Commit.DestinationLevelId;
-        internal bool Includes(NetNode n,int id) => n==Net && id is >=2 and <=4 && Leases[id]!=0 &&
+        internal bool Includes(NetNode n,int id) => n==Net && id is >=2 and <=PartyLimits.MaxPlayers && Leases[id]!=0 &&
             n.CombatPlayerLease(id)==Leases[id] && Commit.Receipt.Token(id)!=0;
     }
 
@@ -42,15 +42,15 @@ public partial class ModEntry
         if(!n.IsHost || actorEpoch!=commit.Receipt.Room || !commit.Receipt.Valid ||
            DoorGroup(n) is not {} group || group.Epoch!=commit.Receipt.Seat ||
            !group.World.SameGrid(commit.Source))return false;
-        var leases=new long[5];
-        for(int i=2;i<=4;i++)
+        var leases=new long[PartyLimits.Slots];
+        for(int i=2;i<=PartyLimits.MaxPlayers;i++)
         {
             if(commit.Receipt.Token(i)==0)continue;
             if(!ConfirmedSeatMember(n,group,i))return false;
             leases[i]=observedTravelLeases[i];
         }
         // Do not broadcast proof of a transition to an unrelated branch or a new connection.
-        for(int i=2;i<=4;i++)
+        for(int i=2;i<=PartyLimits.MaxPlayers;i++)
             if(leases[i]!=0)n.SendExitTransitionCommit(commit,i,leases[i]);
         crossing=monitor && commit.FromLevelId!=commit.DestinationLevelId && commit.DestinationLevelId!="" ?
             new Passage(n,commit,Environment.TickCount64,leases):null;
@@ -91,7 +91,7 @@ public partial class ModEntry
         if(Area!=c.To || !(TravelReady || DownedWorldReady))return;
         bool retry=now-c.Start>6000 && now>=nextCheck, pending=false;
         if(retry)nextCheck=now+2500;
-        for(int id=2;id<=4;id++)
+        for(int id=2;id<=PartyLimits.MaxPlayers;id++)
         {
             if(!c.Includes(n,id))continue;
             if(!worldPeerWitnesses.TryGetValue(id,out var frame) || frame.At<=c.Start || now-frame.At>3100)

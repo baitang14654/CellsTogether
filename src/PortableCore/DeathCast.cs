@@ -22,7 +22,7 @@ internal readonly record struct DeathCast(long Run,long Seat,long Turn,int Boss,
            p.Length!=7 || p[0]!="choke" || !Number(p[1],out long actor) || actor!=run ||
            !Number(p[2],out long epoch) || epoch!=seat.Epoch || !Number(p[3],out long turn) ||
            !Number(p[4],out long mob) || mob>int.MaxValue || !Number(p[5],out long target) ||
-           target>4 || !seat.Contains((int)target) || !Number(p[6],out long step) || step>3)return false;
+           target>PartyLimits.MaxPlayers || !seat.Contains((int)target) || !Number(p[6],out long step) || step>3)return false;
         cast=new(actor,epoch,turn,(int)mob,(int)target);
         signal=(DeathSignal)step;
         return true;

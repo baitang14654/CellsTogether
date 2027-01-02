@@ -10,7 +10,7 @@ public partial class ModEntry
     private readonly ChestBook chestBook=new();
     private readonly Dictionary<ChestSite,ChestState> localChestView=[];
     private readonly Dictionary<ChestSite,long> pendingChests=[];
-    private readonly (long Epoch,long Lease,long Retry)[] chestSnapshot=new (long,long,long)[5];
+    private readonly (long Epoch,long Lease,long Retry)[] chestSnapshot=new (long,long,long)[PartyLimits.Slots];
     private long nextChestSync;
     private dc.pr.Level? checkedChestLevel;
     private bool scanChests;
@@ -109,7 +109,7 @@ public partial class ModEntry
     {
         if(!chestBook.Remember(site,key,driver))return;
         if(floorSaveAt==0)floorSaveAt=Environment.TickCount64+1200;
-        for(int peer=2;peer<=4;peer++)
+        for(int peer=2;peer<=PartyLimits.MaxPlayers;peer++)
             if(assignments[peer]?.World==site.Grid)chestSnapshot[peer]=default;
         nextChestSync=0;
     }
@@ -118,7 +118,7 @@ public partial class ModEntry
     {
         if(seat.Contains(1) && me!=null && site.Grid.SameGrid(CurrentNativeWorld(me._level)) &&
             InSurveyRange(me.cx,me.cy,site.X,site.Y))return true;
-        for(int peer=2;peer<=4;peer++)
+        for(int peer=2;peer<=PartyLimits.MaxPlayers;peer++)
             if(seat.Contains(peer) && TryGetAuthorityPeer(n,peer,out var grid,out int x,out int y,false) &&
                 grid.SameGrid(site.Grid) && InSurveyRange(x,y,site.X,site.Y))return true;
         return false;
@@ -129,7 +129,7 @@ public partial class ModEntry
         if(actorEpoch<=0 || personalNet!=n || !LobbySession._inActualRun)return;
         if(n.IsHost)
         {
-            if(sender is <2 or >4 || assignments[sender] is not {} seat ||
+            if(sender is <2 or >PartyLimits.MaxPlayers || assignments[sender] is not {} seat ||
                 !ChestSite.Read(p,actorEpoch,seat,sender,true,out var site,out _) ||
                 !ConfirmedSeatMember(n,seat,sender) || !personalPeers.TryGetValue(sender,out var peer) ||
                 peer.Lease!=n.CombatPlayerLease(sender))return;
@@ -165,7 +165,7 @@ public partial class ModEntry
         nextChestSync=now+580;
         if(n.IsHost)
         {
-            for(int id=2;id<=4;id++)
+            for(int id=2;id<=PartyLimits.MaxPlayers;id++)
             {
                 if(assignments[id] is not {} seat || !personalPeers.TryGetValue(id,out var peer) ||
                     peer.Lease!=n.CombatPlayerLease(id))continue;

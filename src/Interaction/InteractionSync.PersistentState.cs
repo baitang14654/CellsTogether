@@ -149,13 +149,13 @@ public partial class InteractionSync
         BroadcastLatchedButtons(net, level, cache.TriggerButtons, levelId);
         // A restored branch may have latched state before any peer connected.
         foreach(var vine in cache.VineLadders)
-            if(vine is {destroyed:false,used:true} && vine._level==level)
+            if(vine is {destroyed:false,used:true} && ModEntry.SameNativeProxy(vine._level,level))
                 _hostActivatedVineLadders.Add(vine);
         foreach(var teleport in cache.Teleports) RememberOpen(teleport);
         foreach(var teleport in cache.TriggerTeleports) RememberOpen(teleport);
         void RememberOpen(Teleport teleport)
         {
-            if(teleport is {destroyed:false,opened:true,broken:false} && teleport._level==level)
+            if(teleport is {destroyed:false,opened:true,broken:false} && ModEntry.SameNativeProxy(teleport._level,level))
                 _hostOpenedTeleports.Add(teleport);
         }
         BroadcastLatchedVineLadders(net, level, levelId);
@@ -200,7 +200,7 @@ public partial class InteractionSync
             var button = buttons[i];
             if (button == null)
                 continue;
-            if (!SafeRead(() => button._level == level, false))
+            if (!SafeRead(() => ModEntry.SameNativeProxy(button._level,level), false))
                 continue;
             if (!SafeRead(() => button.isActivated(), false))
                 continue;
@@ -225,7 +225,7 @@ public partial class InteractionSync
         {
             if (vineLadder == null)
                 continue;
-            if (!SafeRead(() => vineLadder._level == level && vineLadder.used, false))
+            if (!SafeRead(() => ModEntry.SameNativeProxy(vineLadder._level,level) && vineLadder.used, false))
                 continue;
             if (!HasAddressableAnchor(vineLadder))
                 continue;
@@ -246,7 +246,7 @@ public partial class InteractionSync
         {
             if (teleport == null)
                 continue;
-            if (!SafeRead(() => teleport._level == level && teleport.opened && !teleport.broken, false))
+            if (!SafeRead(() => ModEntry.SameNativeProxy(teleport._level,level) && teleport.opened && !teleport.broken, false))
                 continue;
             if (!HasAddressableAnchor(teleport))
                 continue;

@@ -13,7 +13,7 @@ internal static class DookuPattern
     };
     internal static bool MatchesStop(int prior,long seq,int? data,int peer,int owner,bool requiresTarget)=>
         prior>0 && prior==data && seq>prior && seq<=int.MaxValue && peer==owner &&
-        owner is >=1 and <=4 && !requiresTarget;
+        owner is >=1 and <=PartyLimits.MaxPlayers && !requiresTarget;
     internal static bool IsGrid(string key)=>key is "shootGrid" or "magmaBall";
     internal static bool HasCue(string key)=>key is "@oldprep:shootGrid" or "@oldcc:shootGrid"
         or "@oldprep:magmaBall" or "@oldcc:magmaBall";

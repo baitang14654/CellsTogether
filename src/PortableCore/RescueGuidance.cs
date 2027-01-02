@@ -17,7 +17,7 @@ internal static class RescueGuidance
     internal static bool OtherBranch(NativeWorldWitness here, CombatSeat? seat, int local, int peer,
         string? area, int branch, long age)
     {
-        if (local is < 1 or > 4 || peer is < 1 or > 4 || local == peer || !here.IsValid ||
+        if (local is < 1 or > PartyLimits.MaxPlayers || peer is < 1 or > PartyLimits.MaxPlayers || local == peer || !here.IsValid ||
             seat is not { Epoch: > 0 } || !seat.World.IsValid || seat.World.Run != here.Run ||
             area != here.Map || branch < 0 || branch == here.Branch || age is < 0 or > 3200)
             return false;

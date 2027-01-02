@@ -584,7 +584,7 @@ public sealed partial class NetNode
         _lastSteamKeepAliveSentTicks = now;
         foreach (var client in clients)
         {
-            if (client.Closing) continue;
+            if (client.Closing || !client.IdentitySent) continue;
             bridge.TrySend(
                 client.SteamId.m_SteamID,
                 EP2PSend.k_EP2PSendReliable,
@@ -678,9 +678,19 @@ public sealed partial class NetNode
             !connection.TryReserveInitialStateSend(TimeSpan.FromMilliseconds(750), forceSend))
             return;
 
-        await SendSteamHandshakeToSteamClient(connection).ConfigureAwait(false);
+        // The initial task and the HELLO-triggered retry can run together.
+        // Only the first successful pair opens this connection to room sends.
+        bool opened;
+        lock(connection.IdentityGate)
+        {
+            if(!TrySendSteamPeerLine(connection,BuildWelcomeLine()) ||
+               !TrySendSteamPeerLine(connection,$"ID|{connection.AssignedId}\n"))return;
+            opened=!connection.IdentitySent;
+            connection.IdentitySent=true;
+        }
         if (!IsCurrentSteamClientConnection(connection))
             return;
+        if(opened)SeedPartyHealth(null,connection);
 
         int? cachedBossRune;
         int? cachedSeed;
@@ -768,12 +778,6 @@ public sealed partial class NetNode
             await SendLineToSteamClientSafe(connection, $"HPMULT|{rules.Payload}\n").ConfigureAwait(false);
         if (!string.IsNullOrWhiteSpace(cachedRunReadyPayload))
             await SendLineToSteamClientSafe(connection, $"{RunLaunchWireCodec.ReadyTag}|{cachedRunReadyPayload}\n").ConfigureAwait(false);
-    }
-
-    private async Task SendSteamHandshakeToSteamClient(SteamClientConnection connection)
-    {
-        await SendLineToSteamClientSafe(connection, BuildWelcomeLine()).ConfigureAwait(false);
-        await SendLineToSteamClientSafe(connection, $"ID|{connection.AssignedId}\n").ConfigureAwait(false);
     }
 
     private async Task ProcessIncomingSteamPayloadAsync(

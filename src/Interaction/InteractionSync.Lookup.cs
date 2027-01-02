@@ -43,7 +43,7 @@ public partial class InteractionSync
                     var item = list[i];
                     try
                     {
-                        if (item == null || item.destroyed || item._level != level)
+                        if (item == null || item.destroyed || !ModEntry.SameNativeProxy(item._level,level))
                         {
                             stale = true;
                             continue;
@@ -106,7 +106,7 @@ public partial class InteractionSync
     {
         var entityCount = level.entities?.length ?? 0;
         var triggerCount = GetTriggerArrayLength(TryGetLevelTriggers(level));
-        if (_cachedInteractionLevel != level ||
+        if (!ModEntry.SameNativeProxy(_cachedInteractionLevel,level) ||
             entityCount != _cachedInteractionEntityCount ||
             triggerCount != _cachedInteractionTriggerCount)
         {

@@ -22,7 +22,7 @@ public partial class MobsSynchronization
 
     private static bool LiveServantScene(AmazonBase s,NetNode n,CombatSeat seat,int id) =>
         n==LobbySession.NetRef && n is {IsAlive:true,DrivesCombat:false,LeadsResidentMotion:false} &&
-        n.LocalSeat==seat && seat is {Epoch:>0,Owner:>=1 and <=4,Count:>=2} && seat.Owner!=n.id &&
+        n.LocalSeat==seat && seat is {Epoch:>0,Owner:>=1 and <=PartyLimits.MaxPlayers,Count:>=2} && seat.Owner!=n.id &&
         seat.Contains(n.id) && seat.Contains(seat.Owner) && n.MobLease(seat.Owner)>0 &&
         LobbySession._inActualRun && !ModEntry.IsRecoveryBarrierBlocking(n) &&
         s is {destroyed:false,life:>0,initDone:true,playingDeathAnim:false,playingPotionAnim:false,

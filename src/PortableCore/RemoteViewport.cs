@@ -10,7 +10,7 @@ internal static class RemoteViewport
         Math.Abs(dx)<=(pickup?24*16:X) && Math.Abs(dy)<=(pickup?24*12:Y);
 
     internal static bool Admits(bool active,bool sameGrid,long lease,int peer,int self,CombatSeat? seat) =>
-        active && sameGrid && lease>0 && peer is >=1 and <=4 && peer!=self &&
+        active && sameGrid && lease>0 && peer is >=1 and <=PartyLimits.MaxPlayers && peer!=self &&
         (self==1 || seat!=null && seat.Contains(self) && seat.Contains(peer) &&
             (seat.Owner==self || seat.MotionOwner==self));
 

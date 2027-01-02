@@ -814,6 +814,14 @@ public partial class LevelExitSync :
             _log.Debug("[ExitSync] Ignored an unsolicited, withdrawn or obsolete passage #{Sequence}",commit.Sequence);
             return;
         }
+        // A spectator cannot withdraw a committed passage. Keep this exact
+        // receipt while their menu closes, or while a confirmed shortcut has
+        // a temporary input lock. Recheck eligibility and the source grid before applying.
+        if(ModEntry.IsLocalPlayerDowned() && entry?.CanAnswerDoor(net)!=true || ShortcutLocked(hero))
+        {
+            if(now>=wait.Until)Consume();
+            return;
+        }
         var local=ModEntry.CurrentNativeWorld(currentLevel);
         if(!local.IsValid)
         {
@@ -1540,6 +1548,11 @@ public partial class LevelExitSync :
     {
         var playerName = ResolveUserDisplayName(userId, net);
         var destination = ResolveExitDestinationName(target);
+        if(ModEntry.IsLocalPlayerDowned())
+        {
+            MultiplayerUI.PushSystemMessage($"{playerName} 准备前往{destination}。队友过门时你会自动随行。",6,1);
+            return;
+        }
         string hint=SupportsShortcut(target) && ModEntry.Instance?.FreeRoutes==false ?
             "安全时按 F5 同意过门，或自行到门前确认。" : "请到入口自行确认。";
         MultiplayerUI.PushSystemMessage($"{playerName} 在等你前往{destination}。{hint}",6,1);

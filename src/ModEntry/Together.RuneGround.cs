@@ -102,7 +102,7 @@ public partial class ModEntry
 
     private void SendToRuneFloor(NetNode n,CombatSeat group,string message)
     {
-        for(int id=2;id<=4;id++)
+        for(int id=2;id<=PartyLimits.MaxPlayers;id++)
             if(group.Contains(id) && ConfirmedSeatMember(n,group,id))n.SendTogetherTo(id,message);
     }
 
@@ -112,7 +112,7 @@ public partial class ModEntry
         if(groundRunes.Observe(actorEpoch,seat,source,lease,entity,key,kind,x,y,hostRoomRuneMask,now) is {} row)
         {
             nextRuneScan=System.Math.Min(nextRuneScan,now+550);
-            for(int peer=2;peer<=4;peer++)
+            for(int peer=2;peer<=PartyLimits.MaxPlayers;peer++)
                 if(seat.Contains(peer) && ConfirmedSeatMember(n,seat,peer))
                     runeHandoffs[(peer,key)]=new(row.Offer,seat,peer,n.CombatPlayerLease(peer),now);
             SendToRuneFloor(n,seat,row.Offer.Encode());
@@ -178,7 +178,7 @@ public partial class ModEntry
 
         // Scan once per distinct physical level, even with several visitors.
         long first=0,second=0;
-        for(int peer=2;peer<=4;peer++)
+        for(int peer=2;peer<=PartyLimits.MaxPlayers;peer++)
         {
             if(assignments[peer] is not {MapOwner:1} group || group.Epoch==first || group.Epoch==second ||
                !ConfirmedSeatMember(n,group,peer) || FindAuthoritativeLevel(group.World,true) is not {} floor)continue;
@@ -300,7 +300,7 @@ public partial class ModEntry
         long now=Environment.TickCount64;
         if(n.IsHost)
         {
-            if(p[0]!="runeTake" || sender is <2 or >4 || assignments[sender] is not {} group ||
+            if(p[0]!="runeTake" || sender is <2 or >PartyLimits.MaxPlayers || assignments[sender] is not {} group ||
                !ConfirmedSeatMember(n,group,sender) || IsKnownPeerWorldDivergent(n,sender) ||
                !TryGetAuthorityPeer(n,sender,out var w,out int x,out int y) ||
                group.MapDelegated && !ConfirmedSeatMember(n,group,group.MapOwner))return;

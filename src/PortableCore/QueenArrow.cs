@@ -6,7 +6,7 @@ namespace DeadCellsMultiplayerMod;
 // An empty origin keeps the original host-only q. orbit format.
 internal readonly record struct QueenArrowId(int Peer,int Visual)
 {
-    internal bool Valid=>Peer is >=1 and <=4 && Visual is >0 and <=10000000;
+    internal bool Valid=>Peer is >=1 and <=PartyLimits.MaxPlayers && Visual is >0 and <=10000000;
     internal string Suffix=>this==default?"":FormattableString.Invariant($".{Peer}.{Visual}");
 }
 
@@ -22,7 +22,7 @@ internal readonly record struct QueenArrow(long Run,long Epoch,int Owner,int Gen
     {
         arrow=default;
         if(p.Length!=14 || p[0]!="qarrow" || run<=0 || seat.Epoch<=0 || !seat.Contains(seat.Owner) ||
-           sender is <1 or >4 || sender==seat.Owner || !seat.Contains(sender) || boss is <=0 or >10000000 ||
+           sender is <1 or >PartyLimits.MaxPlayers || sender==seat.Owner || !seat.Contains(sender) || boss is <=0 or >10000000 ||
            p[1]!=run.ToString(CultureInfo.InvariantCulture) || p[2]!=seat.Epoch.ToString(CultureInfo.InvariantCulture) ||
            !Num(3,out int owner) || owner!=seat.Owner || !Num(4,out int gen) || gen<=0 || gen!=seat.World.Generation ||
            !Num(5,out int id) || id!=boss || !Num(6,out int serial) || serial is <=0 or >10000000 ||

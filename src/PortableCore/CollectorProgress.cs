@@ -32,7 +32,7 @@ internal sealed class CellReceipts
     // carried it, a lost packet could charge the player without spawning the item.
     public CellDecision Decide(int peer,long lease,string scope,long serial,string id,Func<CellDecision> invest)
     {
-        if(peer is <2 or >4 || lease<=0 || string.IsNullOrEmpty(scope) || serial<=0 || !Blueprint.ValidId(id))
+        if(peer is <2 or >PartyLimits.MaxPlayers || lease<=0 || string.IsNullOrEmpty(scope) || serial<=0 || !Blueprint.ValidId(id))
             return default;
         if(last.TryGetValue(peer,out var prev))
         {

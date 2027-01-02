@@ -296,7 +296,7 @@ namespace DeadCellsMultiplayerMod.MultiplayerModUI.lifeUI
                         slot.Display=display;
                         // Scale the whole plate once, including its bars and
                         // status indicators. Re-fit labels after a font swap.
-                        var size=display.View.Fit(PlateTotalW,PlateTotalH*3,0,.84);
+                        var size=display.View.Fit(PlateTotalW,PlateTotalH*PartyLimits.MaxGuests,0,.84);
                         slot.LabelBox.scaleX=slot.LabelBox.scaleY=size;
                         // Direct proxy field writes bypass Heaps' scale setter.
                         // Invalidate the cached transform before Flow.getBounds.
@@ -851,7 +851,7 @@ namespace DeadCellsMultiplayerMod.MultiplayerModUI.lifeUI
         // orders hints and explicit clears during reconnects and fast revives.
         internal static void ShowPartyHint(int peer, PartyHint hint, string message = "", double lifetime = 5.5)
         {
-            if (peer is <1 or >4 || hint == PartyHint.None ||
+            if (peer is <1 or >PartyLimits.MaxPlayers || hint == PartyHint.None ||
                 hint.Displays() && string.IsNullOrWhiteSpace(message)) return;
             QueueMessage(message,lifetime,1,true,peer,hint);
         }

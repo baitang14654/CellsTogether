@@ -26,7 +26,7 @@ internal static class PylonWire
     }
 
     public static bool Allowed(bool authority,int sender,string action)=>
-        authority ? sender is >=2 and <=4 && action=="die" : sender==1 && action is "die" or "spawn";
+        authority ? sender is >=2 and <=PartyLimits.MaxPlayers && action=="die" : sender==1 && action is "die" or "spawn";
 }
 
 // Reliable traffic is already ordered. Remember the last 256 confirmed deaths

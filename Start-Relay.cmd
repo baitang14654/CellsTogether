@@ -30,7 +30,7 @@ rem cmd holds handle 9 until the game exits. The file may remain on disk -
 rem only an open writer owns a slot, so a crashed window can never strand it.
 set "RELAY_WINDOW="
 set "RELAY_RC=1"
-for %%N in (1 2 3 4) do (
+for %%N in (1 2 3 4 5 6 7 8) do (
     if not defined RELAY_WINDOW (
         call :window %%N 9>>"%PROF%\window-%%N.lock"
     ) 2>nul
@@ -65,7 +65,7 @@ if not "%~1"=="1" (
 set "DCCM_OverridePath_CORE_CONFIG=%WINDOW_ROOT%\config"
 set "DCCM_OverridePath_CORE_CACHE=%WINDOW_CACHE%"
 set "DCCM_OverridePath_CORE_DATA=%WINDOW_ROOT%\data"
-echo Cells Together 1.0.36
+echo Cells Together 1.0.37
 echo Window %RELAY_WINDOW%
 echo Logs  "%RUNLOG%"
 "%BIN%" 2>&1
@@ -73,7 +73,7 @@ set "RELAY_RC=%ERRORLEVEL%"
 exit /b %RELAY_RC%
 
 :busy
-echo All four windows are in use or the profile is not writable.
+echo All eight windows are in use or the profile is not writable.
 goto problem
 :failed
 echo Startup stopped. Please check "%RUNLOG%".
@@ -82,7 +82,7 @@ goto problem
 echo Could not create the local profile under "%PACK%".
 goto problem
 :missing
-echo Extract the entire CellsTogether-1.0.36 folder directly inside Dead Cells first.
+echo Extract the entire CellsTogether-1.0.37 folder directly inside Dead Cells first.
 :problem
 pause
 exit /b 1

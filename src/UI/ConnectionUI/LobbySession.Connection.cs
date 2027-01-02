@@ -959,10 +959,11 @@ namespace DeadCellsMultiplayerMod
             // Keep screenshots and chat evidence independent of the signed-in
             // account. Shared copies still exercise duplicate-name labels.
             if(Environment.GetEnvironmentVariable("QA_RUN")?.StartsWith("hh2relay-",StringComparison.Ordinal)==true &&
-               Environment.GetEnvironmentVariable("TOGETHER_QA_INSTANCE") is ("host" or "guest" or "guest3" or "guest4"))
+               Environment.GetEnvironmentVariable("TOGETHER_QA_INSTANCE") is ("host" or "guest" or "guest3" or "guest4" or "guest5" or "guest6" or "guest7" or "guest8"))
                 return Environment.GetEnvironmentVariable("RELAY_QA_LOCAL")=="1" ? "旅伴" :
                     Environment.GetEnvironmentVariable("TOGETHER_QA_INSTANCE") switch
-                    { "host"=>"赤枫", "guest"=>"月影", "guest3"=>"飞羽", "guest4"=>"青松", _=>"旅伴" };
+                    { "host"=>"赤枫", "guest"=>"月影", "guest3"=>"飞羽", "guest4"=>"青松",
+                      "guest5"=>"落雪", "guest6"=>"秋叶", "guest7"=>"云帆", "guest8"=>"晨星", _=>"旅伴" };
 #endif
             var steamName = TryGetSteamPersonaName();
             if (!string.IsNullOrWhiteSpace(steamName))

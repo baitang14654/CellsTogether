@@ -71,9 +71,9 @@ public partial class ModEntry
             if(aiSeat!=null)AiFocusCallback(hero,held);
             if(scMode!="")ScActivated(hero,held);
 #endif
-            if(!CollectorLive || hero!=me || hero.focused is not CollectorPanelNpc npc)
+            if(!CollectorLive || !SameNativeProxy(hero,me) || hero.focused is not CollectorPanelNpc npc)
             {orig(hero,held);return;}
-            if(npc.destroyed || npc._level!=hero._level || _localFakeDead || UsingCollector ||
+            if(npc.destroyed || npc._level is not {destroyed:false} location || !SameNativeProxy(location,hero._level) || _localFakeDead || UsingCollector ||
                IsRemoteKingTransitionActive || hero._level?.game?.curCine is {destroyed:false} ||
                !npc.canBeActivated(hero))return;
             explicitlyRequestedShop=npc;
@@ -84,14 +84,14 @@ public partial class ModEntry
         {
             if(!CollectorLive) {orig(npc);return;}
             if(UsingCollector || _localFakeDead || !SameNativeProxy(explicitlyRequestedShop,npc) ||
-               npc._level!=me?._level) return;
+               npc._level==null || !SameNativeProxy(npc._level,me?._level)) return;
             orig(npc);
         };
         Hook__CollectorPanel.__constructor__+=(orig,ui,npc)=>
         {
             if(!CollectorLive || npc==null) {orig(ui,npc!);return;}
             bool authorized=SameNativeProxy(explicitlyRequestedShop,npc) && !UsingCollector &&
-                !_localFakeDead && npc._level==me?._level;
+                !_localFakeDead && npc._level!=null && SameNativeProxy(npc._level,me?._level);
             if(authorized)
             {
                 authorizedCollectorPanel=ui;
@@ -477,7 +477,7 @@ public partial class ModEntry
         RefreshOnline(n);
         if(pendingShopInvest!=null || UsingCollector)return true;
         long now=Environment.TickCount64;
-        for(int id=1;id<=4;id++)
+        for(int id=1;id<=PartyLimits.MaxPlayers;id++)
             if(online.Contains(id) && shopUsers.Open(id,n.CombatPlayerLease(n.IsHost?id:1),now,CurrentWorldScope))return true;
         return false;
     }

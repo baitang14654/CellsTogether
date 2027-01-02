@@ -13,7 +13,7 @@ internal static class EyeSweepCue
         bool area,int dir,double x,double y,double floor,int begin,int left,int width)
     {
         if(open is <=0 or >int.MaxValue || key!=open || last<open || seq<=last || seq>int.MaxValue ||
-           area || owner is <1 or >4 || peer!=owner || dir is not (-1 or 1) ||
+           area || owner is <1 or >PartyLimits.MaxPlayers || peer!=owner || dir is not (-1 or 1) ||
            !EarlyArenaCue.SweepEdge(begin,left,width) || !double.IsFinite(x) ||
            !double.IsFinite(y) || !double.IsFinite(floor) || Math.Abs(y-floor)>24)return false;
         if(wire==Close)return x>=left*24.0 && x<=(left+width)*24.0;

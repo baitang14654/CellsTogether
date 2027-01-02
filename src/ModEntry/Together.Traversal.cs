@@ -100,7 +100,7 @@ public partial class ModEntry
 
     private T InTraversal<T>(Hero? hero,int flag,Func<T> orig)
     {
-        if (hero!=me || me?._level?.game?.user?.itemMeta is not {} meta ||
+        if (me?._level?.game?.user?.itemMeta is not {} meta || !SameNativeProxy(hero,me) ||
             (_net?.IsAlive!=true || !LobbySession._inActualRun) ||
             !SyncTraversalScope() || ((sharedTraversal|guestRoomRuneMask)&flag)==0)
             return orig();
@@ -119,14 +119,14 @@ public partial class ModEntry
         // Movement compatibility for earlier room checkpoints. Native permanent runes
         // now also follow the selected host slot's resources, including late joins.
         Hook_ItemMetaManager.hasPermanentItem += (orig,meta,id) =>
-            mobilityRead is {} reading && reading.Meta==meta &&
+            mobilityRead is {} reading && SameNativeProxy(reading.Meta,meta) &&
             (RuntimeRune(id?.ToString())&reading.Flag)!=0 || orig(meta,id);
         Hook_ItemMetaManager.addPermanentItem += (orig,meta,id) =>
         {
             if(applyingRoomRuneStock)return orig(meta,id);
             bool added=orig(meta,id);
             if (added && id?.ToString() is {} key && TogetherRules.SharedRune(key) &&
-                me?._level?.game?.user is {} user && user.itemMeta==meta && SyncTraversalScope() &&
+                me?._level?.game?.user is {} user && SameNativeProxy(user.itemMeta,meta) && SyncTraversalScope() &&
                 _net is {IsAlive:true} n)
             {
                 int flag=RuntimeRune(key);
@@ -158,7 +158,7 @@ public partial class ModEntry
                 return false;
             }
             int flag=RuntimeRune(name);
-            if(flag==0 || me is not {} hero || hero.inventory!=bag ||
+            if(flag==0 || me is not {} hero || !SameNativeProxy(hero.inventory,bag) ||
                _net is not {IsAlive:true} n || !LobbySession._inActualRun ||
                !SyncTraversalScope())
                 return orig(bag,id);

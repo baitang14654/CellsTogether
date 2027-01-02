@@ -190,9 +190,10 @@ public partial class ModEntry
         {
             // ItemDrop.onActivate (#10050) checks lock, cooldown, recycle,
             // long press and usefulness before calling Hero.pickItem at PC124.
-            if (hero == me && source is dc.en.inter.ItemDrop drop && item != null &&
-                drop.item == item && TryKeyItemPickup(drop, item, cb, orig)) return;
-            if (hero == me && source != null && item != null &&
+            bool localPickup=me!=null && SameNativeProxy(hero,me);
+            if (localPickup && source is dc.en.inter.ItemDrop drop && item != null &&
+                SameNativeProxy(drop.item,item) && TryKeyItemPickup(drop, item, cb, orig)) return;
+            if (localPickup && source != null && item != null &&
                 string.Equals(Kind(item), "QuarterUp", StringComparison.Ordinal))
             {
                 personalScrollDrops.Add(source);

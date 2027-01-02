@@ -28,8 +28,15 @@ public partial class ModEntry
 
     internal static bool CanOfferLegacyNativeMap(NetNode n,string map,int run)
     {
-        if(!n.IsHost || !n.HasHostedLevelBootstrap("PrisonStart") || n.HasHostedLevelBootstrap(map) ||
-           me?._level is not {destroyed:false,isSubLevel:false} active || !SameNativeProxy(active.game?.curLevel,active) ||
+        // A continued single-player import has no mod-generated entrance graph.
+        // It can supply only its own, live, verifiable main floor.
+        if(!n.IsHost)return false;
+        if(n.HasHostedLevelBootstrap("PrisonStart"))
+        {
+            if(n.HasHostedLevelBootstrap(map))return false;
+        }
+        else if(!SaveIdentity.IsImported(NativeRoomFor(n)))return false;
+        if(me?._level is not {destroyed:false,isSubLevel:false} active || !SameNativeProxy(active.game?.curLevel,active) ||
            active.map?.id?.ToString()!=map || active.game?.data.gameSeed!=run)return false;
         return CurrentNativeWorld(active).IsValid;
     }
@@ -38,7 +45,7 @@ public partial class ModEntry
     {
         Hook_LevelGen.generate+=(orig,g,user,seed,desc,flag)=>{
             if(savedMaps is {} maps && Environment.TickCount64<mapsUntil && _net is {IsHost:false,IsAlive:true}
-                && following==1 && s_nativeWorldBuild is {ArchivedGuest:{} exact} &&
+                && following==1 && s_nativeWorldBuild is {ArchivedGuest:{} exact} build &&
                 exact.SameGrid(savedMapWitness) && desc.id?.ToString()==exact.Map)
             {
                 savedMaps=null; savedMapWitness=default;
@@ -48,6 +55,7 @@ public partial class ModEntry
                     part.infos=desc;
                     if(!part.initDone)part.init();
                 }
+                if(SaveIdentity.IsImported(build.Room))StageImportedRooms(build,maps);
                 Logger.Information("[Travel] Instantiated authenticated native host layout {Map} ({Count} maps)",exact.Map,maps.length);
                 return maps;
             }
@@ -55,20 +63,65 @@ public partial class ModEntry
         };
     }
 
+    // v35 #3152 restores the rolled room contents. #31847 and #19033 have
+    // to run on empty lists for the platform reservations used by #2370,
+    // but their guest rolls must not replace or append to the saved ones.
+    private sealed class ImportedPopulation(LevelMap root)
+    {
+        internal readonly List<(Room Room,ArrayObj Mobs,ArrayObj Loot,ArrayObj Rifts)> Rooms=[];
+
+        internal bool Matches(ArrayObj? maps) =>
+            maps is {length:>0} && maps.getDyn(0) is LevelMap first && SameNativeProxy(first,root);
+
+        internal void Restore()
+        {
+            foreach(var (room,mobs,loot,rifts) in Rooms)
+                (room.mobs,room.loots,room.secretLevels)=(mobs,loot,rifts);
+        }
+    }
+
+    private static void StageImportedRooms(WorldBuild build,ArrayObj maps)
+    {
+        var saved=new ImportedPopulation((LevelMap)maps.getDyn(0));
+        for(int i=0;i<maps.length;i++)
+        {
+            var rooms=((LevelMap)maps.getDyn(i)).rooms;
+            for(int j=0;j<rooms.length;j++)
+            {
+                var room=(Room)rooms.getDyn(j);
+                saved.Rooms.Add((room,room.mobs,room.loots,room.secretLevels));
+                room.mobs=(ArrayObj)ArrayUtils.CreateDyn().array;
+                room.loots=(ArrayObj)ArrayUtils.CreateDyn().array;
+                room.secretLevels=(ArrayObj)ArrayUtils.CreateDyn().array;
+            }
+        }
+        build.Population=saved;
+    }
+
+    private bool CanSendSavedMapsTo(NetNode n,int sender,NativeWorldWitness live,long now)
+    {
+        if(!locations.TryGetValue(sender,out var peer) || now-peer.Seen>4000)return false;
+        if(n.HasHostedLevelBootstrap("PrisonStart"))return peer.Map!=live.Map;
+        // Only the host sends seeds in loc. Get the joining guest's run from
+        // its fresh world witness, including when both entrances share a name.
+        return SaveIdentity.IsImported(NativeRoomFor(n)) &&
+            TryGetAuthorityPeer(n,sender,out var origin,out _,out _) &&
+            origin.Map=="PrisonStart" && origin.Branch==0 && !live.SameGrid(origin);
+    }
+
     private void SendSavedMaps(NetNode n,int sender,string[] p)
     {
         long now=Environment.TickCount64;
-        if(!n.IsHost || sender is <2 or >4 || p.Length!=7 || p[1]!=Area || p[2].Length!=32 ||
+        if(!n.IsHost || sender is <2 or >PartyLimits.MaxPlayers || p.Length!=7 || p[1]!=Area || p[2].Length!=32 ||
            !Guid.TryParseExact(p[2],"N",out _) || now-lastMapRequest.GetValueOrDefault(sender)<1800 ||
            !int.TryParse(p[3],out int run) || !int.TryParse(p[4],out int seed) ||
            !ulong.TryParse(p[5],System.Globalization.NumberStyles.HexNumber,System.Globalization.CultureInfo.InvariantCulture,out var layout) ||
            !int.TryParse(p[6],out int mask) || mask is <0 or >31 ||
            !TravelReady || !CanOfferLegacyNativeMap(n,p[1],run) ||
-           !locations.TryGetValue(sender,out var peer) || peer.Map==Area || now-peer.Seen>4000 ||
            me?._level is not {} active)return;
         int content=LobbySession.NativeWorldContentMask();
         var live=CurrentNativeWorld(active);
-        if(live.Seed!=seed || live.Layout!=layout || content!=mask)return;
+        if(live.Seed!=seed || live.Layout!=layout || content!=mask || !CanSendSavedMapsTo(n,sender,live,now))return;
         lastMapRequest[sender]=now;
         var parts=active.game.subLevels;
         if(parts?.length>64)return;
@@ -118,7 +171,7 @@ public partial class ModEntry
             {
                 var map=(LevelMap)rd.getAnyRef();
                 if(map==null || !seen.Add(((HaxeProxy.Runtime.HaxeProxyBase)map).HashlinkPointer) || map.id?.ToString()!=loadingMap || map.seed!=seed ||
-                   map.rooms==null || map.wid is <=0 or >50000 || map.hei is <=0 or >50000 ||
+                   map.rooms is not {length:>=0 and <=4096} || map.wid is <=0 or >50000 || map.hei is <=0 or >50000 ||
                    i==0 && NativeLayoutFingerprint(map)!=expected.Layout)return false;
                 arr.array.pushDyn(map);
             }

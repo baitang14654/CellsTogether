@@ -59,7 +59,7 @@ internal static class CombatWire
     internal static string? Wrap(CombatSeat seat,int sender,string line,int dest=0)
     {
         if(seat.Count<=1)return null;
-        for(int i=seat.HostedArena?1:2;i<=4;i++)
+        for(int i=seat.HostedArena?1:2;i<=PartyLimits.MaxPlayers;i++)
             if((dest==0 || dest==i) && Allows(seat,sender,i,line.AsSpan().TrimEnd()))
                 return FormattableString.Invariant($"FM|{seat.Epoch}|{sender}|{dest}|{line}");
         return null;
@@ -146,7 +146,7 @@ internal static class CombatWire
         if(cut is <4 or >22 || cut+6>=packet.Length || packet[cut+2]!='|' || packet[cut+4]!='|' ||
             !long.TryParse(packet.AsSpan(3,cut-3),NumberStyles.None,CultureInfo.InvariantCulture,out epoch) || epoch<=0)return false;
         from=packet[cut+1]-'0';dest=packet[cut+3]-'0';
-        if(from is <1 or >4 || dest is <0 or >4 || dest==from || !arena && (from==1 || dest==1))return false;
+        if(from is <1 or >PartyLimits.MaxPlayers || dest is <0 or >PartyLimits.MaxPlayers || dest==from || !arena && (from==1 || dest==1))return false;
         offset=cut+5;
         return true;
     }

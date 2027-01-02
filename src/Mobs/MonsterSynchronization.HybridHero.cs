@@ -19,7 +19,7 @@ internal readonly record struct HybridPosition(int Player, long Lease, nint Leve
     int Cx, int Cy, double Xr, double Yr, double Height)
 {
     internal bool Matches(int player, long lease, nint level, long now, CombatSeat? arena=null) =>
-        (Player is >= 2 and <= 4 || Player==1 && arena is {HostedArena:true} && arena.Epoch==lease) &&
+        (Player is >= 2 and <= PartyLimits.MaxPlayers || Player==1 && arena is {HostedArena:true} && arena.Epoch==lease) &&
         Player == player && Lease != 0 && Lease == lease &&
         Level != 0 && Level == level && now - At is >= 0 and <= 1000 &&
         Cx >= 0 && Cy >= 0 && Xr is >= 0 and <= 1 && Yr is >= 0 and <= 1 &&

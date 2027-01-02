@@ -11,7 +11,7 @@ public partial class ModEntry
     // A sibling of MapContainer cannot draw pixels into exploration memory.
     private MiniMap? partyMap;
     private dc.h2d.Object? mutedCorner;
-    private readonly MapBadge?[] mapBadges=new MapBadge?[5];
+    private readonly MapBadge?[] mapBadges=new MapBadge?[PartyLimits.Slots];
     private long refreshMapAt;
     private bool partyMapWarning;
 
@@ -47,12 +47,7 @@ public partial class ModEntry
             Box(-3.5,-4.5,7,9,ink);
             Box(-3.5,-2.5,7,5,tint);
             Box(-2.5,-3.5,5,7,tint);
-            // 3×5 pixel numerals remain unambiguous without colour or a font.
-            int digit=peer switch {
-                1=>0b010_110_010_010_111,
-                2=>0b111_001_111_100_111,
-                3=>0b111_001_111_001_111,
-                _=>0b101_101_111_001_001 };
+            int digit=PartyMapLayout.Digit(peer);
             for(int row=0;row<5;row++)
             {
                 int bits=(digit>>(3*(4-row)))&7;
@@ -117,7 +112,7 @@ public partial class ModEntry
     private void ReleasePartyMap()
     {
         RestoreCornerRoot();
-        for(int peer=1;peer<=4;peer++)
+        for(int peer=1;peer<=PartyLimits.MaxPlayers;peer++)
         {
             if(mapBadges[peer] is {} badge)
                 try { badge.View.remove(); } catch { }
@@ -129,7 +124,7 @@ public partial class ModEntry
 
     private void HidePartyBadges(int shown=0)
     {
-        for(int peer=1;peer<=4;peer++)
+        for(int peer=1;peer<=PartyLimits.MaxPlayers;peer++)
             if((shown&(1<<peer))==0 && mapBadges[peer] is {} badge && badge.View.visible)
                 badge.View.set_visible(false);
     }
@@ -177,11 +172,11 @@ public partial class ModEntry
             double sx=plane.scaleX,sy=plane.scaleY,ox=plane.x,oy=plane.y;
             if(!(sx>0 && sy>0 && w>0 && h>0)){HidePartyBadges();return;}
             int shown=0,count=0;
-            Span<PartyMapPoint> occupied=stackalloc PartyMapPoint[4];
+            Span<PartyMapPoint> occupied=stackalloc PartyMapPoint[PartyLimits.MaxPlayers];
             double mineX=ox+(hero.cx+hero.xr)*sx,mineY=oy+(hero.cy+hero.yr-.5)*sy;
             if(mineX>=0 && mineX<w && mineY>=0 && mineY<h)
                 occupied[count++]=new(mineX,mineY);
-            for(int peer=1;peer<=4;peer++)
+            for(int peer=1;peer<=PartyLimits.MaxPlayers;peer++)
             {
                 if(!locations.TryGetValue(peer,out var loc) ||
                    !PartyMapLayout.Eligible(n.id,peer,group.Contains(peer),group.World.Map,group.World.Branch,

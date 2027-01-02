@@ -36,9 +36,9 @@ internal readonly record struct DoorConsent(long Room,long Seat,long Order,long 
     // activating the same door later cannot inherit another player's F5.
     internal static bool Endorsed(ReadOnlySpan<long> tokens,ReadOnlySpan<long> anchors)
     {
-        if(tokens.Length!=5 || anchors.Length!=5)return false;
+        if(tokens.Length!=PartyLimits.Slots || anchors.Length!=PartyLimits.Slots)return false;
         bool physical=false;
-        for(int id=1;id<=4;id++)
+        for(int id=1;id<=PartyLimits.MaxPlayers;id++)
         {
             if(anchors[id]==0)
             {
@@ -47,7 +47,7 @@ internal readonly record struct DoorConsent(long Room,long Seat,long Order,long 
             }
             if(anchors[id]<0 || tokens[id]<=0 || anchors[id]==tokens[id])return false;
             bool found=false;
-            for(int other=1;other<=4;other++)
+            for(int other=1;other<=PartyLimits.MaxPlayers;other++)
                 if(anchors[other]==0 && tokens[other]==anchors[id])found=true;
             if(!found)return false;
         }
@@ -61,26 +61,52 @@ internal readonly record struct DoorConsent(long Room,long Seat,long Order,long 
 // A zero slot is absent, -1 may follow ONLY while downed, every living
 // participant supplies their own positive token. A receipt is not a command
 // to follow whoever currently occupies the host slot.
-internal readonly record struct DoorReceipt(long Room,long Seat,string Kind,long One,long Two,long Three,long Four)
+internal readonly record struct DoorReceipt(long Room,long Seat,string Kind,
+    long One,long Two,long Three,long Four,long Five=0,long Six=0,long Seven=0,long Eight=0)
 {
-    internal long Token(int id)=>id switch{1=>One,2=>Two,3=>Three,4=>Four,_=>0};
-    internal bool Valid => Room>0 && Seat>0 && NativeWorldRecipe.Name(Kind,64) &&
-        One!=0 && One>=-1 && Two>=-1 && Three>=-1 && Four>=-1 &&
-        (Two!=0 || Three!=0 || Four!=0) && (One>0 || Two>0 || Three>0 || Four>0);
+    internal static DoorReceipt Create(long room,long seat,string kind,ReadOnlySpan<long> tokens) =>
+        tokens.Length!=PartyLimits.Slots ? default : new(room,seat,kind,
+            tokens[1],tokens[2],tokens[3],tokens[4],tokens[5],tokens[6],tokens[7],tokens[8]);
+
+    internal long Token(int id)=>id switch
+    {
+        1=>One,2=>Two,3=>Three,4=>Four,5=>Five,6=>Six,7=>Seven,8=>Eight,_=>0
+    };
+
+    internal bool Valid
+    {
+        get
+        {
+            if(Room<=0 || Seat<=0 || One==0 || !NativeWorldRecipe.Name(Kind,64))return false;
+            bool guest=false,living=false;
+            for(int id=1;id<=PartyLimits.MaxPlayers;id++)
+            {
+                long token=Token(id);
+                if(token< -1)return false;
+                guest|=id>1 && token!=0;
+                living|=token>0;
+            }
+            return living && guest;
+        }
+    }
 
     internal bool Agrees(int id,long room,long seat,long localToken,bool downed) =>
         Valid && Room==room && Seat==seat && (downed ? Token(id)==-1 : localToken>0 && Token(id)==localToken);
 
-    internal string Encode()=>FormattableString.Invariant($"{Room},{Seat},{Kind},{One},{Two},{Three},{Four}");
+    internal string Encode()=>FormattableString.Invariant(
+        $"{Room},{Seat},{Kind},{One},{Two},{Three},{Four},{Five},{Six},{Seven},{Eight}");
+
     internal static bool Parse(string wire,out DoorReceipt receipt)
     {
         receipt=default;
-        if(wire.Length>200)return false;
+        if(wire.Length>64+20*(PartyLimits.MaxPlayers+2))return false;
         var p=wire.Split(',');
-        if(p.Length!=7 || !long.TryParse(p[0],out var room) || !long.TryParse(p[1],out var seat) ||
-           !long.TryParse(p[3],out var one) || !long.TryParse(p[4],out var two) ||
-           !long.TryParse(p[5],out var three) || !long.TryParse(p[6],out var four))return false;
-        receipt=new(room,seat,p[2],one,two,three,four);
+        if(p.Length!=3+PartyLimits.MaxPlayers || !long.TryParse(p[0],out var room) ||
+           !long.TryParse(p[1],out var seat))return false;
+        Span<long> tokens=stackalloc long[PartyLimits.Slots];
+        for(int id=1;id<=PartyLimits.MaxPlayers;id++)
+            if(!long.TryParse(p[2+id],out tokens[id]))return false;
+        receipt=Create(room,seat,p[2],tokens);
         return receipt.Valid;
     }
 }

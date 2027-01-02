@@ -288,14 +288,14 @@ public partial class InteractionSync
     private void Hook_Portal_close(Hook_Portal.orig_close orig, Portal self)
     {
         bool publish=SidePassage.SharePortal("close",self._level?.map?.id?.ToString(),self.destMap?.id?.ToString()) &&
-            self._level==ModEntry.me?._level;
+            ModEntry.SameNativeProxy(self._level,ModEntry.me?._level);
         orig(self);
         if(publish)TrySendPortalEvent(self, "close");
     }
 
     private void TrySendPortalEvent(Portal self, string action)
     {
-        if (_applyingRemotePortalEvents || self._level!=ModEntry.me?._level)
+        if (_applyingRemotePortalEvents || !ModEntry.SameNativeProxy(self._level,ModEntry.me?._level))
             return;
         if (!IsNetReadyForSend(LobbySession.NetRef))
             return;

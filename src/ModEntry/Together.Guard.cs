@@ -8,7 +8,7 @@ public partial class ModEntry
     private readonly Dictionary<Shield,(long Until,dc.h2d.Object Marker)> guardWarnings=[];
     internal void ShowWindup(Shield shield,bool winding)
     {
-        if (!winding || shield.destroyed || shield._level!=me?._level)
+        if (!winding || shield.destroyed || !SameNativeProxy(shield._level,me?._level))
         {
             DropGuard(shield);
             return;
@@ -35,7 +35,7 @@ public partial class ModEntry
     {
         foreach (var (shield,warning) in guardWarnings)
         {
-            if (now>warning.Until || shield.destroyed || shield._level!=me?._level ||
+            if (now>warning.Until || shield.destroyed || !SameNativeProxy(shield._level,me?._level) ||
                 shield.spr==null || shield.spr.destroyed)
             { DropGuard(shield); continue; }
             warning.Marker.x=shield.spr.x-4;

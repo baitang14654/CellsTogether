@@ -358,7 +358,7 @@ public sealed partial class NetNode
     private string? RecordName(int? claimed,int? sender,string name,string? details=null)
     {
         int player=(IsHost?sender:claimed)??0;
-        if(player is <1 or >4 || player==id || IsHost && player==1)return null;
+        if(player is <1 or >PartyLimits.MaxPlayers || player==id || IsHost && player==1)return null;
         name=ClampProtocolText(name,MaxIdentityFieldChars);
         bool primary;
         lock(_sync)
@@ -400,27 +400,29 @@ public sealed partial class NetNode
                 return true;
 
             var part = line["ID|".Length..];
-            if (int.TryParse(part, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedId))
+            // Steam can resend the welcome for a single connection. A new
+            // assignment needs a new connection and fresh per-seat state.
+            if (!PartyLimits.GuestDigit(part)) return false;
+            int assigned = part[0] - '0';
+            lock (_sync)
             {
-                ID = parsedId;
-                lock (_sync)
+                if (ID != 0) return ID == assigned;
+                ID = assigned;
+                _hasRemote = true;
+                _connectedClientCount = 1;
+                if (_primaryRemoteId == 0)
+                    _primaryRemoteId = 1;
+            }
+            _log.Information("[NetNode] Assigned ID {Id}", ID);
+            if (!_useSteamTransport)
+            {
+                MainThreadPump.EnqueueCriticalMainThreadCoalesced("net:client-connected", () =>
                 {
-                    _hasRemote = true;
-                    _connectedClientCount = 1;
-                    if (_primaryRemoteId == 0)
-                        _primaryRemoteId = 1;
-                }
-                _log.Information("[NetNode] Assigned ID {Id}", ID);
-                if (!_useSteamTransport)
-                {
-                    MainThreadPump.EnqueueCriticalMainThreadCoalesced("net:client-connected", () =>
-                    {
-                        if (!IsCurrentNetworkSession())
-                            return;
-                        LobbySession.SetRole(_role);
-                        LobbySession.NotifyRemoteConnected(_role);
-                    });
-                }
+                    if (!IsCurrentNetworkSession())
+                        return;
+                    LobbySession.SetRole(_role);
+                    LobbySession.NotifyRemoteConnected(_role);
+                });
             }
             return true;
         }
@@ -623,7 +625,7 @@ public sealed partial class NetNode
                 int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedReadyId))
             {
                 var effectiveId = forceSenderId ? senderId : parsedReadyId;
-                if (effectiveId.HasValue)
+                if (effectiveId is >= 1 and <= PartyLimits.MaxPlayers)
                 {
                     var ready = string.Equals(parts[1], "1", StringComparison.Ordinal);
                     lock (_sync)
@@ -654,7 +656,7 @@ public sealed partial class NetNode
                 effectiveId = senderId;
 
             ParseCoopStatePayload(coopPayload, out var coopId, out var hasContinueSave);
-            if (effectiveId.HasValue)
+            if (effectiveId is >= 1 and <= PartyLimits.MaxPlayers)
             {
                 lock (_sync)
                 {
@@ -720,7 +722,7 @@ public sealed partial class NetNode
         }
         if (line.StartsWith("CT1|", StringComparison.Ordinal))
         {
-            if (line.Length <= 512 && (_role != NetRole.Host || (senderId is >= 2 and <= 4 && IsHostClientHandshakeComplete(senderId.Value))))
+            if (line.Length <= 512 && (_role != NetRole.Host || (senderId is >= 2 and <= PartyLimits.MaxPlayers && IsHostClientHandshakeComplete(senderId.Value))))
             {
                 string body = line[4..].TrimEnd('\r','\n');
                 PendingRescue?.Admit(line, body);
@@ -801,7 +803,7 @@ public sealed partial class NetNode
             skin = ClampProtocolText(skin, MaxIdentityFieldChars);
             if (forceSenderId)
                 effectiveId = senderId;
-            if (effectiveId.HasValue)
+            if (effectiveId is >= 1 and <= PartyLimits.MaxPlayers)
             {
                 int primaryId;
                 lock (_sync)
@@ -846,7 +848,7 @@ public sealed partial class NetNode
             skinHead = ClampProtocolText(skinHead, MaxIdentityFieldChars);
             if (forceSenderId)
                 effectiveId = senderId;
-            if (effectiveId.HasValue)
+            if (effectiveId is >= 1 and <= PartyLimits.MaxPlayers)
             {
                 int primaryId;
                 lock (_sync)
@@ -909,13 +911,13 @@ public sealed partial class NetNode
             {
                 if (partsLevel.Length != 2 ||
                     !int.TryParse(partsLevel[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out var seat) ||
-                    seat is < 1 or > 4) return true;
+                    seat is < 1 or > PartyLimits.MaxPlayers) return true;
                 parsedId = seat;
             }
             var levelValue = partsLevel[^1];
             if (string.IsNullOrWhiteSpace(levelValue) || levelValue.Length > MaxIdentityFieldChars) return true;
             var effectiveId = forceSenderId ? senderId : parsedId ?? senderId;
-            if (effectiveId is >= 1 and <= 4)
+            if (effectiveId is >= 1 and <= PartyLimits.MaxPlayers)
             {
                 lock (_sync)
                 {
@@ -950,7 +952,7 @@ public sealed partial class NetNode
             if (!TryParseRoomPayload(payload, out var parsedId, out var roomLevelValue, out var roomIdValue))
                 return true;
             var effectiveId = forceSenderId ? senderId : parsedId ?? senderId;
-            if (effectiveId is >= 1 and <= 4)
+            if (effectiveId is >= 1 and <= PartyLimits.MaxPlayers)
             {
                 lock (_sync)
                 {
@@ -977,7 +979,7 @@ public sealed partial class NetNode
             var effectiveId = parsedId ?? senderId;
             if (forceSenderId)
                 effectiveId = senderId;
-            if (effectiveId.HasValue)
+            if (effectiveId is >= 1 and <= PartyLimits.MaxPlayers)
             {
                 lock (_sync)
                 {
@@ -1006,7 +1008,7 @@ public sealed partial class NetNode
             var effectiveId = parsedId ?? senderId;
             if (forceSenderId)
                 effectiveId = senderId;
-            if (effectiveId.HasValue)
+            if (effectiveId is >= 1 and <= PartyLimits.MaxPlayers)
             {
                 lock (_sync)
                 {
@@ -1031,7 +1033,7 @@ public sealed partial class NetNode
             if (!TryParseWeaponPayload(payload, false, out var parsedId, out var kind, out var slot,
                     out var permanentId, out var ammo, out _)) return true;
             var effectiveId = forceSenderId ? senderId : parsedId ?? senderId;
-            if (effectiveId is >= 1 and <= 4)
+            if (effectiveId is >= 1 and <= PartyLimits.MaxPlayers)
             {
                 lock (_sync)
                 {
@@ -1059,7 +1061,7 @@ public sealed partial class NetNode
             if (!TryParseWeaponPayload(payload, true, out var parsedId, out var kind, out var slot,
                     out var permanentId, out var ammo, out var action)) return true;
             var effectiveId = forceSenderId ? senderId : parsedId ?? senderId;
-            if (effectiveId is >= 1 and <= 4)
+            if (effectiveId is >= 1 and <= PartyLimits.MaxPlayers)
             {
                 lock (_sync)
                 {
@@ -1082,7 +1084,7 @@ public sealed partial class NetNode
             if (!PlayerHealthFrame.TryParse(line.AsSpan(3), out var parsedId, out var health))
                 return true;
             var effectiveId = forceSenderId ? senderId : parsedId ?? senderId;
-            if (effectiveId is >= 1 and <= 4)
+            if (effectiveId is >= 1 and <= PartyLimits.MaxPlayers)
             {
                 lock (_sync)
                 {
@@ -1390,7 +1392,8 @@ public sealed partial class NetNode
         {
             if (forceSenderId && senderId.HasValue)
                 remoteId = senderId.Value;
-            if (!PositionWire.Valid(cx,cy,positionLevelId,positionSequence)) return true;
+            if (remoteId is < 1 or > PartyLimits.MaxPlayers ||
+                !PositionWire.Valid(cx,cy,positionLevelId,positionSequence)) return true;
             int forwardDir = dir;
             lock (_sync)
             {

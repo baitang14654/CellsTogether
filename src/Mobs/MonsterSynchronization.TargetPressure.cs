@@ -12,7 +12,7 @@ public partial class MobsSynchronization
     private sealed class Attention
     {
         internal long CheckAt;
-        internal readonly (double Damage,long At,long Lease)[] Hits=new (double,long,long)[5];
+        internal readonly (double Damage,long At,long Lease)[] Hits=new (double,long,long)[PartyLimits.Slots];
         internal NetNode? Session;
         internal Level? Level;
         internal int Room=-1;
@@ -67,7 +67,7 @@ public partial class MobsSynchronization
 
     private static bool IsNamedCombatParticipant(Mob mob,Entity? e,NetNode n,int id)
     {
-        return id is >=1 and <=4 && e!=null && SameNativeMobLevel(e._level,mob._level) &&
+        return id is >=1 and <=PartyLimits.MaxPlayers && e!=null && SameNativeMobLevel(e._level,mob._level) &&
             IsPreservablePlayerCombatTargetForMob(mob,e) && SameThreatRoom(mob,e) &&
             ModEntry.Instance?.IsKnownPeerWorldDivergent(n,id)!=true;
     }
@@ -171,7 +171,7 @@ public partial class MobsSynchronization
 
     private static void RememberHit(Mob mob,int peer,int hitPoints)
     {
-        if(peer is <1 or >4 || hitPoints<=0 || mob.destroyed ||
+        if(peer is <1 or >PartyLimits.MaxPlayers || hitPoints<=0 || mob.destroyed ||
             LobbySession.NetRef is not {IsAlive:true,LeadsEnemyActions:true} n)return;
         var entity=ResolveHostPlayerCombatEntity(peer);
         if(!IsNamedCombatParticipant(mob,entity,n,peer))return;
@@ -193,7 +193,7 @@ public partial class MobsSynchronization
 
     private static long UpdateChaseAndForgetInvalid(Mob mob,Attention state,NetNode n,Entity? current,long now)
     {
-        for(int id=1;id<=4;id++)
+        for(int id=1;id<=PartyLimits.MaxPlayers;id++)
         {
             var hit=state.Hits[id];
             if(hit.Lease!=0 && (hit.Lease!=n.MobLease(id) ||

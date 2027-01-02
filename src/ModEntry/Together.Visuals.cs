@@ -106,10 +106,11 @@ public partial class ModEntry
         if (IsRemoteKingTransitionActive || IsRemoteKingCreationBlocked || me == null || ghost.destroyed) return;
         try
         {
-            var slot = Array.IndexOf(clients,ghost);
+            var slot = FindGhostSlot(ghost);
             if (slot < 0 || _pendingClientDisposeTicks.ContainsKey(slot) || SilentGhost(ghost)) return;
             int peer = clientIds[slot];
-            if (peer <= 0 || _remoteDowned.ContainsKey(peer) || ghost._level != me._level || ghost.spr == null || ghost.spr.destroyed || ghost.spr.lib == null || ghost.spr == me.spr) return;
+            if (peer <= 0 || _remoteDowned.ContainsKey(peer) || !SameNativeProxy(ghost._level,me._level) ||
+                ghost.spr == null || ghost.spr.destroyed || ghost.spr.lib == null || SameNativeProxy(ghost.spr,me.spr)) return;
             var now = Environment.TickCount64;
             var current = ghost.spr.groupName?.ToString() ?? "";
             // Render can run between a level change and the next visual cleanup.
@@ -130,8 +131,10 @@ public partial class ModEntry
                 ghost.spr.y = v!.Lift is {} lift && now - v.Updated <= 500
                     ? Interaction.InteractionSync.RiderDisplayY(me,lift.Left,lift.Top,rLastX[slot],rLastY[slot])
                     : rLastY[slot];
-            if (!valid && !TogetherCombat.AirPose(raw) && !receivedPose.Contains(peer)) return;
-            var group = movement.TryGetValue(peer,out var motion) ? motion.Resolve(valid ? raw : "jump",now) : raw;
+            movement.TryGetValue(peer,out var motion);
+            if (!valid && !TogetherCombat.AirPose(raw) && !receivedPose.Contains(peer) &&
+                (motion?.Walking(now)!=true || ghost.isOutOfGame || me._level.game?.curCine!=null || IsInMenu(peer)))return;
+            var group = motion?.Resolve(valid ? raw : "jump",now) ?? raw;
             if (!valid && group=="jump") return;
             var name = group.AsHaxeString();
             var lib = ghost.spr.lib;
@@ -146,7 +149,11 @@ public partial class ModEntry
             int frame = valid && group == raw ? Math.Clamp(v!.State.Frame,0,count-1) : (int)(now/80%count);
             // KingSkin runs its own animation controller even while standing at a
             // network position. Stop the old track before setting the authoritative frame.
-            if (ghost.spr._animManager is {} anim && !anim.suspended) anim.suspend();
+            if (ghost.spr._animManager is {} anim)
+            {
+                if(SameNativeProxy(anim,me.spr?._animManager))return;
+                if(!anim.suspended)anim.suspend();
+            }
             var stop=true;
             if (!receivedPose.Contains(peer) || ghost.spr.groupName?.ToString()!=name.ToString())
                 ghost.spr.set(lib,name,Ref<int>.From(ref frame),Ref<bool>.From(ref stop));
@@ -186,7 +193,7 @@ public partial class ModEntry
 
     private void TrackThrown(Entity entity,string icon = "")
     {
-        if (entity == null || entity == me || _net?.IsAlive != true || devices.Count >= 48) return;
+        if (entity == null || IsLocalShotOwner(entity) || _net?.IsAlive != true || devices.Count >= 48) return;
         if (!devices.TryGetValue(entity,out var visual)) devices.Add(entity,new(++deviceSequence,icon));
         else if (visual.Icon.Length==0 && icon.Length>0) visual.Icon=icon;
     }
@@ -194,7 +201,7 @@ public partial class ModEntry
     private void CheckLaunch(Grenade obj)
     {
         if (obj is RepeledGrenade || _net?.IsAlive!=true || me==null) return;
-        if (obj is GrenadeSkill || obj.parent==me) TrackThrown(obj);
+        if (obj is GrenadeSkill || IsLocalShotOwner(obj.parent)) TrackThrown(obj);
         else TrackHostileShot(obj,obj.parent,2);
     }
 
@@ -252,12 +259,12 @@ public partial class ModEntry
         Hook__GrenadeSkill.__constructor__ += (orig,obj,hero,item) =>
         {
             orig(obj,hero,item);
-            if (hero == me) TrackThrown(obj,item?._itemData?.icon?.ToString() ?? "");
+            if (SameNativeProxy(hero,me)) TrackThrown(obj,item?._itemData?.icon?.ToString() ?? "");
         };
         Hook__Active.__constructor__ += (orig,obj,hero,x,y,item) =>
         {
             orig(obj,hero,x,y,item);
-            if (hero == me && _net?.IsAlive == true && devices.Count < 48)
+            if (SameNativeProxy(hero,me) && _net?.IsAlive == true && devices.Count < 48)
                 TrackThrown(obj,item?._itemData?.icon?.ToString() ?? "");
         };
         dc.en.Hook__Rod.__constructor__+=(orig,obj,l,x,y,power,last)=>
@@ -284,7 +291,7 @@ public partial class ModEntry
         {
             orig(obj,source,power);
             if (obj is RepeledGrenade) return;
-            if (source != null && (source == me || devices.ContainsKey(source))) TrackThrown(obj);
+            if (source != null && (IsLocalShotOwner(source) || devices.ContainsKey(source))) TrackThrown(obj);
             else TrackHostileShot(obj,source,2);
         };
     }
@@ -462,18 +469,18 @@ public partial class ModEntry
     // pictures to its occupants. Never create those sprites on the main map.
     private void RelayParkedVisual(NetNode n,int sender,string[] p)
     {
-        if (sender is <2 or >4 || assignments[sender] is not {Owner:1,Count:>=2} group ||
+        if (sender is <2 or >PartyLimits.MaxPlayers || assignments[sender] is not {Owner:1,Count:>=2} group ||
             group.Contains(1) || !ConfirmedSeatMember(n,group,sender) ||
             !CoopWorldScope.Matches(FingerprintScope(group.World),p[1]) ||
             !int.TryParse(p[2],out int author) || author!=sender || !CoopVisual.Read(p,out var frame)) return;
-        for (int id=2;id<=4;id++)
+        for (int id=2;id<=PartyLimits.MaxPlayers;id++)
             if (id!=sender && group.Contains(id) && ConfirmedSeatMember(n,group,id))
                 n.SendTogetherTo(id,$"{p[0]}|{p[1]}|{author}|{frame.Wire}");
     }
 
     private void ReceiveVisual(NetNode n,int sender,string[] p)
     {
-        if (IsRemoteKingTransitionActive || !int.TryParse(p[2],out var peer) || peer is <1 or >4 ||
+        if (IsRemoteKingTransitionActive || !int.TryParse(p[2],out var peer) || peer is <1 or >PartyLimits.MaxPlayers ||
             peer == n.id || !CoopVisual.Read(p,out var image)) return;
         if (n.LocalSeat is {Delegated:true} seat)
         {
@@ -533,8 +540,7 @@ public partial class ModEntry
         {
             if (!TryGetClientIndex(_net!.id,peer,out int slot)) return;
             var ghost = clients[slot];
-            if (clientIds[slot] != peer || ghost == null || ghost.destroyed || ghost._level != me._level || ghost.spr?.lib == null ||
-                ghost.spr == me.spr || ghost.spr.destroyed || _remoteDowned.ContainsKey(peer)) return;
+            if (clientIds[slot] != peer || ghost == null) return;
             ApplyPeerFrame(ghost);
             return;
         }
@@ -679,7 +685,7 @@ public partial class ModEntry
             {
                 var c=clients[slot];
                 int peer=clientIds[slot];
-                if (c==null || c.destroyed || c._level!=me._level || c.isOutOfGame || _remoteDowned.ContainsKey(peer)
+                if (c==null || c.destroyed || !SameNativeProxy(c._level,me._level) || c.isOutOfGame || _remoteDowned.ContainsKey(peer)
                     || c.spr is {destroyed:false} || !displays.TryGetValue((peer,0),out var pose) ||
                     now-pose.Updated>750 || Math.Abs(c.cx-me.cx)>25 || Math.Abs(c.cy-me.cy)>18) continue;
                 if (c.spr!=null) c.disposeGfx();

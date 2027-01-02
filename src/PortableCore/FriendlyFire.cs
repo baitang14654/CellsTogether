@@ -39,7 +39,7 @@ internal readonly record struct PartyHit(long Run,long Revision,long Seat,long I
         Span<long> v=stackalloc long[11];
         for(int i=0;i<v.Length;i++)if(!FireRule.Number(p[i+1],out v[i]))return null;
         if(v[0]!=rule.Run || v[1]!=rule.Revision || v[2]<=0 || v[3]<=0 ||
-           v[4] is <1 or >4 || v[5] is <1 or >4 || v[4]==v[5] || v[6]<=0 ||
+           v[4] is <1 or >PartyLimits.MaxPlayers || v[5] is <1 or >PartyLimits.MaxPlayers || v[4]==v[5] || v[6]<=0 ||
            v[7] is <1 or >3 || v[8] is <1 or >100000000 || v[9]>2000000 || v[10]>2000000 ||
            (host ? sender!=v[4] || sender==1 : sender!=1 || local!=v[5] || local==1))return null;
         return new(v[0],v[1],v[2],v[3],(int)v[4],(int)v[5],v[6],(FireKind)v[7],(int)v[8],(int)v[9],(int)v[10]);
@@ -47,7 +47,7 @@ internal readonly record struct PartyHit(long Run,long Revision,long Seat,long I
 
     internal bool Current(FireRule rule,long seat,int mask,long hostNow)=>
         rule.Enabled && Run==rule.Run && Revision==rule.Revision && Seat==seat && seat>0 &&
-        From is >=1 and <=4 && To is >=1 and <=4 && From!=To && (mask&(1<<From))!=0 && (mask&(1<<To))!=0 &&
+        From is >=1 and <=PartyLimits.MaxPlayers && To is >=1 and <=PartyLimits.MaxPlayers && From!=To && (mask&(1<<From))!=0 && (mask&(1<<To))!=0 &&
         Damage is >0 and <=100000000 && Serial>0 && Issued>0 && hostNow>=Issued &&
         hostNow-Issued<FireRule.EchoLimit;
 

@@ -157,7 +157,7 @@ public partial class ModEntry
         if(ArenaProgressGroup(n) is not {} group)return;
         string line=SceneWire.Arena(actorEpoch,group.Epoch,action,cue);
         if(!n.IsHost){n.SendTogether(line);return;}
-        for(int id=2;id<=4;id++)
+        for(int id=2;id<=PartyLimits.MaxPlayers;id++)
             if(group.Contains(id) && id!=except && ConfirmedSeatMember(n,group,id))n.SendTogetherTo(id,line);
     }
 
@@ -165,13 +165,13 @@ public partial class ModEntry
     {
         if(p[0]=="meet"){ReceiveGathering(n,sender,p);return true;}
         if(p[0]!="arenaState")return false;
-        if(n.IsHost && sender is >=2 and <=4 && assignments[sender] is {Delegated:true,Count:>=2} branch)
+        if(n.IsHost && sender is >=2 and <=PartyLimits.MaxPlayers && assignments[sender] is {Delegated:true,Count:>=2} branch)
         {
             // The host can be waiting at spawn or in a different fight.
             // Verify the sender and forward only to confirmed members of this grid.
             if(ConfirmedSeatMember(n,branch,sender) && !IsKnownPeerWorldDivergent(n,sender) &&
                SceneWire.Allows(p,true,sender,actorEpoch,branch,branch.World.Map,BossDeathCineTypeNames.Contains))
-                for(int peer=2;peer<=4;peer++)
+                for(int peer=2;peer<=PartyLimits.MaxPlayers;peer++)
                     if(peer!=sender && branch.Contains(peer) && ConfirmedSeatMember(n,branch,peer) &&
                        !IsKnownPeerWorldDivergent(n,peer))n.SendTogetherTo(peer,string.Join('|',p));
             if(!branch.HostedArena || n.LocalSeat!=branch || IsKnownPeerWorldDivergent(n,sender))return true;

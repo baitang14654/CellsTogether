@@ -38,7 +38,7 @@ public partial class ModEntry
                 n.IsHost && source != n.id && !ConfirmedSeatMember(n,group,source) ||
                 strikeLedger.Observe(group,actorEpoch,n.id,source,mob,uid,before,after,serial,now) is not {} award)
                 return;
-            for (int id = 1; id <= 4; id++)
+            for (int id = 1; id <= PartyLimits.MaxPlayers; id++)
             {
                 if (!award.Includes(id) || award.Finisher == 0 && !award.FirstFocus(id)) continue;
                 if (id == n.id) ApplyTeamStrike(n,award,now);
@@ -108,7 +108,7 @@ public partial class ModEntry
             strikeShown = award.Serial;
             bool assist = award.Finisher != 0 && award.Finisher != n.id;
             string title = award.Finisher == 0 ? "集火" : assist ? "助攻" : "联手击破";
-            string partners = string.Join(" · ",Enumerable.Range(1,4)
+            string partners = string.Join(" · ",Enumerable.Range(1,PartyLimits.MaxPlayers)
                 .Where(id => award.Includes(id) && id != n.id).Select(id => "P" + id));
             string note = assist ? $"P{award.Finisher} 完成击杀" : award.Finisher == 0 ? $"与 {partners}" : partners + " 助攻";
             int accent = award.Finisher == 0 ? 0x83E7E0 : assist ? 0xA4D2FF : 0xFFDA86;

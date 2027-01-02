@@ -23,7 +23,7 @@ public partial class ModEntry
             world=seat.World; x=other.X; y=other.Y;
             return true;
         }
-        if(_net!=n || !n.IsHost || id is <2 or >4 || n.CombatPlayerLease(id)==0 || !LobbySession._inActualRun ||
+        if(_net!=n || !n.IsHost || id is <2 or >PartyLimits.MaxPlayers || n.CombatPlayerLease(id)==0 || !LobbySession._inActualRun ||
             IsRecoveryBarrierBlocking(n) || me?._level is not {destroyed:false} here ||
             !SameNativeProxy(here.game?.curLevel,here) || worldWitnessNet!=n ||
             !worldPeerWitnesses.TryGetValue(id,out var peer) || requireReady && !peer.Ready ||
@@ -83,7 +83,7 @@ public partial class ModEntry
     // A sleeping branch has its own set of participants. Its HP authority
     // can still be the host even when the host is not a participant.
     internal int ResidentParty(int peer,NativeWorldWitness world) =>
-        peer is >=2 and <=4 && assignments[peer] is {Owner:1} seat &&
+        peer is >=2 and <=PartyLimits.MaxPlayers && assignments[peer] is {Owner:1} seat &&
         seat.Contains(peer) && seat.World.SameGrid(world) ? seat.Count : 0;
 
     internal bool IsClientAwayFromHostInResidentBranch(NetNode n,NativeWorldWitness local) =>

@@ -49,7 +49,7 @@ public partial class ModEntry
         }
     }
 
-    private readonly MarkerView?[] signalMarkers=new MarkerView?[5];
+    private readonly MarkerView?[] signalMarkers=new MarkerView?[PartyLimits.Slots];
 
     private void ClearSignalMarkers()
     {
@@ -108,14 +108,14 @@ public partial class ModEntry
             var display=DisplayStamp.Read(scene);
             if(!display.Valid)return;
             double scale=display.View.Scale;
-            Span<SignalPlacement> placed=stackalloc SignalPlacement[3];
-            Span<PlayerLabelBounds> labels=stackalloc PlayerLabelBounds[4];
+            Span<SignalPlacement> placed=stackalloc SignalPlacement[PartyLimits.MaxGuests];
+            Span<PlayerLabelBounds> labels=stackalloc PlayerLabelBounds[PartyLimits.MaxPlayers];
             int labelCount=0;
             foreach(var b in GhostHero.LabelBounds)
                 labels[labelCount++]=new(level.toGlobalX((int)Math.Floor(b.Left)),level.toGlobalY((int)Math.Floor(b.Top)),
                     level.toGlobalX((int)Math.Ceiling(b.Right)),level.toGlobalY((int)Math.Ceiling(b.Bottom)));
             int count=0;
-            for(int id=1;id<=4;id++)
+            for(int id=1;id<=PartyLimits.MaxPlayers;id++)
             {
                 var item=rescueMarkers[id] ?? signalMarkers[id];
                 if(item==null)continue;
@@ -172,7 +172,7 @@ public partial class ModEntry
             // A fallback must survive a missing HUD, expired seat, failed render
             // or an occluded marker. Never show two arrows to the same body.
             foreach (var (peer,cine) in _remoteDownedCines)
-                if (peer is >= 1 and <= 4)
+                if (peer is >= 1 and <= PartyLimits.MaxPlayers)
                     cine.SetRescuePlateVisible(rescueMarkers[peer]?.Plate is {parent:not null,visible:true,alpha:>0});
         }
     }

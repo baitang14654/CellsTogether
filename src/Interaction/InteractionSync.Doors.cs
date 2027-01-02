@@ -212,7 +212,7 @@ public partial class InteractionSync
     private static bool IsAnyPlayerNearby(Level level, double doorX, double doorY)
     {
         var hero = ModEntry.me;
-        if (hero != null && hero._level == level)
+        if (hero != null && ModEntry.SameNativeProxy(hero._level,level))
         {
             if (IsEntityAliveForProximity(hero))
             {
@@ -229,7 +229,7 @@ public partial class InteractionSync
             var client = ModEntry.clients[i];
             if (client == null)
                 continue;
-            if (client._level != level)
+            if (!ModEntry.SameNativeProxy(client._level,level))
                 continue;
             if (!IsEntityAliveForProximity(client))
                 continue;
@@ -601,7 +601,7 @@ public partial class InteractionSync
                 }
                 if (!_doorHadAutoClose.TryGetValue(door, out var hadAutoClose) || !hadAutoClose)
                     continue;
-                if (door._level != level)
+                if (!ModEntry.SameNativeProxy(door._level,level))
                     continue;
 
                 var (doorX, doorY) = GetDoorStableAnchor(door);

@@ -51,7 +51,7 @@ namespace DeadCellsMultiplayerMod
 
             if (instance._localFakeDead || instance.LocalCombatSheltered)
                 return true;
-            for(int peer=1;peer<=4;peer++)
+            for(int peer=1;peer<=PartyLimits.MaxPlayers;peer++)
                 if(instance.IsInMenu(peer) && _net!=null && instance.IsActiveCombatPeerOnCurrentGrid(_net,peer))return true;
 
             if (instance._remoteDowned.Count == 0)

@@ -18,7 +18,7 @@ internal readonly record struct ViewportLayout(double Width,double Height)
 
     internal const double MaxScale=3.2;
     internal double Scale => Math.Clamp(Math.Min(Width/1360.0,Height/790.0),.97,MaxScale);
-    // The lobby reserves a row of four 172-unit character cards plus
+    // The lobby reserves four 172-unit character columns plus
     // the menu on the left. Keep the two clickable regions separate.
     internal double MenuScale => Math.Min(Math.Max(1,Width)/1450.0,
         Math.Clamp(Math.Min(Width/1630.0,Height/940.0),.78,MaxScale));

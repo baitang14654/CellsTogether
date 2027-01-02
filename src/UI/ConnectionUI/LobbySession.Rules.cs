@@ -14,7 +14,7 @@ internal static partial class LobbySession
     private static int LobbyCount(NetNode n)
     {
         RefreshPlayersDisplayFromNetwork();
-        return Math.Clamp(n.IsHost?1+NetNode.ConnectedClientCount:_playersDisplay.Count,1,4);
+        return Math.Clamp(n.IsHost?1+NetNode.ConnectedClientCount:_playersDisplay.Count,1,PartyLimits.MaxPlayers);
     }
 
     private static string LifeTitle(LifeClass kind)=>kind switch { LifeClass.Elite=>"精英",LifeClass.Boss=>"Boss",_=>"小怪" };

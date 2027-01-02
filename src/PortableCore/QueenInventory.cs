@@ -14,7 +14,7 @@ internal readonly record struct QueenPick(int Peer,int Visual,QueenObject Kind)
         QueenObject.Grenade=>"disableGrenade",QueenObject.Turret=>"destroyTurret",
         QueenObject.Pet or QueenObject.Owl or QueenObject.PetMob=>"killPet",_=>""
     };
-    internal bool Valid=>Peer is >=1 and <=4 && Visual is >0 and <=10000000 && Skill.Length>0;
+    internal bool Valid=>Peer is >=1 and <=PartyLimits.MaxPlayers && Visual is >0 and <=10000000 && Skill.Length>0;
     internal int? Pack()=>Valid?0x20000000|((int)Kind<<26)|((Peer-1)<<24)|Visual:null;
     internal static bool Read(int? marker,string skill,int owner,out QueenPick pick)=>
         ReadVisual(marker,skill,out pick) && pick.Peer!=owner;

@@ -217,7 +217,7 @@ public partial class MobsSynchronization
     private static void ReplayTick(MamaTick b,ClientMobAttackIntent intent,long seq,double x,double y,
         Action<ClientMobAttackIntent> replay)
     {
-        if(seq<=0 || intent.RequiresTargetInArea || intent.TargetUserId is <1 or >4 ||
+        if(seq<=0 || intent.RequiresTargetInArea || intent.TargetUserId is <1 or >PartyLimits.MaxPlayers ||
            !IsClient(LobbySession.NetRef) || IsMobCulledLocally(b))return;
         BossStateSync.TryGetLastSyncedBossPhase(b,out int hostPhase);
         if(!EarlyArenaCue.Read(intent.SkillId,intent.Data,hostPhase,out int kind,out int phase,out int value) ||

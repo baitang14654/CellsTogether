@@ -80,10 +80,10 @@ public partial class ModEntry
     internal int OpeningArenaPeer(NetNode n,dc.en.Mob mob,long now)
     {
         if(openingArena is not {} a)return 0;
-        if(now>a.Until || !n.IsHost || a.Level!=me?._level || a.Level.destroyed ||
+        if(now>a.Until || !n.IsHost || !SameNativeProxy(a.Level,me?._level) || a.Level.destroyed ||
            a.Lease<=0 || n.CombatPlayerLease(a.Peer)!=a.Lease)
         {openingArena=null;return 0;}
-        if(mob._level!=a.Level || a.Level.boss!=mob || a.Level.game.curCine is {destroyed:false})return 0;
+        if(!SameNativeProxy(mob._level,a.Level) || !SameNativeProxy(a.Level.boss,mob) || a.Level.game.curCine is {destroyed:false})return 0;
         return a.Peer;
     }
 

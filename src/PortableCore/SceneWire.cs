@@ -23,7 +23,7 @@ internal static class SceneWire
     public static bool Report(StoryBallot poll,string[] p,long run,CombatSeat group,
         int peer,long lease,long observed,long now)
     {
-        if(peer is <2 or >4 || lease<=0 || lease!=observed || !group.Contains(peer) ||
+        if(peer is <2 or >PartyLimits.MaxPlayers || lease<=0 || lease!=observed || !group.Contains(peer) ||
             p.Length is not (4 or 6) || !Current(p,run,group) ||
             !long.TryParse(p[3],out long instance) || instance<=0)return false;
         if(p[0]=="watchEnd" && p.Length==4)
@@ -51,7 +51,7 @@ internal static class SceneWire
     }
 
     public static bool Advances(StoryBallot.Tally prior,StoryBallot.Tally next)=>
-        next.Round>0 && next.Total is >=2 and <=4 && next.Yes>=0 && next.Yes<=next.Total &&
+        next.Round>0 && next.Total is >=2 and <=PartyLimits.MaxPlayers && next.Yes>=0 && next.Yes<=next.Total &&
         (next.Round>prior.Round || next.Round==prior.Round && next.Yes>=prior.Yes && next.Total==prior.Total);
 
     public static string Arena(long run,long seat,string action,string cue)=>
@@ -62,7 +62,7 @@ internal static class SceneWire
     {
         if(p.Length!=5 || p[0]!="arenaState" || !Current(p,run,group) ||
            !group.Contains(group.Owner) || group.Delegated && (group.Contains(1) && !group.HostedArena || group.World.Map!=area) ||
-           (host ? sender is <2 or >4 || !group.Contains(sender) : sender!=1))return false;
+           (host ? sender is <2 or >PartyLimits.MaxPlayers || !group.Contains(sender) : sender!=1))return false;
         bool fromOwner=!host || group.Delegated && sender==group.Owner;
         return p[3] switch
         {

@@ -144,7 +144,7 @@ public partial class MobsSynchronization
             if(skill==HarpyFlightCue.Start && FlightActor(h) is {} live)harpyFlights.Remove(live);
             return skill==HarpyFlightCue.Aim;
         }
-        if(i.RequiresTargetInArea || i.TargetUserId is <1 or >4 || i.AttackDir is not (-1 or 1) ||
+        if(i.RequiresTargetInArea || i.TargetUserId is <1 or >PartyLimits.MaxPlayers || i.AttackDir is not (-1 or 1) ||
            seq<=0 || !IsClient(LobbySession.NetRef) || IsMobCulledLocally(h))return true;
         var clean=new ClientMobAttackIntent(skill,false,null,i.TargetUserId,i.AttackDir);
         if(skill==HarpyFlightCue.Start)

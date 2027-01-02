@@ -6,7 +6,7 @@ internal static class TogetherRules
     {
         id=branch=x=y=0;
         return p.Length is (7 or 8 or 9 or 10) &&
-            p[0]=="loc" && int.TryParse(p[1],out id) && id is >=1 and <=4 && id!=self &&
+            p[0]=="loc" && int.TryParse(p[1],out id) && id is >=1 and <=PartyLimits.MaxPlayers && id!=self &&
             (p.Length is 7 or 8 || !host && id==1 && sender==1 &&
                 int.TryParse(p[7],out _) && int.TryParse(p[8],out var run) && run>0) &&
             (p.Length is 7 or 9 || p[^1] is "0" or "1") &&
@@ -138,7 +138,7 @@ internal static class TogetherRules
     // or unknown roster always lets the simulation advance.
     internal static bool PauseOnlyMap(bool menu,bool inScene,bool ready,int local,int members,int menus,int down)
     {
-        if(!menu || inScene || !ready || local is <1 or >4 || (members & (1<<local))==0)return false;
+        if(!menu || inScene || !ready || local is <1 or >PartyLimits.MaxPlayers || (members & (1<<local))==0)return false;
         return (members & ~((1<<local)|menus|down))==0;
     }
 

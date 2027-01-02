@@ -17,7 +17,7 @@ public sealed class GhostLabelManager : IGhostRenderer
 
     // Snapshot the most recently placed name/speech bounds in level coordinates.
     // Reproject with the current camera so a scrolling scene cannot leave a stale screen rect.
-    private readonly PlayerLabelBounds[] occupied = new PlayerLabelBounds[4];
+    private readonly PlayerLabelBounds[] occupied = new PlayerLabelBounds[PartyLimits.MaxPlayers];
     private int occupiedCount;
     internal ReadOnlySpan<PlayerLabelBounds> Occupied=>occupied.AsSpan(0,occupiedCount);
 
@@ -38,7 +38,22 @@ public sealed class GhostLabelManager : IGhostRenderer
 
         var normalizedText = NormalizeText(text);
 
-        if (_labels.TryGetValue(entity, out var existing))
+        // After a door the same live hero can arrive in a new managed wrapper.
+        // Move the key too, so retiring the previous wrapper leaves the name intact.
+        if (!_labels.TryGetValue(entity, out var existing))
+        {
+            dc.Entity? previous = null;
+            foreach (var owner in _labels.Keys)
+            {
+                if (!ModEntry.SameNativeProxy(owner, entity)) continue;
+                previous = owner;
+                break;
+            }
+            if (previous != null && _labels.Remove(previous, out existing))
+                _labels.Add(entity, existing);
+        }
+
+        if (existing != null)
         {
             if (existing.IsAttached && ModEntry.SameNativeProxy(entity.spr,existing.Anchor))
             {
@@ -58,7 +73,7 @@ public sealed class GhostLabelManager : IGhostRenderer
     private Point? origin,end;
     private readonly record struct Projection(dc.pr.Level Level,dc.h2d.Object Hud,
         double Density,double Left,double Top,double UnitX,double UnitY,
-        double ZoomX,double ZoomY,double CameraX,double CameraY);
+        double ZoomX,double ZoomY,double CameraX,double CameraY,DisplayStamp Stage);
 
     private Projection? ReadProjection()
     {
@@ -75,7 +90,28 @@ public sealed class GhostLabelManager : IGhostRenderer
         double ux=(end.x-origin.x)/stage.Width,uy=(end.y-origin.y)/stage.Height;
         if(!(ux>0 && uy>0 && double.IsFinite(ux) && double.IsFinite(uy)))return null;
         return new(level,hud,stage.View.Scale,origin.x,origin.y,ux,uy,
-            camera.scaleX,camera.scaleY,camera.x,camera.y);
+            camera.scaleX,camera.scaleY,camera.x,camera.y,stage);
+    }
+
+    // v35 #2147, #4552. The local jump/head prompt is a separate UI flow.
+    // Its position and size depend on the key binding, animation and zoom.
+    // Reuse the projection points and read its finished layout once per frame.
+    private PlayerLabelBounds? TutorialBounds(in Projection view)
+    {
+        if(ModEntry.me is not {destroyed:false,tutoTip:{destroyed:false,visible:true,
+            root:{visible:true,parent:not null},f:{visible:true,alpha:>.05,parent:not null} flow} tip} hero ||
+            !ModEntry.SameNativeProxy(hero,tip.e) || !ModEntry.SameNativeProxy(view.Level,tip.level) ||
+            origin is not {} a || end is not {} b)return null;
+        double width=flow.calculatedWidth,height=flow.calculatedHeight;
+        if(!(width>0 && height>0))return null;
+        a.x=a.y=0;
+        b.x=width;b.y=height;
+        flow.localToGlobal(a);
+        flow.localToGlobal(b);
+        if(!(b.x>a.x && b.y>a.y))return null;
+        double x=view.Stage.Left+view.CameraX,y=view.Stage.Top+view.CameraY;
+        return new((a.x-x)/view.ZoomX,(a.y-y)/view.ZoomY,
+            (b.x-x)/view.ZoomX,(b.y-y)/view.ZoomY);
     }
 
     internal void Clear()
@@ -93,6 +129,15 @@ public sealed class GhostLabelManager : IGhostRenderer
         if (_labels.Count == 0) return;
 
         var view=ReadProjection();
+        // Labels live on the sharp HUD layer above the world blur. Keep their
+        // anchors, but don't paint player names across the attribute choices.
+        bool showNames=ModEntry.Instance?.ScrollDialogOpen!=true;
+        var prompt=showNames && view is {} active ? TutorialBounds(active) : null;
+        // v35 #10044 / #931. A focused scroll can have its pickup panel
+        // immediately above the jump key. Its tooltip survives hide (#932).
+        bool panelAbove=prompt.HasValue && view is {} local &&
+            ModEntry.me?.focused is {destroyed:false,largeTip:{destroyed:false,visible:true}} focus &&
+            ModEntry.SameNativeProxy(focus._level,local.Level);
         double targetScale=view?.Density??_scaleProvider.GetNicknameScale();
         _staleLabels.Clear();
         int count=0;
@@ -111,13 +156,13 @@ public sealed class GhostLabelManager : IGhostRenderer
             }
 
             var spr=entity.spr;
-            bool visible=spr.visible && spr.alpha>0.05 && spr.parent!=null &&
+            bool visible=showNames && spr.visible && spr.alpha>0.05 && spr.parent!=null &&
                 (view is {} scene?ModEntry.SameNativeProxy(entity._level,scene.Level):!state.OnHud);
             state.Show(visible);
             if(!visible)continue;
 
             var earlier=occupied.AsSpan(0,count);
-            var rect=view is {} screen?Project(spr,state,screen,earlier):
+            var rect=view is {} screen?Project(spr,state,screen,earlier,prompt,panelAbove):
                 PositionLabel(entity,state,targetScale,earlier);
             if(count<occupied.Length)occupied[count++]=rect;
         }
@@ -152,15 +197,17 @@ public sealed class GhostLabelManager : IGhostRenderer
     }
 
     private static PlayerLabelBounds Project(dc.h2d.Object spr,GhostLabelState state,
-        in Projection view,ReadOnlySpan<PlayerLabelBounds> earlier)
+        in Projection view,ReadOnlySpan<PlayerLabelBounds> earlier,PlayerLabelBounds? prompt,bool panelAbove)
     {
         state.Bind(view.Hud);
         var (width,height)=state.Measure(view.Density);
         // Use the sprite that is riding the platform, not a delayed network
         // position. Only clearance depends on its animation or scale.
         double x=spr.x,bottom=spr.y+LabelYOffset*Math.Clamp(Math.Abs(spr.scaleY),.5,2);
-        var bounds=PlayerLabelBounds.Place(x,bottom,width/view.ZoomX,height/view.ZoomY,earlier);
-        double center=Math.Round(x*view.ZoomX+view.CameraX);
+        var area=new PlayerLabelBounds(-view.CameraX/view.ZoomX,-view.CameraY/view.ZoomY,
+            (view.Stage.Width-view.CameraX)/view.ZoomX,(view.Stage.Height-view.CameraY)/view.ZoomY);
+        var bounds=PlayerLabelBounds.PlaceInView(x,bottom,width/view.ZoomX,height/view.ZoomY,earlier,area,prompt,panelAbove);
+        double center=Math.Round((bounds.Left+bounds.Right)*.5*view.ZoomX+view.CameraX);
         double top=Math.Round(bounds.Top*view.ZoomY+view.CameraY);
         state.PlaceOnHud(view.Left+center*view.UnitX,view.Top+top*view.UnitY,view.UnitX,view.UnitY);
         return bounds;

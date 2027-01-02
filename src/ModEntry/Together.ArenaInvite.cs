@@ -6,7 +6,7 @@ namespace DeadCellsMultiplayerMod;
 
 public partial class ModEntry
 {
-    private readonly ArenaInvite?[] forwardedEntry = new ArenaInvite?[5];
+    private readonly ArenaInvite?[] forwardedEntry = new ArenaInvite?[PartyLimits.Slots];
     private ArenaInvite? lastEntry, pendingEntry;
     private long entryUntil;
     private bool entryRequested;
@@ -41,7 +41,7 @@ public partial class ModEntry
             SendCurrentTravelLocation(n,seat.World.Map,0);
             if(n.IsHost)
             {
-                for(int id=2;id<=4;id++)
+                for(int id=2;id<=PartyLimits.MaxPlayers;id++)
                     if(seat.Contains(id) && ConfirmedSeatMember(n,seat,id))n.SendTogetherTo(id,call.Encode());
             }
             else n.SendTogether(call.Encode());
@@ -51,7 +51,7 @@ public partial class ModEntry
 
     private void ReceiveArenaInvite(NetNode n, int sender, string[] p)
     {
-        if (!FreeRoutes || !LobbySession._inActualRun || sender is <1 or >4) return;
+        if (!FreeRoutes || !LobbySession._inActualRun || sender is <1 or >PartyLimits.MaxPlayers) return;
         var seat = n.IsHost ? assignments[sender] : n.LocalSeat;
         if (seat == null || ArenaInvite.Read(p, seat, actorEpoch, sender, n.id) is not {} call) return;
         if (n.IsHost)
@@ -61,7 +61,7 @@ public partial class ModEntry
                 !TryGetAuthorityPeer(n,sender,out var world,out int x,out int y,false) ||
                 !seat.World.SameGrid(world) || !call.Near(x,y)) return;
             forwardedEntry[sender] = call;
-            for (int i = 2; i <= 4; i++)
+            for (int i = 2; i <= PartyLimits.MaxPlayers; i++)
                 if (i != sender && seat.Contains(i) && ConfirmedSeatMember(n,seat,i))
                     n.SendTogetherTo(i, call.Encode());
             if (!seat.Contains(1)) return;

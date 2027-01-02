@@ -11,8 +11,8 @@ public partial class ModEntry
         internal readonly WorldRecoveryGate Gate=gate;
         internal readonly string[] Pages=ProgressPages.Encode(payload,gate.Ticket.Epoch,"wpage").ToArray();
         internal readonly long[] Leases=leases;
-        internal readonly int[] PageIndex=new int[5];
-        internal readonly long[] PageAt=new long[5];
+        internal readonly int[] PageIndex=new int[PartyLimits.Slots];
+        internal readonly long[] PageAt=new long[PartyLimits.Slots];
         internal long OfferAt;
     }
 
@@ -36,9 +36,9 @@ public partial class ModEntry
     private GuestWorldBarrier? guestBarrier;
     private long barrierEpoch,finishedBarrierEpoch,guestBarrierWaitingUntil,barrierNextStart;
     private readonly WorldMismatchWindow[] barrierObservations=
-        [new(),new(),new(),new(),new()];
-    private readonly long[] barrierObservationLeases=new long[5];
-    private readonly (long Start,long First,long Seq)[] stuckAtCommittedDoor=new (long,long,long)[5];
+        Enumerable.Range(0,PartyLimits.Slots).Select(_=>new WorldMismatchWindow()).ToArray();
+    private readonly long[] barrierObservationLeases=new long[PartyLimits.Slots];
+    private readonly (long Start,long First,long Seq)[] stuckAtCommittedDoor=new (long,long,long)[PartyLimits.Slots];
     private (long Until,long SendAt,string Data)? barrierTerminal;
     private (NetNode Net,long After,long Until,NativeWorldWitness Previous)? supersededRecovery;
     [ThreadStatic] private static bool s_applyFrozenCheckpoint;
@@ -82,7 +82,7 @@ public partial class ModEntry
     private static int CurrentRecoveryPeers(NetNode n,HostWorldBarrier? session=null)
     {
         int peers=0;
-        for(int i=2;i<=4;i++)
+        for(int i=2;i<=PartyLimits.MaxPlayers;i++)
         {
             var lease=n.CombatPlayerLease(i);
             if(lease!=0 && (session==null || session.Leases[i]==lease))peers|=WorldRecoveryTicket.Bit(i);
@@ -111,8 +111,8 @@ public partial class ModEntry
         if(n.GetNativeWorldRecipe(room,local.Run,parent) is not {} r ||
             local.Branch==0 && local.Map==parent && (r.Seed!=local.Seed || r.Layout!=local.Layout) ||
             !MobSync.TryCapturePausedMobCheckpoint(level,local.Generation,out var payload,out int count))return false;
-        var leases=new long[5];
-        for(int i=2;i<=4;i++)leases[i]=n.CombatPlayerLease(i);
+        var leases=new long[PartyLimits.Slots];
+        for(int i=2;i<=PartyLimits.MaxPlayers;i++)leases[i]=n.CombatPlayerLease(i);
         var ticket=new WorldRecoveryTicket(++barrierEpoch,room,local,peers,repairs,parent,r.Serial,
             NativeWorldRecipe.Digest(payload),count,Manual:manualPeers!=0);
         if(!ticket.IsValid)return false;
@@ -150,7 +150,7 @@ public partial class ModEntry
         var native=CurrentNativeWorld(me?._level);
         var stable=(TravelReady || DownedWorldReady) && crossing==null && !AwaitingScroll && native.IsValid;
         int wrong=0,stuck=0;
-        for(int i=2;i<=4;i++)
+        for(int i=2;i<=PartyLimits.MaxPlayers;i++)
         {
             long lease=n.CombatPlayerLease(i);
             if(lease!=barrierObservationLeases[i])
@@ -206,6 +206,11 @@ public partial class ModEntry
             foreach(var w in barrierObservations)w.Clear();
             hostBarrier=null;
             nextRoomDetailBroadcast=nextWorldInterHeartbeatMs=0;
+            if(t.Manual && t.Target.SameGrid(current))
+            {
+                RefreshLocalPartyState(n);
+                if(n.DrivesCombat)MobSync.RefreshCombatRoster(n,current.Generation);
+            }
             Logger.Information("[WorldBarrier] Host resumed ticket={Epoch} verified={Verified} unrepaired={Unrepaired} absence={Missing}",
                 t.Epoch,ready,unrepaired,live.Gate.MissingPause(connected));
             MultiplayerUI.PushSystemMessage(unrepaired==0?"世界核验完成，继续游戏。":
@@ -216,9 +221,9 @@ public partial class ModEntry
         {
             live.OfferAt=now+440;
             var offer=t.Wire();
-            for(int id=2;id<=4;id++)if((connected&t.Peers&WorldRecoveryTicket.Bit(id))!=0)n.SendTogetherTo(id,offer);
+            for(int id=2;id<=PartyLimits.MaxPlayers;id++)if((connected&t.Peers&WorldRecoveryTicket.Bit(id))!=0)n.SendTogetherTo(id,offer);
         }
-        for(int id=2;id<=4;id++)
+        for(int id=2;id<=PartyLimits.MaxPlayers;id++)
         {
             int bit=WorldRecoveryTicket.Bit(id);
             if((t.Repairs&connected&live.Gate.Paused&~live.Gate.Verified&bit)==0 || now<live.PageAt[id])continue;
@@ -235,7 +240,7 @@ public partial class ModEntry
         EnsureWorldBarrierSession(n);
         if(n.IsHost)
         {
-            if(hostBarrier is {} active && sender is >=2 and <=4)
+            if(hostBarrier is {} active && sender is >=2 and <=PartyLimits.MaxPlayers)
                 active.Gate.Accept(p,sender,active.Leases,n.CombatPlayerLease(sender));
             return true;
         }
@@ -307,6 +312,7 @@ public partial class ModEntry
         worldRecoveryTarget=default;
         worldDoorReservation=null;
         n.ClearMobSyncQueues();
+        if(g.Ticket.Manual)RefreshLocalPartyState(n);
         Logger.Information("[WorldBarrier] Guest resumed ticket={Epoch} restored={Restored}",seq,g.Restore);
         MultiplayerUI.PushSystemMessage("世界核验完成，继续游戏。",6,1);
         return true;

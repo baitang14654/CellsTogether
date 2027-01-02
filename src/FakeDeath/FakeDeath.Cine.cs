@@ -54,7 +54,7 @@ namespace DeadCellsMultiplayerMod
                    _net.IsAlive &&
                    me != null &&
                    lostBody != null &&
-                   ReferenceEquals(lostBody, me);
+                   SameNativeProxy(lostBody, me) && (ReferenceEquals(lostBody, me) || lostBody.__uid==me.__uid);
         }
 
         private bool SuppressVanillaHeroDeathCinematic(Hero? lostBody, dc.GameCinematic? cine)
@@ -68,7 +68,7 @@ namespace DeadCellsMultiplayerMod
             try
             {
                 var game = dc.pr.Game.Class.ME;
-                if (game != null && cine != null && ReferenceEquals(game.curCine, cine))
+                if (game != null && cine != null && SameNativeProxy(game.curCine, cine))
                     game.curCine = null;
             }
             catch
@@ -187,7 +187,7 @@ namespace DeadCellsMultiplayerMod
                 _scratchActiveCorpseIds.Add(state.UserId);
 
                 // Keep an existing body. A spectator can also witness a later
-                // fall in a three- or four-player room. A wipe needs no new cine.
+                // fall in a larger room. A wipe needs no new cine.
                 RemoteDownedCorpse? cine = null;
                 if (_remoteDownedCines.TryGetValue(state.UserId, out var existingCine) && existingCine != null)
                     cine = existingCine;
@@ -248,7 +248,7 @@ namespace DeadCellsMultiplayerMod
         private bool IsOtherRescueBranch(int peer)
         {
             if (_net is not { IsAlive: true } n || n != personalNet || n != travelSession ||
-                actorEpoch <= 0 || peer is < 1 or > 4 || n.id == peer ||
+                actorEpoch <= 0 || peer is < 1 or > PartyLimits.MaxPlayers || n.id == peer ||
                 !locations.TryGetValue(peer, out var at))
                 return false;
             var group = n.IsHost ? assignments[peer] : n.LocalSeat;
@@ -319,7 +319,7 @@ namespace DeadCellsMultiplayerMod
             try
             {
                 if (!unusable && me?._level != null && client._level != null &&
-                    !ReferenceEquals(client._level, me._level))
+                    (!SameNativeProxy(client._level, me._level) || client._level.__uid != me._level.__uid))
                 {
                     unusable = true;
                 }

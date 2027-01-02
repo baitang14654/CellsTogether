@@ -49,7 +49,7 @@ internal readonly record struct RuneHandoff(RuneOffer Drop,CombatSeat Before,int
     {
         if(run<=0 || Drop.Run!=run || Before.Epoch!=Drop.Seat || next.Epoch<=Before.Epoch ||
            next.MapOwner==Before.MapOwner || !next.World.SameGrid(Before.World) || !next.World.IsValid ||
-           Witness!=peer || peer is <2 or >4 || Lease<=0 || Lease!=lease ||
+           Witness!=peer || peer is <2 or >PartyLimits.MaxPlayers || Lease<=0 || Lease!=lease ||
            !Before.Contains(peer) || !next.Contains(peer) || now-Seen is <0 or >Window ||
            !TogetherRules.SharedRune(Drop.Key) || (stock&TogetherRules.RoomRuneBit(Drop.Key))!=0)return null;
         return Drop with {Seat=next.Epoch};
@@ -84,7 +84,7 @@ internal sealed class RuneExchange<T> where T:class
     internal Ground? Request(string[] fields,long run,CombatSeat group,long ownerLease,int picker,
         NativeWorldWitness world,int x,int y,long now)
     {
-        if(fields.Length!=4 || fields[0]!="runeTake" || run<=0 || picker is <2 or >4 ||
+        if(fields.Length!=4 || fields[0]!="runeTake" || run<=0 || picker is <2 or >PartyLimits.MaxPlayers ||
            !group.Contains(picker) || !world.SameGrid(group.World) ||
            !long.TryParse(fields[1],out long scope) || scope!=run ||
            !long.TryParse(fields[2],out long epoch) || epoch!=group.Epoch ||

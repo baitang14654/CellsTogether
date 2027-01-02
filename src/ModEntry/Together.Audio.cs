@@ -8,8 +8,8 @@ namespace DeadCellsMultiplayerMod;
 public partial class ModEntry
 {
     private readonly Queue<(PartySound Sound,long Received)> pendingSounds=[];
-    private readonly SoundWindow[] soundWindows=[new(),new(),new(),new(),new()];
-    private readonly PartyLifeSounds[] lifeSounds=[new(),new(),new(),new(),new()];
+    private readonly SoundWindow[] soundWindows=Enumerable.Range(0,PartyLimits.Slots).Select(_=>new SoundWindow()).ToArray();
+    private readonly PartyLifeSounds[] lifeSounds=Enumerable.Range(0,PartyLimits.Slots).Select(_=>new PartyLifeSounds()).ToArray();
     private int soundSerial,localCueSerial;
     private long soundWarning;
     private readonly Dictionary<string,Sound?> gameSounds=new(StringComparer.Ordinal);
@@ -260,7 +260,7 @@ public partial class ModEntry
     private void RoutePartySound(NetNode n,CombatSeat group,PartySound sound)
     {
         string? packet=null;
-        for(int id=2;id<=4;id++)
+        for(int id=2;id<=PartyLimits.MaxPlayers;id++)
         {
             if(id==sound.Actor || !group.Contains(id) || !ConfirmedSeatMember(n,group,id))continue;
             n.SendTogetherTo(id,packet??=sound.Encode());
@@ -270,7 +270,7 @@ public partial class ModEntry
     private void ReceivePartySound(NetNode n,int sender,string[] p)
     {
         if(n!=_net || personalNet!=n || actorEpoch<=0 || !n.IsAlive || !LobbySession._inActualRun ||
-           sender is <1 or >4)return;
+           sender is <1 or >PartyLimits.MaxPlayers)return;
         long now=Environment.TickCount64;
         // A host in another biome still routes between the two guests on
         // this exact floor. The host's local mixer never receives that cue.
@@ -291,7 +291,7 @@ public partial class ModEntry
     private void ReceiveLifeSound(NetNode n,TeamStatus card,long now)
     {
         int id=card.Player;
-        if(id is <1 or >4 || id==n.id)return;
+        if(id is <1 or >PartyLimits.MaxPlayers || id==n.id)return;
         try
         {
             var group=RescueGroup(n,id);

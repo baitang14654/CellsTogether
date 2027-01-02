@@ -28,7 +28,7 @@ internal static class RoomDlc
 // departure nor a new arrival can change the inputs to native generation.
 internal sealed class RoomContent
 {
-    private readonly int[] peers=[-1,-1,-1,-1,-1];
+    private readonly int[] peers=Enumerable.Repeat(-1, PartyLimits.Slots).ToArray();
     private int shared;
     private int frozen=-1;
     internal int Installed { get; }
@@ -41,7 +41,7 @@ internal sealed class RoomContent
     {
         lock(peers)
         {
-            if(id is <2 or >4 || !RoomDlc.IsMask(installed) ||
+            if(id is <2 or >PartyLimits.MaxPlayers || !RoomDlc.IsMask(installed) ||
                peers[id]>=0 && peers[id]!=installed ||
                frozen>=0 && !RoomDlc.Covers(installed,frozen))return false;
             peers[id]=installed;
@@ -52,7 +52,7 @@ internal sealed class RoomContent
 
     internal void Leave(int id)
     {
-        if(id is <2 or >4)return;
+        if(id is <2 or >PartyLimits.MaxPlayers)return;
         lock(peers)
         {
             peers[id]=-1;

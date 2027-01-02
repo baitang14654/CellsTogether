@@ -20,7 +20,7 @@ internal static class PickupWire
     // Authenticate the peer, placement and level in ReceiveKey. At the wire
     // boundary, bind the request to that peer's witnessed floor and attempt.
     internal static bool KeyScope(string[] p,int sender,long actor,string witnessed)=>
-        sender is >=2 and <=4 && Current(p,actor) && CoopWorldScope.Matches(witnessed,p[2]);
+        sender is >=2 and <=PartyLimits.MaxPlayers && Current(p,actor) && CoopWorldScope.Matches(witnessed,p[2]);
 
     internal static bool RequestPage(string[] p,long now,long due)=>
         p.Length==3 && p[0]=="keyAskV2" && now>=due;
@@ -88,7 +88,7 @@ internal static class PickupWire
             if(receipt.DropId>0)line+=$"|{receipt.DropId}";
             // Only the first live result can retire a matching local attempt
             // and play its pickup cue. Ordinary replay never includes this.
-            if(receipt.Type=="key" && picker is >=2 and <=4)line+=$"|{picker}|{requestX}|{requestY}";
+            if(receipt.Type=="key" && picker is >=2 and <=PartyLimits.MaxPlayers)line+=$"|{picker}|{requestX}|{requestY}";
         }
         return line;
     }

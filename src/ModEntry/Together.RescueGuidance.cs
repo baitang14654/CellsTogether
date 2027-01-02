@@ -4,15 +4,15 @@ namespace DeadCellsMultiplayerMod;
 
 public partial class ModEntry
 {
-    private readonly MarkerView?[] rescueMarkers = new MarkerView?[5];
-    private readonly long[] farDownSeen = new long[5];
+    private readonly MarkerView?[] rescueMarkers = new MarkerView?[PartyLimits.Slots];
+    private readonly long[] farDownSeen = new long[PartyLimits.Slots];
     private long nextRescueScan, nextRemoteRescueScan;
 
     private void ResetGuidance()
     {
         ClearRescueMarkers();
         Array.Clear(farDownSeen);
-        for(int i=1;i<=4;i++)MultiplayerUI.ShowPartyHint(i,PartyHint.Clear);
+        for(int i=1;i<=PartyLimits.MaxPlayers;i++)MultiplayerUI.ShowPartyHint(i,PartyHint.Clear);
         nextRemoteRescueScan=0;
     }
 
@@ -29,7 +29,7 @@ public partial class ModEntry
         if(!FreeRoutes || now<nextRemoteRescueScan || _localFakeDead || LocalMenuOpen || typing ||
             !TravelReady || actorEpoch<=0 || !TryGetCurrentVisibilityContext(out var area,out var branch))return;
         nextRemoteRescueScan=now+250;
-        for(int id=1;id<=4;id++)
+        for(int id=1;id<=PartyLimits.MaxPlayers;id++)
         {
             if(id==n.id || RecentCard(id,now) is not {Down:>0} card || farDownSeen[id]==card.Down ||
                card.Run!=personalRoomSeed || !locations.TryGetValue(id,out var loc) ||
@@ -61,7 +61,7 @@ public partial class ModEntry
         }
         if(now<nextRescueScan)return;
         nextRescueScan=now+120;
-        for(int id=1;id<=4;id++)
+        for(int id=1;id<=PartyLimits.MaxPlayers;id++)
         {
             var prior=rescueMarkers[id];
             if(id!=n.id && _remoteDowned.TryGetValue(id,out var body) &&

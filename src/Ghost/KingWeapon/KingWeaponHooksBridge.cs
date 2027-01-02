@@ -21,7 +21,7 @@ public partial class ModEntry
         if(_inventorySyncGuard)
             return orig(self, i);
 
-        if(me != null && ReferenceEquals(self, me.inventory))
+        if(IsLocalInventory(self))
             inventItem = i;
 
         var result = orig(self, i);

@@ -23,7 +23,7 @@ internal readonly record struct PersonalChannel(string World,int Seed,long Epoch
         World.Length>0 && Seed>0 && p[1]==World && Number(p[2],out long seed) && seed==Seed;
 
     internal bool Hello(string[] p,int sender) =>
-        Host && sender is >=2 and <=4 && p is ["actorHello",_,_,_] && Slot(p) && Hex(p[3],40);
+        Host && sender is >=2 and <=PartyLimits.MaxPlayers && p is ["actorHello",_,_,_] && Slot(p) && Hex(p[3],40);
 
     internal static bool MayBind(int sender,long lease,string token,
         IReadOnlyDictionary<int,(long Lease,string Key)> peers,Func<int,long> current)
@@ -61,7 +61,7 @@ internal readonly record struct PersonalChannel(string World,int Seed,long Epoch
         bool permitted=p[0] switch
         {
             "actorLoad"=>!Host && sender==1,
-            "actorState"=>Host && sender is >=2 and <=4 && epoch==Epoch,
+            "actorState"=>Host && sender is >=2 and <=PartyLimits.MaxPlayers && epoch==Epoch,
             "actorTrade" or "tradeFeed"=>!Host && sender==1 && epoch==Epoch,
             _=>false
         };
@@ -73,12 +73,12 @@ internal readonly record struct PersonalChannel(string World,int Seed,long Epoch
 
     internal bool Request(string[] p,int sender)
     {
-        if(!Host || sender is <2 or >4 || Epoch<=0 || p.Length is <4 or >6 || p[0]!="tradeReq" ||
+        if(!Host || sender is <2 or >PartyLimits.MaxPlayers || Epoch<=0 || p.Length is <4 or >6 || p[0]!="tradeReq" ||
            !Number(p[1],out long epoch) || epoch!=Epoch)return false;
         return p[2] switch
         {
             "retry" or "cancel"=>p.Length==4 && Hex(p[3],32),
-            "start" or "give" or "flask"=>p.Length==5 && Number(p[3],out long peer) && peer is >=1 and <=4 &&
+            "start" or "give" or "flask"=>p.Length==5 && Number(p[3],out long peer) && peer is >=1 and <=PartyLimits.MaxPlayers &&
                 peer!=sender && (p[2]=="flask"?p[4]=="-":Hex(p[4],24)),
             "join"=>p.Length==5 && Hex(p[3],32) && (p[4]=="-" || Hex(p[4],24)),
             "accept"=>p.Length==6 && Hex(p[3],32) && Hex(p[4],24) && Hex(p[5],64),
@@ -155,7 +155,7 @@ internal sealed record TradeView(string Id,int Partner,string Phase,TradeMode Mo
     FlaskStock? Stock=null,int Delta=0)
 {
     internal bool ValidFor(int player) =>
-        PersonalChannel.Hex(Id,32) && Partner is >=1 and <=4 && player!=Partner &&
+        PersonalChannel.Hex(Id,32) && Partner is >=1 and <=PartyLimits.MaxPlayers && player!=Partner &&
         Enum.IsDefined(Mode) && Delta is >=-1 and <=1 && Stock is not {Valid:false} &&
         (Own==null || PersonalProfile.ValidGear(Own)) && (Other==null || PersonalProfile.ValidGear(Other)) &&
         Phase is "invite" or "waiting" or "confirm" or "cancel" or "done" &&

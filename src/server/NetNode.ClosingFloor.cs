@@ -6,11 +6,11 @@ public sealed partial class NetNode
     // Only unconsumed, authenticated, canonical deaths. Stored on this NetNode,
     // never forwarded and never returned to ReadTogether or a replacement lease.
     private readonly record struct ClosingDeath(PublishedSeat Grant,FloorSpawn Site,long At,string Line);
-    private readonly List<ClosingDeath>?[] closingDeaths=new List<ClosingDeath>?[5];
+    private readonly List<ClosingDeath>?[] closingDeaths=new List<ClosingDeath>?[PartyLimits.Slots];
     private const int ClosingDeathLimit=32;
 
     // Called only after observing this lease transition to zero.
-    internal bool HasClosingDeaths(int id)=>id is >=2 and <=4 &&
+    internal bool HasClosingDeaths(int id)=>id is >=2 and <=PartyLimits.MaxPlayers &&
         Volatile.Read(ref closingDeaths[id]) is {Count:>0};
 
     private static bool FreshFloorPeer(CombatSeat seat,WorldPeerFrame? peer,long now)=>
@@ -20,7 +20,7 @@ public sealed partial class NetNode
     // No game object, native callback or room mutation runs on the reader thread.
     private void ObserveClosingDeath(int id,string line,NetworkStream? tcp,SteamClientConnection? steam)
     {
-        if(id is <2 or >4 || line.Length>512 || !line.StartsWith("CT1|floorHP|",StringComparison.Ordinal) ||
+        if(id is <2 or >PartyLimits.MaxPlayers || line.Length>512 || !line.StartsWith("CT1|floorHP|",StringComparison.Ordinal) ||
            !line.EndsWith("|0",StringComparison.Ordinal) || !IsHost || !IsCurrentNetworkSession() ||
            combatSeats[id] is not {Lease:>0,Actor:>0,Seat:{Delegated:true,World.Branch:0}} grant ||
            CombatPlayerLease(id)!=grant.Lease)return;
@@ -60,7 +60,7 @@ public sealed partial class NetNode
     // keep the receipt. A successful Put is already idempotent.
     internal void ForgetClosingDeath(int id,string data)
     {
-        if(id is <2 or >4 || !data.EndsWith("|0",StringComparison.Ordinal))return;
+        if(id is <2 or >PartyLimits.MaxPlayers || !data.EndsWith("|0",StringComparison.Ordinal))return;
         lock(_clientsLock)
             if(closingDeaths[id] is {} rows)
                 for(int i=rows.Count-1;i>=0;i--)
@@ -73,7 +73,7 @@ public sealed partial class NetNode
     internal FloorSpawn[] TakeClosingDeaths(int id,long lease,CombatSeat seat,long actor,
         NativeWorldWitness here,WorldPeerFrame peer)
     {
-        if(id is <2 or >4 || !IsHost || !IsCurrentNetworkSession())return [];
+        if(id is <2 or >PartyLimits.MaxPlayers || !IsHost || !IsCurrentNetworkSession())return [];
         List<ClosingDeath>? rows;
         lock(_clientsLock)
         {

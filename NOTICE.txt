@@ -1,4 +1,4 @@
-Cells Together / 共生 1.0.36
+Cells Together / 共生 1.0.37
 Based on DeadCellsMultiplayerMod by Alexey and contributors.
 The upstream MIT license is included in LICENSE.
 https://github.com/vaiserYT/DeadCellsMultiplayerMod

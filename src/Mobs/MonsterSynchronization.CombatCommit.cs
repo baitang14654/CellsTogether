@@ -636,14 +636,14 @@ public partial class MobsSynchronization
             // packet. The per-actor receive watermark already deduplicates
             // it, so do not turn a short throw cooldown into a lost axe.
             bool axe=sequence>0 && i.SkillId=="@oldcc:throw" && !i.RequiresTargetInArea &&
-                i.TargetUserId is >=1 and <=4 && i.AttackDir is (-1 or 1) &&
+                i.TargetUserId is >=1 and <=PartyLimits.MaxPlayers && i.AttackDir is (-1 or 1) &&
                 m is HauntedArmor {throwAtk:{owner:Mob owner} throwing} && BeastArenaAdd(m) &&
                 throwing.id?.ToString()==skill && IsSameNativeEntity(m,owner);
             // #20658 binds a distinct rampageSkl. It can complete directly
             // with no preceding @oldprep. A fresh ordered release within the
             // 6500 ms expiry belongs to a new strike, even in a rapid chain.
             bool rampage=sequence>0 && i.SkillId=="@oldcc:rampage" && !i.RequiresTargetInArea &&
-                i.TargetUserId is >=1 and <=4 && i.AttackDir is (-1 or 1) &&
+                i.TargetUserId is >=1 and <=PartyLimits.MaxPlayers && i.AttackDir is (-1 or 1) &&
                 m is Werewolf {rampageSkl:{owner:Mob attacker} rush} && BeastArenaAdd(m) &&
                 rush.id?.ToString()==skill && IsSameNativeEntity(m,attacker);
             bool release=axe || rampage;

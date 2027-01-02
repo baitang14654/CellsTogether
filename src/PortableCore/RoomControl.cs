@@ -31,11 +31,14 @@ internal enum LifeClass { Ordinary, Elite, Boss }
 internal readonly record struct RoomHealth(double Mobs,double Bosses,double Elites=0,int FirePercent=0,long Revision=0)
 {
     internal const double Min=.25, Max=8;
+    // The manual setting is still capped at 8x. Automatic elite and boss
+    // health follows the existing +2x per additional participant curve.
+    internal const double MaxAutomaticBoss=1+2*(PartyLimits.MaxPlayers-1);
     internal static RoomHealth FromPreferences(double mobs,double bosses) =>
         new(mobs==1?0:mobs,bosses==1?0:bosses);
 
     internal static double Automatic(LifeClass kind,int players) =>
-        1+(Math.Clamp(players,1,4)-1)*(kind==LifeClass.Ordinary?.25:2.0);
+        1+(Math.Clamp(players,1,PartyLimits.MaxPlayers)-1)*(kind==LifeClass.Ordinary?.25:2.0);
     internal double Override(LifeClass kind)=>kind switch
     {
         LifeClass.Elite=>Elites, LifeClass.Boss=>Bosses,_=>Mobs

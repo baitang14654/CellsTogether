@@ -85,7 +85,7 @@ public partial class ModEntry
     private bool CanTradeLocal(NetNode n)=>n.IsAlive && LobbySession._inActualRun && !IsRemoteKingTransitionActive &&
         !_localFakeDead && !AwaitingScroll && !ChoosingPerk && !UsingCollector && !IsRecoveryBarrierBlocking(n) &&
         !IsJoinPlacementPending(n) && following==0 && me is {destroyed:false,life:>0} &&
-        me._level?.game is {curCine:null} g && g.curLevel==me._level && actorEpoch>0 &&
+        me._level?.game is {curCine:null} g && SameNativeProxy(g.curLevel,me._level) && actorEpoch>0 &&
         (n.IsHost || personalRestored) && TradeBagCanRoundTrip();
 
     private bool TradeBagCanRoundTrip()
@@ -109,7 +109,7 @@ public partial class ModEntry
 
     private bool TryTradePair(NetNode n,int a,int b)
     {
-        if(!n.IsHost || a is <1 or >4 || b is <1 or >4 || a==b || me==null ||
+        if(!n.IsHost || a is <1 or >PartyLimits.MaxPlayers || b is <1 or >PartyLimits.MaxPlayers || a==b || me==null ||
            !SyncPersonalRoom(n) || actorEpoch<=0 || !MayMergeNativeWorld(n))return false;
         int peer=a==1?b:a;
         if(assignments[peer] is not {} group || !group.Contains(a) || !group.Contains(b))return false;
@@ -547,7 +547,7 @@ public partial class ModEntry
 
     private bool ProposeTrade(NetNode n,int peer,TradeMode mode,string? token)
     {
-        if(sealedTrade!=null || TradeSealed || !CanTradeLocal(n) || peer is <1 or >4 || peer==n.id ||
+        if(sealedTrade!=null || TradeSealed || !CanTradeLocal(n) || peer is <1 or >PartyLimits.MaxPlayers || peer==n.id ||
            mode!=TradeMode.Flask && token==null || mode==TradeMode.Flask && ReadStock() is not {Count:>0})
         {MultiplayerUI.PushSystemMessage(mode==TradeMode.Flask?"请选择队友，并确认还有血瓶。":"请选择队友和要给出的装备。",3.5);return false;}
         if(!locations.TryGetValue(peer,out var at) || at.Map!=Area || at.Branch!=CurrentNativeWorld(me?._level).Branch ||
@@ -699,11 +699,12 @@ public partial class ModEntry
                 _=>TradeBagCanRoundTrip()?"先选队友，再选装备或赠送一口血瓶。":"成对或变体装备暂不支持交易。"
             };
             Line(guidance,36,0xBCD1E3,.52);
-            int j=0;
-            foreach(int raw in menuPlayers.Take(3))
+            double step=Math.Min(128,(w-18.0)/Math.Max(1,menuPlayers.Count));
+            for(int j=0;j<menuPlayers.Count;j++)
             {
-                int who=raw;
-                Button(12+j++*128,63,120,$"玩家 {who}",()=>{tradeTarget=who;pauseUiRebuildRequested=true;},tradeTarget==who);
+                int who=menuPlayers[j];
+                Button(12+j*step,63,step-6,step<96?$"P{who}":$"玩家 {who}",
+                    ()=>{tradeTarget=who;pauseUiRebuildRequested=true;},tradeTarget==who);
             }
         }
         for(int i=0;i<gear.Length;i++)

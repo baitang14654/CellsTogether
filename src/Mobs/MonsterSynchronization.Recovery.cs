@@ -23,7 +23,7 @@ public partial class MobsSynchronization
         var now=Environment.TickCount64;
         foreach(var (m,until) in clientAwaitingKillOwner.ToArray())
         {
-            if(m.destroyed || m._level!=currentLevel) {clientAwaitingKillOwner.Remove(m);continue;}
+            if(m.destroyed || !SameNativeMobLevel(m._level,currentLevel)) {clientAwaitingKillOwner.Remove(m);continue;}
             if(now<until)continue;
             clientAwaitingKillOwner.Remove(m);
             if(m.life<=0)ForceNonBossAuthoritativeDeath(m);

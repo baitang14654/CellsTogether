@@ -29,7 +29,7 @@ public partial class MobsSynchronization
     {
         id=0;
         if(seq<=0 || i.RequiresTargetInArea || i.AttackDir is not (-1 or 1) ||
-           i.TargetUserId is <1 or >4 || !w.initDone || w.destroyed || w.life<=0 ||
+           i.TargetUserId is <1 or >PartyLimits.MaxPlayers || !w.initDone || w.destroyed || w.life<=0 ||
            w.cd?.fastCheck==null || w.spr is not {destroyed:false,_animManager:not null} || w.move==null ||
            LobbySession.NetRef is not {DrivesCombat:false,LocalSeat:{} seat} net || !IsClient(net) ||
            !BeastAllySeat(w,net,seat) || !seat.Contains(i.TargetUserId) ||
@@ -101,7 +101,7 @@ public partial class MobsSynchronization
     private static bool ReplayBeastJump(Werewolf w,ClientMobAttackIntent i,long seq)
     {
         if(i.SkillId is not (WolfPrep or WolfFinish or WolfCancel))return false;
-        if(seq<=0 || i.RequiresTargetInArea || i.TargetUserId is <1 or >4 || i.AttackDir is not (-1 or 1) ||
+        if(seq<=0 || i.RequiresTargetInArea || i.TargetUserId is <1 or >PartyLimits.MaxPlayers || i.AttackDir is not (-1 or 1) ||
            LobbySession.NetRef is not {DrivesCombat:false,LocalSeat:{} seat} net || !IsClient(net) ||
            !BeastAllySeat(w,net,seat) || !w.initDone ||
            w.cd==null || w.spr?._animManager==null || w._level?.map is not {} map ||

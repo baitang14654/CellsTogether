@@ -44,7 +44,7 @@ internal readonly record struct ArenaHealth(string Kind,int Life,int Max,int Bas
     // in the same grant; do not replace the underlying observation.
     internal ArenaHealth ForParty(int players,RoomHealth rules)
     {
-        if(players is <1 or >4 || Basis<=0 || Max<=0 || Life<=0)return this;
+        if(players is <1 or >PartyLimits.MaxPlayers || Basis<=0 || Max<=0 || Life<=0)return this;
         int cap=(int)Math.Clamp(Math.Round(Basis*rules.Factor(LifeClass.Boss,players)),1,int.MaxValue);
         if(cap==Max)return this;
         double fraction=ArenaFrame.Parse(this)?.Fraction ?? Life/(double)Max;
@@ -57,7 +57,7 @@ internal readonly record struct ArenaHealth(string Kind,int Life,int Max,int Bas
     internal bool NearLanding(int x,int y)=>HasLanding && Math.Abs((long)x-LandingX)<=12 && Math.Abs((long)y-LandingY)<=6;
     internal int Percent=>Math.Clamp((int)Math.Ceiling(100d*Life/Math.Max(1,Max)),0,100);
     internal bool Valid=>Life>0 && Life<=Max && Basis>0 && JoinReturnPoint.ValidCell(X,Y) &&
-        Max>=Math.Max(1,Math.Round(Basis*RoomHealth.Min)) && Max<=Basis*RoomHealth.Max &&
+        Max>=Math.Max(1,Math.Round(Basis*RoomHealth.Min)) && Max<=Basis*RoomHealth.MaxAutomaticBoss &&
         (HasLanding || LandingX==0 && LandingY==0) && ArenaFrame.Parse(this)!=null;
     internal bool Matches(string map)=>ArenaFrame.Biome(Kind)==map;
     internal ArenaHealth OpenBarriers()
@@ -84,9 +84,9 @@ internal readonly record struct ArenaView(long Run,long Seat,long Id,long Serial
     int Entered,int Active,int Paying,int Protected,int Down,bool Held,bool Done,bool Busy,ArenaHealth? Health)
 {
     internal int Players=>BitOperations.PopCount((uint)Paying);
-    internal bool Includes(int id)=>id is >=1 and <=4 && (Entered&(1<<id))!=0;
-    internal bool Fighting(int id)=>id is >=1 and <=4 && (Active&(1<<id))!=0;
-    internal bool Shielded(int id)=>id is >=1 and <=4 && (Protected&(1<<id))!=0;
+    internal bool Includes(int id)=>id is >=1 and <=PartyLimits.MaxPlayers && (Entered&(1<<id))!=0;
+    internal bool Fighting(int id)=>id is >=1 and <=PartyLimits.MaxPlayers && (Active&(1<<id))!=0;
+    internal bool Shielded(int id)=>id is >=1 and <=PartyLimits.MaxPlayers && (Protected&(1<<id))!=0;
     internal string Encode()=>FormattableString.Invariant(
         $"pit|{Run}|{Seat}|{Id}|{Serial}|{Gate.Event}|{Gate.X}|{Gate.Y}|{Entered}|{Active}|{Paying}|{Protected}|{Down}|{(Held?1:0)}|{(Done?1:0)}|{(Busy?1:0)}")+
         (Health is {} h?"|"+h.Encode():"");

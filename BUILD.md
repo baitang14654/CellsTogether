@@ -1,6 +1,6 @@
-# 构建共生 1.0.36
+# 构建共生 1.0.37
 
-想和朋友联机，直接使用[发布页](https://github.com/baitang14654/CellsTogether/releases/tag/v1.0.36)的完整版即可。下面是从源码生成模组的步骤。
+想和朋友联机，直接使用[发布页](https://github.com/baitang14654/CellsTogether/releases/tag/v1.0.37)的完整版即可。下面是从源码生成模组的步骤。
 
 在 Windows x64 上安装 [.NET 11 SDK](https://dotnet.microsoft.com/zh-cn/download/dotnet/11.0)。本版使用 11.0.101，运行时为 11.0.1。准备自己拥有的 Steam 版《死亡细胞》v35，以及 [DCCM 35.17.4 的 win-x64.zip](https://github.com/dead-cells-core-modding/core/releases/tag/v35.17.4)。请使用含 MDK 的版本。用这份 DCCM 在游戏目录运行一次，生成 `coremod\cache\GameProxy.dll` 后退出。
 

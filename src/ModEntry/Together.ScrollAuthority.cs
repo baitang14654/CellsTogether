@@ -14,12 +14,12 @@ public partial class ModEntry
 
     private bool requestedDynamicScroll;
     private long nextTakeAttempt,scrollTakeId;
-    private readonly ScrollTakeWindow[] scrollTakes=[new(),new(),new(),new(),new()];
+    private readonly ScrollTakeWindow[] scrollTakes=Enumerable.Range(0,PartyLimits.Slots).Select(_=>new ScrollTakeWindow()).ToArray();
     private bool TryStartLocalScroll(Entity source)
     {
         var kind=Kind(ScrollItem(source));
         if(_net is not {IsAlive:true,id:>0} n || !LobbySession._inActualRun ||
-           !TogetherRules.Scroll(kind) || IsPersonalScrollEntity(source) || source._level!=me?._level)return false;
+           !TogetherRules.Scroll(kind) || IsPersonalScrollEntity(source) || !SameNativeProxy(source._level,me?._level))return false;
         if(IsRemoteKingTransitionActive || _localFakeDead || localScrollRequest!=null ||
            TradeSealed || ChoosingPerk || UsingCollector || following!=0)return true;
         if(!MayMergeNativeWorld(n) || IsJoinPlacementPending(n))
@@ -108,7 +108,7 @@ public partial class ModEntry
         if(CurrentWorldScope==scope)members.Add(1);
         // A downed hero or someone in a menu is still part of the fight.
         // Save their point for later. They cannot initiate or spend while down.
-        for(int id=2;id<=4;id++)
+        for(int id=2;id<=PartyLimits.MaxPlayers;id++)
         {
             if(n.CombatPlayerLease(id)==0)continue;
             if(assignments[id] is {} group && group.World.SameGrid(world))
@@ -149,7 +149,7 @@ public partial class ModEntry
     private bool ReceiveAuthoritativeScroll(NetNode n,int sender,string[] p)
     {
         if(p[0]!="scrollTake")return false;
-        if(!n.IsHost || sender is <2 or >4 || p.Length is not (5 or 6 or 7) || !SyncPersonalRoom(n) ||
+        if(!n.IsHost || sender is <2 or >PartyLimits.MaxPlayers || p.Length is not (5 or 6 or 7) || !SyncPersonalRoom(n) ||
            !PickupWire.Current(p,actorEpoch) ||
            !TryGetAuthorityPeer(n,sender,out var world,out int px,out int py,false) ||
            !PickupWire.ReadTake(p,FingerprintScope(world),out long press,out int dropId))return true;
@@ -165,9 +165,38 @@ public partial class ModEntry
         NotifyScrollBusy(_net,false);
     }
 
+    private void CheckTierWindow(NetNode n,long now)
+    {
+        var ui=choice??resumedPersonalDialog;
+        if(ui==null)return;
+        if(!ui.destroyed)
+        {
+            // Never infer a failed UI from a slow user or a paused game.
+            // Check actual native content after the opening animation.
+            if(now<nextTierCheck || ui.closing || tierPauseGame==null || IsRemoteKingTransitionActive)return;
+            nextTierCheck=now+750;
+            if(ui.root?.parent!=null && ui.controller!=null && ui.tiers is {length:>0})return;
+        }
+        if(SameNativeProxy(ui,choice) && picking is {} receipt)
+        {
+            FinishRound(receipt.Ticket,activeSpot,false);
+            nextScrollStatus=0;
+        }
+        else if(SameNativeProxy(ui,resumedPersonalDialog))
+        {
+            string kind=Kind(ui.ii);
+            if(!ui.closing && (kind=="QuarterUp" || DeferredScrollBook.Eligible(kind)))DelayPersonalPicker(kind);
+            personalTierDialogs.Remove(ui);
+            resumedPersonalDialog=null;
+            DiscardTier(ui,owned:true);
+            if(!AwaitingScroll)NotifyScrollBusy(n,false);
+        }
+    }
+
     private void TickChoice(NetNode n)
     {
         long now=Environment.TickCount64;
+        CheckTierWindow(n,now);
         if(picking!=null)TickSavedChoice(n,now);
         else if(ticket>0 && liveRoundUntil>0 && now>=liveRoundUntil)CancelLocalScroll();
         if(localScrollRequest is {} expired && now>=expired.Until)

@@ -22,7 +22,7 @@ public partial class MobsSynchronization
     private static readonly Dictionary<int,int> residentReportedBranch=[];
     [ThreadStatic] private static int residentDeathOwner;
     [ThreadStatic] private static Mob? dyingResidentEnemy;
-    internal static bool ResolvingParkedKill => dyingResidentEnemy!=null && residentDeathOwner is >=2 and <=4;
+    internal static bool ResolvingParkedKill => dyingResidentEnemy!=null && residentDeathOwner is >=2 and <=PartyLimits.MaxPlayers;
 
     private static void InstallParkedKillGuards()
     {
@@ -275,7 +275,7 @@ public partial class MobsSynchronization
         ExpireSleepingControls(now);
         if(now<residentNextWire)return;
         residentNextWire=now+480;
-        for(int peer=2;peer<=4;peer++)
+        for(int peer=2;peer<=PartyLimits.MaxPlayers;peer++)
         {
             if(!mod.TryGetHostResidentCombatBranch(n,peer,out var level,out var w,out var px,out var py,requireReady:false,forViewing:true) ||
                GetResidentScope(level,n,w.Generation) is not {} scope)
@@ -385,7 +385,7 @@ public partial class MobsSynchronization
             ApplyAuthoritativeAffectState(r.Index,canonical,r.StatePayload);
         }
         if(dies.Count>0)ApplyIncomingMobDies(dies);
-        if(residentPresentationLevel!=level || residentPresentationGeneration!=gen ||
+        if(!SameNativeMobLevel(residentPresentationLevel,level) || residentPresentationGeneration!=gen ||
            residentPresentationUntil<Environment.TickCount64)
             Log.Information("[MobSync] Applied verified separate branch gen={Gen} live={Count} newlyBound={Bound}",
                 gen,rows.Count(r=>r.Life>0),bind.Count);

@@ -32,7 +32,7 @@ public partial class MobsSynchronization
     private static bool PlaceEyePreview(Beholder b,int? key,long seq,double x,double y,int target,bool area)
     {
         var map=b._level.map;
-        if(seq<=0 || area || target is <1 or >4 || !IsClient(LobbySession.NetRef) ||
+        if(seq<=0 || area || target is <1 or >PartyLimits.MaxPlayers || !IsClient(LobbySession.NetRef) ||
            b.bHidden || b.isDying || IsMobCulledLocally(b) || !EyeOrigin(b,x,y) ||
            !CoopCombatScopeRules.TryUnpackNativeDash(key,map.wid*24,map.hei*24,out _,out _))return false;
         PlaceReplicaFeet(b,x,y);

@@ -1,6 +1,6 @@
 # Cells Together · 共生 | Dead Cells Online Co-op
 
-**English** · [简体中文](README.md) · [Download Full](https://github.com/baitang14654/CellsTogether/releases/download/v1.0.36/CellsTogether-1.0.36-Full.zip) · [Steam Workshop](https://steamcommunity.com/sharedfiles/filedetails/?id=3860823531&l=english) · [What’s new in 1.0.36](https://github.com/baitang14654/CellsTogether/releases/tag/v1.0.36)
+**English** · [简体中文](README.md) · [Download Full](https://github.com/baitang14654/CellsTogether/releases/download/v1.0.37/CellsTogether-1.0.37-Full.zip) · [Steam Workshop](https://steamcommunity.com/sharedfiles/filedetails/?id=3860823531&l=english) · [What’s new in 1.0.37](https://github.com/baitang14654/CellsTogether/releases/tag/v1.0.37)
 
 <img align="right" width="32%" src="src/docs/cover.jpg" alt="A swordsman and an archer strike the Giant’s fist together">
 
@@ -8,7 +8,7 @@
 
 Stuck on a boss? Bring a friend. Too many doors to explore? Split up. Down in the middle of a mob? The friend you saved two rooms ago is already on the way.
 
-**Cells Together brings online co-op to Dead Cells for 2–4 players.** Invite Steam friends, share a room code or play over LAN. Everyone plays their own character, picks their own gear and builds around their favorite stat.
+**Cells Together brings online co-op to Dead Cells for 2–8 players.** Invite Steam friends, share a room code or play over LAN. Everyone plays their own character, picks their own gear and builds around their favorite stat.
 
 [**Start your first run**](#start-your-first-run) · [Menu names and controls](#menu-names-and-controls)
 
@@ -49,10 +49,10 @@ Even if everyone inside goes down, a friend still alive outside may be able to j
 
 ## Start your first run
 
-Everyone needs **Windows x64**, **Dead Cells v35 on Steam**, the [.NET 11 Runtime for Windows x64](https://dotnet.microsoft.com/en-us/download/dotnet/11.0) and **Cells Together 1.0.36**. Older builds can’t join, even with the same protocol number (`35058`).
+Everyone needs **Windows x64**, **Dead Cells v35 on Steam**, the [.NET 11 Runtime for Windows x64](https://dotnet.microsoft.com/en-us/download/dotnet/11.0) and **Cells Together 1.0.37**. Older builds can’t join, even with the same protocol number (`35059`).
 
-1. **Pick one install method.** For a first run, [download Full](https://github.com/baitang14654/CellsTogether/releases/download/v1.0.36/CellsTogether-1.0.36-Full.zip). It includes [DCCM 35.17.4](https://github.com/dead-cells-core-modding/core/releases/tag/v35.17.4). Extract the entire `CellsTogether-1.0.36` folder into your game directory, next to `deadcells.exe` and `res.pak`.
-2. **Launch.** Keep Steam online and run `CellsTogether-1.0.36\Start-Relay.cmd`. Look for **共生 · Cells Together 1.0.36** on the main menu.
+1. **Pick one install method.** For a first run, [download Full](https://github.com/baitang14654/CellsTogether/releases/download/v1.0.37/CellsTogether-1.0.37-Full.zip). It includes [DCCM 35.17.4](https://github.com/dead-cells-core-modding/core/releases/tag/v35.17.4). Extract the entire `CellsTogether-1.0.37` folder into your game directory, next to `deadcells.exe` and `res.pak`.
+2. **Launch.** Keep Steam online and run `CellsTogether-1.0.37\Start-Relay.cmd`. Look for **共生 · Cells Together 1.0.37** on the main menu.
 3. **Host.** Open **Multiplayer (多人游戏)**, create a Steam or LAN room, choose a fresh co-op save slot and pick a route. Try **Stay Together (共同出发)** for your first run.
 4. **Join.** Use a Steam invite, room code or LAN address. Check the available DLC and ready up. The host starts the run.
 
@@ -62,7 +62,7 @@ New runs use the DLC everyone has installed. Joining mid-run or loading a save r
 <summary>Using Steam Workshop or your own DCCM installation?</summary>
 
 - **Workshop** — Follow the [DCCM Workshop setup guide](https://dead-cells-core-modding.github.io/docs/docs/tutorial/install-workshop/), [subscribe to Cells Together](https://steamcommunity.com/sharedfiles/filedetails/?id=3860823531&l=english) and start the game through DCCM. The subscription supplies the mod itself.
-- **Manual DCCM 35.17.4** — [Download Lite](https://github.com/baitang14654/CellsTogether/releases/download/v1.0.36/CellsTogether-1.0.36-Lite.zip), put the `CellsTogether` folder inside `coremod\mods\` and use your DCCM launcher.
+- **Manual DCCM 35.17.4** — [Download Lite](https://github.com/baitang14654/CellsTogether/releases/download/v1.0.37/CellsTogether-1.0.37-Lite.zip), put the `CellsTogether` folder inside `coremod\mods\` and use your DCCM launcher.
 - Load only one copy of the mod. Full uses a separate profile and won’t import existing saves automatically. Keep your previous installation and saves.
 
 </details>
@@ -84,11 +84,11 @@ Some co-op menus and prompts are still in Chinese. Match the labels below to the
 <details>
 <summary>How much health do enemies have?</summary>
 
-| Default HP | 1 player | 2 players | 3 players | 4 players |
-| --- | --- | --- | --- | --- |
-| Regular enemies | ×1 | ×1.25 | ×1.5 | ×1.75 |
-| Elites | ×1 | ×3 | ×5 | ×7 |
-| Bosses | ×1 | ×3 | ×5 | ×7 |
+| Default HP | 1 player | 2 players | 3 players | 4 players | 5 players | 6 players | 7 players | 8 players |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Regular enemies | ×1 | ×1.25 | ×1.5 | ×1.75 | ×2 | ×2.25 | ×2.5 | ×2.75 |
+| Elites | ×1 | ×3 | ×5 | ×7 | ×9 | ×11 | ×13 | ×15 |
+| Bosses | ×1 | ×3 | ×5 | ×7 | ×9 | ×11 | ×13 | ×15 |
 
 Regular enemies and elites count players in their area. In Split Up, supported bosses count fighters who have entered and are ready. The host can set a fixed multiplier for each category before the run.
 

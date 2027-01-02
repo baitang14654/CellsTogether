@@ -45,6 +45,25 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             }
         }
 
+        // v35 #21070 first applies normal mob damage, then uses the source
+        // Hero's X alone to reflect a melee hit. The attacking player already
+        // ran that check. The local Hero borrowed for replay never made contact.
+        private static void ResolveSpikedSatyrHit(dc.en.mob.Hook_SpikedSatyr.orig_applyAttackResult orig,
+            dc.en.mob.SpikedSatyr mob, AttackData attack)
+        {
+            const int ranged = 14;
+            if (remoteStrike == null || !IsSameNativeEntity(remoteStrike,mob) ||
+                attack?.source is not Hero source || !IsSameNativeEntity(source,ModEntry.me ?? ModCore.Modules.Game.Instance?.HeroInstance) ||
+                attack.hasTag(ranged))
+            {
+                orig(mob,attack);
+                return;
+            }
+            attack.addTag(ranged);
+            try { orig(mob,attack); }
+            finally { attack.removeTag(ranged); }
+        }
+
         // v35 Entity.applyAttackResult (#852) changes life at pc 207-209,
         // then calls onDamage at 219, before onDie. Preserve the entry value
         // only for the matching native invocation, including nested attacks.

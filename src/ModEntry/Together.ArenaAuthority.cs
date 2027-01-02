@@ -29,7 +29,7 @@ public partial class ModEntry
         }
     }
     private readonly Dictionary<NativeWorldWitness,ArenaBook> arenaBooks=new();
-    private readonly (long Lease,long Seq)[] arenaRequests=new (long,long)[5];
+    private readonly (long Lease,long Seq)[] arenaRequests=new (long,long)[PartyLimits.Slots];
     private long arenaActor,arenaSerial,arenaTx;
     private ArenaView? arenaView;
     private NativeWorldWitness arenaWorld;
@@ -67,7 +67,7 @@ public partial class ModEntry
         foreach(var (grid,book) in arenaBooks)
         {
             var party=book.Party;
-            for(int id=1;id<=4;id++)
+            for(int id=1;id<=PartyLimits.MaxPlayers;id++)
             {
                 long lease=id==1?1:observedTravelLeases[id];
                 if(!party.Has(id,lease))continue;
@@ -106,7 +106,7 @@ public partial class ModEntry
     private void PublishArenas(NetNode n,NativeWorldWitness here,long now)
     {
         CombatSeat? local=null;
-        for(int i=2;i<=4;i++)
+        for(int i=2;i<=PartyLimits.MaxPlayers;i++)
             if(assignments[i] is {Arena:>0} shared && shared.Contains(1) && shared.World.SameGrid(here))
             {local=shared;break;}
         if(local?.HostedArena==true)lastSeatAt=now;
@@ -117,7 +117,7 @@ public partial class ModEntry
         foreach(var (grid,b) in arenaBooks)
         {
             CombatSeat? seat=null;
-            for(int peer=2;peer<=4;peer++)
+            for(int peer=2;peer<=PartyLimits.MaxPlayers;peer++)
                 if(assignments[peer] is {} found && found.Arena==b.Id && found.World.SameGrid(grid))
                 {seat=found;break;}
             if(seat==null)
@@ -128,7 +128,7 @@ public partial class ModEntry
             var view=b.View(actorEpoch,seat,now,n.CombatRules);
             PublishArenaStatus(n,grid,b,view,now);
             string line=view.Encode();
-            for(int peer=2;peer<=4;peer++)
+            for(int peer=2;peer<=PartyLimits.MaxPlayers;peer++)
                 if(seat.Contains(peer) && ConfirmedSeatMember(n,seat,peer))n.SendTogetherTo(peer,line);
             if(seat.Contains(1) && grid.SameGrid(here))ApplyArenaView(n,grid,view,now);
         }
@@ -153,7 +153,7 @@ public partial class ModEntry
             if(ArenaView.Read(p,sender,actorEpoch,seat,n.id,prior) is {} state)ApplyArenaView(n,seat.World,state,now);
             return;
         }
-        if(sender is <2 or >4 || assignments[sender] is not {} group || !ConfirmedSeatMember(n,group,sender))return;
+        if(sender is <2 or >PartyLimits.MaxPlayers || assignments[sender] is not {} group || !ConfirmedSeatMember(n,group,sender))return;
         long lease=observedTravelLeases[sender];
         var old=arenaRequests[sender];
         if(ArenaRequest.Read(p,actorEpoch,group,sender,old.Lease==lease?old.Seq:0) is not {} req)return;

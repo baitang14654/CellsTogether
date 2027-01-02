@@ -98,7 +98,11 @@ public partial class ModEntry
         ResetTeamRun();
         actorEpoch=n.IsHost?NextPersonalSerial():0;
         personalTierFloor=null;
+        lastLiveLoadout=null;
+        manualLoadout=null;
         restoredPersonalTier=null;
+        personalTierFailures=0;
+        retryPersonalTierAt=0;
         personalNet=n;
         personalRoomWorld=world;
         personalRoomSeed=run.gameSeed;
@@ -110,6 +114,9 @@ public partial class ModEntry
         pendingArenaReturn=null;
         receivedArenaReturn=0;
         personalRestoreFailedSeed=0;
+        personalLoadSerial=failedActorEpoch=manualActorUntil=0;
+        personalFailures=0;
+        requireSavedActor=false;
         personalRestored=personalLookupFinished=false;
         personalResumePoint=personalSafePoint=null;
         personalNextPointAt=0;
@@ -299,6 +306,9 @@ public partial class ModEntry
     {
         starterAdded=false; result=null;
         if(!ValidPersonalRun(p) || p.Tiers is {FromInventory:false} || me?._level?.game?.data is null || me.inventory is not {} bag) return false;
+#if TOGETHER_QA
+        if(QaClockRejectStaging(p))return false;
+#endif
         var equipment=new List<(PersonalGear Slot,InventItem Item)>();
         PersonalGear? backpack=null;
         foreach(var row in p.Gear)
@@ -342,7 +352,7 @@ public partial class ModEntry
         // actorLoad is acknowledged. Validate each native step against a detached inventory;
         // the real bag, perks, scrolls, gold and user data are untouched on failure.
         var staged=bag.clone();
-        if(staged==null || staged==bag)return false;
+        if(staged==null || SameNativeProxy(staged,bag))return false;
 #if TOGETHER_QA
         if(Qa645Scenario=="guest652")Logger.Information("[QA652] inventory limits live={LiveW}/{LiveA}, clone={CloneW}/{CloneA}",bag.nbWeapons,bag.nbActives,staged.nbWeapons,staged.nbActives);
 #endif
@@ -599,6 +609,70 @@ public partial class ModEntry
 
     private (int Seed,long Epoch,string Body)? pendingPersonalRestore;
     private int personalRestoreFailedSeed;
+    private long personalLoadSerial,failedActorEpoch,manualActorUntil;
+    private int personalFailures;
+    private bool requireSavedActor;
+    private PersonalRun? lastLiveLoadout;
+    private (NativeWorldWitness World,long Until)? manualLoadout;
+
+    // Only the requesting guest can fill an entirely missing loadout. Keep
+    // live money, HP, counters, amulet, keys and choices. An inventory from
+    // before a gift or swap cannot be used to recreate the transferred item.
+    private bool CheckManualLoadout(ref PersonalRun current)
+    {
+        manualLoadout=null;
+        if(current.Gear.Length>0)return true;
+        if(lastLiveLoadout is not {Gear.Length:>0} previous || current.TradeMark!=previous.TradeMark)
+        {
+            MultiplayerUI.PushSystemMessage("本局没有与当前交易记录匹配的装备，已保留现状。",5,1);
+            return true;
+        }
+        try
+        {
+            var bag=me.inventory;
+            for(int i=0;i<bag.items.length;i++)
+                if(bag.items.getDyn(i) is InventItem {kind:InventItemKind.Weapon or InventItemKind.Active})
+                {
+                    MultiplayerUI.PushSystemMessage("背包中还有武器或技能，未覆盖现有物品。",5,1);
+                    return true;
+                }
+            var repaired=current with {Gear=previous.Gear};
+            if(RestorePersonalRun(repaired))
+            {
+                current=repaired;
+                MultiplayerUI.PushSystemMessage("已按本局最近的装备记录补齐空栏。",5);
+                return true;
+            }
+        }
+        catch(Exception ex){Logger.Warning(ex,"[RoomSave] Manual equipment check failed");}
+        MultiplayerUI.PushSystemMessage("装备或词条暂时无法装入，已保留原装备记录。",5,1);
+        return false;
+    }
+
+    // The host can resend actorLoad for the current lease. Never play a
+    // second load over an established actor, nor let a late empty response
+    // or an unrelated epoch replace a guest's rejected equipment.
+    private void AskForPersonalRetry(NetNode n,NativeWorldWitness here,long now)
+    {
+        if(n.IsHost || personalNet!=n)return;
+        if(personalRestored)
+        {
+            manualLoadout=(here,now+15000);
+            personalNextSend=0;
+            lastPersonalSent="";
+            return;
+        }
+        if(actorEpoch!=0)return;
+        if(personalRestoreFailedSeed==personalRoomSeed)
+        {
+            manualActorUntil=now+12000;
+            pendingPersonalRestore=null;
+            personalDownload.Reset();
+            personalFailures=0;
+        }
+        personalNextHello=0;
+    }
+
     private void TickRoomPersonal(NetNode n,bool force=false)
     {
         if(n.IsHost || !SyncPersonalRoom(n) || (TradeSealed && !force) || IsRemoteKingTransitionActive ||
@@ -608,39 +682,68 @@ public partial class ModEntry
         {
             if(pendingPersonalRestore is {} received && received.Seed==personalRoomSeed)
             {
-                if(!TravelReady || !MayMergeNativeWorld(n) ||
+                if(personalFailures!=0 && now<personalNextHello || !TravelReady || !MayMergeNativeWorld(n) ||
+                   me._level is not {destroyed:false} here || !SameNativeProxy(here.game?.curLevel,here) ||
                    !IsHostConfirmedInSameLevelAndBranch() && now<_continueCatchupUntilMs)return;
                 pendingPersonalRestore=null;
+                bool canRetry=false;
                 try
                 {
                     var saved=PersonalProfile.DecodeActor(received.Body,out var session);
                     if(received.Body!="-" && !ValidPersonalRun(saved))throw new InvalidDataException("personal profile invalid");
+                    canRetry=true;
                     if(!RestoreJoiningActor(saved,out bool added))throw new InvalidDataException("native equipment arrangement rejected");
+                    canRetry=false;
                     RestorePersonalClock(saved);
                     if(session!=null)ResumeGuestSession(session);
                     personalResumePoint=saved?.ReturnPoint?.ValidFor(personalRoomSeed)==true?saved.ReturnPoint:null;
                     personalSafePoint=personalResumePoint;
                     actorEpoch=received.Epoch;
                     personalRestored=true;
+                    bool recovered=personalRestoreFailedSeed!=0;
+                    personalRestoreFailedSeed=personalFailures=0;
+                    failedActorEpoch=manualActorUntil=0;
+                    requireSavedActor=false;
+                    if(recovered)
+                    {
+                        nextWorldWitnessAt=nextTeamSend=personalNextSend=0;
+                        pauseUiRebuildRequested=true;
+                    }
                     lastPersonalSent=received.Body=="-"?"":received.Body;
-                    var restored=CapturePersonalRun();
-                    Logger.Information("[Together][RoomSave] Personal state from host seed={Seed} existing={Existing} gear={Count} starter={Starter} items={Items}",
-                        personalRoomSeed,received.Body!="-",restored?.Gear.Length,added,
-                        string.Join(",",restored?.Gear.Select(g=>$"{g.Id}:{g.Level}@{g.Slot}")??[]));
-                    if(added)MultiplayerUI.PushSystemMessage("个人记录中没有已装备的武器，已补一把初始剑。",5,1);
+                    if(saved is {Gear.Length:>0})lastLiveLoadout=saved;
+                    LogRestoredEquipment(received.Body!="-",added,recovered);
                 }
                 catch(Exception ex)
                 {
-                    // Keep the original profile on the host. Don't continually invoke a
-                    // failed native operation or overwrite saved equipment with a starter kit.
+                    // The native inventory may be between owners during the first
+                    // frame after a door. Retry only a validated, uncommitted bag.
                     personalRestoreFailedSeed=personalRoomSeed;
-                    Logger.Warning(ex,"[Together][RoomSave] Kept the existing actor profile; equipment was not restored in this session");
-                    MultiplayerUI.PushSystemMessage("本次未恢复个人装备；房主档中的原记录未覆盖。可重新连接再试。",6,1);
+                    failedActorEpoch=received.Epoch;
+                    requireSavedActor|=received.Body!="-";
+                    manualActorUntil=0;
+                    bool retry=canRetry && ++personalFailures<=2;
+                    if(retry)
+                    {
+                        pendingPersonalRestore=received;
+                        personalNextHello=now+(personalFailures==1?850:2300);
+                    }
+                    Logger.Warning(ex,"[Together][RoomSave] Original actor retained, restore failed seed={Seed} retry={Retry}",personalRoomSeed,retry);
+                    if(!retry)MultiplayerUI.PushSystemMessage(canRetry
+                        ?"装备栏未能载入，房主记录已保留。请在 Esc 菜单点手动恢复。"
+                        :"个人记录校验或应用失败，已停止上传。可用手动恢复重新核对。",6,1);
                 }
                 finally{personalLookupFinished=true;}
                 return;
             }
-            if(personalRestoreFailedSeed==personalRoomSeed)return;
+            if(personalRestoreFailedSeed==personalRoomSeed && now>=manualActorUntil)
+            {
+                if(manualActorUntil>0)
+                {
+                    manualActorUntil=0;
+                    MultiplayerUI.PushSystemMessage("未收到匹配本局的个人记录，已保留房主存档。",6,1);
+                }
+                return;
+            }
             if(now>=personalNextHello && LobbySession.GetGuestRoomKey(personalRoomWorld) is {} token)
             {
                 personalNextHello=now+650;
@@ -649,6 +752,11 @@ public partial class ModEntry
         }
         else if(force || now>=personalNextSend)
         {
+            if(manualLoadout is {} request && now>=request.Until)
+            {
+                manualLoadout=null;
+                MultiplayerUI.PushSystemMessage("角色仍在过场或忙碌中，装备核对已超时。请稍后重试。",5,1);
+            }
             // Never publish the temporary inventory of a map load, an automatic
             // entrance, or a recomposed actor that has not passed the world gate.
             if(IsJoinPlacementPending(n) || !MayMergeNativeWorld(n) || me?._level is not {destroyed:false} active ||
@@ -656,6 +764,17 @@ public partial class ModEntry
                !TravelReady && !DownedWorldReady && !force && personalTierDialogs.Count==0)return;
             personalNextSend=now+240;
             if(CapturePersonalRun() is not {} current || !ValidPersonalRun(current)) return;
+            if(manualLoadout is {} repair && !TradeSealed && !LocalMenuOpen && TravelReady)
+            {
+                if(!repair.World.SameGrid(CurrentNativeWorld(active)))
+                {
+                    manualLoadout=null;
+                    MultiplayerUI.PushSystemMessage("所在区域已变化，已取消本次装备核对。",4,1);
+                }
+                else if(!CheckManualLoadout(ref current))return;
+            }
+            if(current.Gear.Length>0)lastLiveLoadout=current;
+            else if(lastLiveLoadout?.TradeMark!=current.TradeMark)lastLiveLoadout=null;
             var confirmedTiers=PersonalTierSnapshot.MostProgress(personalTierFloor,current.Tiers);
             if(confirmedTiers!=current.Tiers && confirmedTiers!=null)
             {
@@ -707,6 +826,21 @@ public partial class ModEntry
                 sender,seed,string.Join(",",update.Gear.Select(g=>$"{g.Id}:{g.Level}@{g.Slot}")),gearChanged);
         personalProfiles=next;
         return true;
+    }
+
+    private void LogRestoredEquipment(bool existing,bool added,bool recovered)
+    {
+        // Reading a native view for diagnostics cannot reject a committed actor.
+        try
+        {
+            if(recovered)MultiplayerUI.PushSystemMessage("已恢复个人装备和属性，正在核对待领卷轴。",5);
+            var restored=CapturePersonalRun();
+            Logger.Information("[Together][RoomSave] Personal state from host seed={Seed} existing={Existing} gear={Count} starter={Starter} items={Items}",
+                personalRoomSeed,existing,restored?.Gear.Length,added,
+                string.Join(",",restored?.Gear.Select(g=>$"{g.Id}:{g.Level}@{g.Slot}")??[]));
+            if(added)MultiplayerUI.PushSystemMessage("个人记录中没有已装备的武器，已补一把初始剑。",5,1);
+        }
+        catch(Exception ex){Logger.Warning(ex,"[RoomSave] Could not inspect restored equipment");}
     }
 
     private void ResumeGuestSession(GuestSessionState session)
@@ -761,10 +895,13 @@ public partial class ModEntry
             else if(channel.Read(p,sender,out var part))
             {
                 long serial=part.Serial,epoch=part.Epoch;
-                if(p[0]=="actorLoad" && !personalRestored && part.Append(personalDownload,out string restore))
+                if(p[0]=="actorLoad" && !personalRestored && pendingPersonalRestore==null &&
+                   serial>personalLoadSerial && (personalRestoreFailedSeed!=seed ||
+                       manualActorUntil>Environment.TickCount64 && epoch==failedActorEpoch && (!requireSavedActor || part.Data!="-")) &&
+                   part.Append(personalDownload,out string restore))
                 {
-                    if(personalRestoreFailedSeed!=seed && pendingPersonalRestore is null)
-                        pendingPersonalRestore=(seed,epoch,restore);
+                    personalLoadSerial=serial;
+                    pendingPersonalRestore=(seed,epoch,restore);
                 }
                 else if(p[0]=="actorTrade" && personalRestored &&
                     serial>lastTradeWireSerial && part.Append(tradeDownload,out var tradeWire))

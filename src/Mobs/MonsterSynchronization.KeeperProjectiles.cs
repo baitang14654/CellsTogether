@@ -32,7 +32,7 @@ public partial class MobsSynchronization
     private static void ReplayKeeperTrajectory(TimeKeeper b,ClientMobAttackIntent intent,long seq,
         double x,double y,Action<ClientMobAttackIntent> play)
     {
-        if(intent.RequiresTargetInArea || intent.TargetUserId is <1 or >4 || intent.AttackDir is not (1 or -1) ||
+        if(intent.RequiresTargetInArea || intent.TargetUserId is <1 or >PartyLimits.MaxPlayers || intent.AttackDir is not (1 or -1) ||
            seq is <=0 or >int.MaxValue || LobbySession.NetRef is not {DrivesCombat:false} n ||
            !EarlyBossLive(b,n) || IsMobCulledLocally(b) || !ImpactPosition(b,x,y))return;
         bool smoke=intent.SkillId==EarlyBossCue.Smoke;

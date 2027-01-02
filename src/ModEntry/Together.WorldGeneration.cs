@@ -31,6 +31,7 @@ public partial class ModEntry
         internal string[]? Unlocked,Revealed;
         internal NativeWorldRoute? Route;
         internal NativeWorldWitness? ArchivedGuest;
+        internal ImportedPopulation? Population;
         internal bool LocalGeneration;
     }
     [ThreadStatic] private static WorldBuild? s_nativeWorldBuild;
@@ -203,6 +204,17 @@ public partial class ModEntry
             build.SideDepth++;
             try
             {
+                if(name=="Challenge" && build.ArchivedGuest is {IsValid:true} archived && SaveIdentity.IsImported(build.Room))
+                {
+                    // v35 #650, #656, #652 allocate consecutive level IDs. A
+                    // joining Hero skipped floors. Its own counter is unrelated
+                    // to the saved main map, which has no multiplayer rift graph.
+                    int ordinal=build.SideReads.GetValueOrDefault(name)+1;
+                    build.SideReads[name]=ordinal;
+                    build.LocalGeneration=true;
+                    try{return orig(g,user,unchecked(archived.Seed+ordinal),desc!,flag);}
+                    finally{build.LocalGeneration=false;}
+                }
                 if(build.Guest?.Sides is {} sides)
                 {
                     int ordinal=build.SideReads.GetValueOrDefault(name);
@@ -358,6 +370,21 @@ public partial class ModEntry
             nativeSeed=archived.Seed;
             return new WorldBuild(n,room,map,run,0,GameDataSync.GetBossRuneInt(user),gameData.isCustom,
                 [],[],new(StringComparer.Ordinal),new(StringComparer.Ordinal),null){ArchivedGuest=archived};
+        }
+        // A native import can predate every multiplayer map graph. Let the
+        // isolated room User build a transit entrance once for this launch.
+        // Only the live host witness or a verified archived layout releases the hold.
+        if(recipe==null && map=="PrisonStart" && after==0 && !victory && !gameData.isCustom &&
+           pendingJoinLanding is {Loads:0,Travel:""} join && join.Net==n && join.Room==room &&
+           !join.Initial.IsValid && join.Run==run && Environment.TickCount64<join.End && SaveIdentity.IsImported(room) &&
+           !GameDataSync.HasPendingRemoteLevelGraph(map))
+        {
+            worldSyncHold=(n,"imported entrance did not converge to the live host map",join.End);
+            LobbySession.ApplyRoomResources(user,run);
+            var inputs=CaptureWorldInputs(user);
+            Logger.Information("[WorldSeed] Provisional native entrance for imported run={Run}",run);
+            return new WorldBuild(n,room,map,run,0,GameDataSync.GetBossRuneInt(user),false,
+                inputs.Permanent,inputs.Lore,inputs.Story,new(StringComparer.Ordinal),null){LocalGeneration=true};
         }
         if(recipe==null && map=="PrisonStart" && after==0 &&
             _continueCatchupUntilMs>Environment.TickCount64 && GameDataSync.HasPendingRemoteLevelGraph(map))
@@ -528,7 +555,7 @@ public partial class ModEntry
         }
         if(build.ArchivedGuest is {} archive)
         {
-            if(!archive.SameGrid(observed))
+            if(build.Population!=null || !archive.SameGrid(observed))
             {DenyNativeWorld(build.Net,$"legacy native layout differs: guest {observed.Summary()}, host {archive.Summary()}",false);return;}
             localWorldRecipe=null;
             worldSyncHold=null;

@@ -54,7 +54,7 @@ public partial class MobsSynchronization
     private static bool RainAtPlayer(TimeKeeper boss,int cx,int walkY)
     {
         if(LobbySession.NetRef?.LocalSeat is not {} seat)return false;
-        for(int peer=1;peer<=4;peer++)
+        for(int peer=1;peer<=PartyLimits.MaxPlayers;peer++)
             if(seat.Contains(peer) && TryResolveClientDirectPlayerCombatTarget(boss,peer,out var hero) &&
                SameNativeMobLevel(boss._level,hero._level) &&
                EarlyBossCue.NearRainTarget(cx,walkY,hero.cx,hero.cy))return true;

@@ -111,10 +111,21 @@ public partial class ModEntry
         _net is {IsAlive:true,DrivesCombat:false} n &&
         (n.LocalSeat is {Delegated:true} ? OnDetachedFloor(n) : IsHostConfirmedInSameLevelAndBranch());
 
+    // A guest can be the simulator even when P1 has joined the fight.
+    // Send only to the other members of this seat, including that host.
+    private void SendBossToFollowers(NetNode n,CombatSeat seat,string payload)
+    {
+        if(!n.DrivesCombat || seat.Owner!=n.id || !seat.Contains(n.id) ||
+           !n.IsHost && n.LocalSeat!=seat)return;
+        for(int peer=1;peer<=PartyLimits.MaxPlayers;peer++)
+            if(peer!=n.id && seat.Contains(peer) && (!n.IsHost || ConfirmedSeatMember(n,seat,peer)))
+                n.SendTogetherTo(peer,payload);
+    }
+
     private bool SuppressReplicaBossArt(Fx fx,Entity? e) =>
         !playingAuthoritativeBossArt && e is Mob boss && Bosses.IsBossMob(boss) &&
         _net is {IsAlive:true,DrivesCombat:false} && LobbySession._inActualRun &&
-        fx.level==me?._level && CombatSourceOnThisFloor();
+        MobSync.SameNativeMobLevel(fx.level,me?._level) && CombatSourceOnThisFloor();
 
     private void ResetBossFxScope(NetNode n,string scope,int gen)
     {
@@ -139,7 +150,7 @@ public partial class ModEntry
     {
         if(playingAuthoritativeBossArt || _net is not {IsAlive:true,DrivesCombat:true,HasRemote:true} n || n.CombatPartySize<2 ||
            !LobbySession._inActualRun || entity is not Mob {destroyed:false,life:>0} boss ||
-           fx.level==null || fx.level!=me?._level || boss._level!=fx.level || !Bosses.IsBossMob(boss) ||
+           fx.level==null || !MobSync.SameNativeMobLevel(fx.level,me?._level) || !MobSync.SameNativeMobLevel(boss._level,fx.level) || !Bosses.IsBossMob(boss) ||
            !MayMergeNativeWorld(n))return;
         var scope=CurrentWorldScope;
         var w=CurrentNativeWorld(fx.level);
@@ -214,7 +225,7 @@ public partial class ModEntry
         {
             var p=row.Pulse;
             if(now>row.Until){bossFxGuest.Remove(key);continue;}
-            if(MobSync.ApiTryGetMobBySyncId(p.Id) is not {destroyed:false,life:>0} boss || boss._level!=l ||
+            if(MobSync.ApiTryGetMobBySyncId(p.Id) is not {destroyed:false,life:>0} boss || !MobSync.SameNativeMobLevel(boss._level,l) ||
                !Bosses.IsBossMob(boss))continue;
             if(!BossFxUsesPosition(p.Kind) && !boss._isOnScreen())continue;
 #if TOGETHER_QA

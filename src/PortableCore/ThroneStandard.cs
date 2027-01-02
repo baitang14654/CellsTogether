@@ -84,8 +84,8 @@ internal readonly record struct ThroneFlagStamp(long Run,long Seat,int Generatio
 
 internal sealed class ThroneFlagLedger
 {
-    private readonly int[] received=new int[5];
-    private readonly int[] high=new int[5];
+    private readonly int[] received=new int[PartyLimits.Slots];
+    private readonly int[] high=new int[PartyLimits.Slots];
     private int remote;
     internal int Result {get;private set;}
 
@@ -93,7 +93,7 @@ internal sealed class ThroneFlagLedger
     // on this particular object. Retries and reordered packets are harmless.
     internal int Claim(int sender,int rev,int reported,int maximum,int life)
     {
-        if(Result<0 || life<1 || life>maximum || sender is <1 or >4 || rev<=high[sender] ||
+        if(Result<0 || life<1 || life>maximum || sender is <1 or >PartyLimits.MaxPlayers || rev<=high[sender] ||
            reported<=received[sender] || reported>maximum)return 0;
         int delta=reported-received[sender];
         received[sender]=reported;

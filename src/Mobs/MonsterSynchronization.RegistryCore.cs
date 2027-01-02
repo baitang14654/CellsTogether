@@ -39,7 +39,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                     if(list.getDyn(i) is Mob mob && IsSyncMob(mob))
                         BossHpScaling.AdoptSaved(mob,saved);
             }
-            if (!s_levelIdentityReady || currentLevel!=level) RebuildMobArray(level, forceResumeRebuild: true);
+            if (!s_levelIdentityReady || !SameNativeMobLevel(currentLevel,level)) RebuildMobArray(level, forceResumeRebuild: true);
             ApplyHpMultiplierToTrackedMobs();
             if (LobbySession.NetRef is { IsAlive: true, DrivesCombat: false } net && TryGetCurrentLevelIdentityToken(out var gen))
             {
@@ -705,7 +705,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             if (!s_levelIdentityReady || level == null || s_levelIdentityToken <= 0)
                 return false;
 
-            if (currentLevel != null && currentLevel==level)
+            if (currentLevel != null && SameNativeMobLevel(currentLevel,level))
                 return true;
 
             var currentLevelId = GetLevelTraceIdSafe(currentLevel);

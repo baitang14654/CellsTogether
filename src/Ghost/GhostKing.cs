@@ -426,7 +426,7 @@ namespace DeadCellsMultiplayerMod.Ghost.GhostBase
                 return false;
             }
 
-            if (localLevel == null || !ReferenceEquals(localLevel, _level))
+            if (localLevel == null || !ModEntry.SameNativeProxy(localLevel, _level))
                 return false;
 
             try

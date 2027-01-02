@@ -7,7 +7,7 @@ namespace DeadCellsMultiplayerMod;
 // change inventory or revive a body. The active simulator alone measures hits.
 internal readonly record struct TeamStrike(long Run, long Seat, long Serial, int Members, int Focus, int Finisher)
 {
-    internal bool Includes(int id) => id is >=1 and <=4 && (Members & (1 << id)) != 0;
+    internal bool Includes(int id) => id is >=1 and <=PartyLimits.MaxPlayers && (Members & (1 << id)) != 0;
     internal bool FirstFocus(int id) => Includes(id) && (Focus & (1 << id)) != 0;
     internal string Encode() => FormattableString.Invariant(
         $"teamStrike|{Run}|{Seat}|{Serial}|{Members}|{Focus}|{Finisher}");
@@ -22,7 +22,7 @@ internal readonly record struct TeamStrike(long Run, long Seat, long Serial, int
             !int.TryParse(p[4], out int fighters) || (fighters & ~group.Mask) != 0 ||
             BitOperations.PopCount((uint)fighters) < 2 || (fighters & (1 << local)) == 0 ||
             !int.TryParse(p[5], out int focus) || (focus & ~fighters) != 0 ||
-            !int.TryParse(p[6], out int finisher) || finisher is <0 or >4 ||
+            !int.TryParse(p[6], out int finisher) || finisher is <0 or >PartyLimits.MaxPlayers ||
             (finisher == 0 ? (focus & (1 << local)) == 0 : (fighters & (1 << finisher)) == 0)) return null;
         return new(actor, seat, seq, fighters, focus, finisher);
     }
@@ -63,14 +63,14 @@ internal sealed class TeamStrikeLedger
     private sealed class Target(int uid)
     {
         internal readonly int NativeId = uid;
-        internal readonly long[] Until = new long[5];
+        internal readonly long[] Until = new long[PartyLimits.Slots];
         internal int Announced;
         internal bool Ended;
         internal long Expires;
     }
 
     private readonly Dictionary<int, Target> targets = new();
-    private readonly StrikeSerials[] hits = new StrikeSerials[5];
+    private readonly StrikeSerials[] hits = new StrikeSerials[PartyLimits.Slots];
     private CombatSeat? seat;
     private long run, serial;
 
@@ -112,7 +112,7 @@ internal sealed class TeamStrikeLedger
         target.Ended = after <= 0;
         target.Until[source] = target.Expires = now + AssistMs;
         int mask = 0;
-        for (int i = 1; i <= 4; i++)
+        for (int i = 1; i <= PartyLimits.MaxPlayers; i++)
             if (target.Until[i] > now) mask |= 1 << i;
         if (BitOperations.PopCount((uint)mask) < 2) return null;
         int first = mask & ~target.Announced;

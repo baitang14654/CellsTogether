@@ -22,7 +22,7 @@ public partial class ModEntry
 
     private void ShowChat(NetNode net,int sender,string message)
     {
-        if (message.Length == 0 || sender is < 1 or > 4) return;
+        if (message.Length == 0 || sender is < 1 or > PartyLimits.MaxPlayers) return;
         string name = sender == net.id ? LobbySession.Username :
             net.TryGetRemoteUsername(sender, out var username) ? username ?? "玩家" : $"玩家{sender}";
         name=net.PartyLabel(sender,name);

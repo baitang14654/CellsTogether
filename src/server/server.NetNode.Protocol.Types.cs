@@ -203,7 +203,7 @@ public sealed partial class NetNode
             Time = time;
             Dx = dx;
             Dy = dy;
-            ResidentFocus = residentFocus is >=2 and <=4 ? residentFocus : 0;
+            ResidentFocus = residentFocus is >=2 and <=PartyLimits.MaxPlayers ? residentFocus : 0;
         }
 
         internal static MobMoveSnapshot Merge(MobMoveSnapshot previous, MobMoveSnapshot next)
@@ -267,7 +267,7 @@ public sealed partial class NetNode
             Y = y;
             Generation = generation;
             Type = type ?? string.Empty;
-            KillerId=killerId is >=1 and <=4?killerId:0;
+            KillerId=killerId is >=1 and <=PartyLimits.MaxPlayers?killerId:0;
         }
     }
 

@@ -63,7 +63,7 @@ public sealed partial class NetNode : IDisposable
 
     internal LifecycleSnapshot ReadLifecycleSnapshot() => _lifecycle.Snapshot;
 
-    private static readonly int[] ClientIds = { 2, 3, 4 };
+    private static readonly int[] ClientIds = Enumerable.Range(2, PartyLimits.MaxGuests).ToArray();
     public static int MaxClientSlots => ClientIds.Length;
     public static int ConnectedClientCount
     {
@@ -81,9 +81,9 @@ public sealed partial class NetNode : IDisposable
     private readonly HashSet<int> _usedClientIds = new();
     private long _nextCombatLease=1;
     internal DebugPermissions DebugAccess {get;}=new();
-    private readonly long[] _combatPlayerLeases=[0,1,0,0,0];
-    internal long CombatPlayerLease(int id)=>id is >=1 and <=4?Interlocked.Read(ref _combatPlayerLeases[id]):0;
-    private void EndCombatPlayerLease(int id) {if(id is >=2 and <=4)Interlocked.Exchange(ref _combatPlayerLeases[id],0);}
+    private readonly long[] _combatPlayerLeases=new long[PartyLimits.Slots];
+    internal long CombatPlayerLease(int id)=>id==1?1:id is >=2 and <=PartyLimits.MaxPlayers?Interlocked.Read(ref _combatPlayerLeases[id]):0;
+    private void EndCombatPlayerLease(int id) {if(id is >=2 and <=PartyLimits.MaxPlayers)Interlocked.Exchange(ref _combatPlayerLeases[id],0);}
 
     private bool TryTakeNextUnusedClientId(out int assignedId)
     {

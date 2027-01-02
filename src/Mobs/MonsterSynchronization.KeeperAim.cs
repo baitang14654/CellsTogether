@@ -8,7 +8,7 @@ namespace DeadCellsMultiplayerMod
         internal KeeperHookFocus? NewKeeperFocus(NetNode n,int peer)
         {
             long now=Environment.TickCount64;
-            if(peer is <1 or >4 || peer==n.id || !n.DrivesCombat ||
+            if(peer is <1 or >PartyLimits.MaxPlayers || peer==n.id || !n.DrivesCombat ||
                ListeningGroup(n,now) is not {} group)return null;
             var aim=new KeeperHookFocus(group,actorEpoch,peer,n.MobLease(peer),now);
             return aim.Live(group,actorEpoch,n.id,aim.Lease,now) ? aim : null;

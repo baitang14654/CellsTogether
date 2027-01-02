@@ -1,6 +1,6 @@
 # 共生 · Cells Together ｜ Dead Cells Online Co-op
 
-**简体中文** · [**English guide**](README.en.md) · [下载完整版 / Download](https://github.com/baitang14654/CellsTogether/releases/download/v1.0.36/CellsTogether-1.0.36-Full.zip) · [Steam 创意工坊 / Workshop](https://steamcommunity.com/sharedfiles/filedetails/?id=3860823531) · [1.0.36 更新说明](https://github.com/baitang14654/CellsTogether/releases/tag/v1.0.36)
+**简体中文** · [**English guide**](README.en.md) · [下载完整版 / Download](https://github.com/baitang14654/CellsTogether/releases/download/v1.0.37/CellsTogether-1.0.37-Full.zip) · [Steam 创意工坊 / Workshop](https://steamcommunity.com/sharedfiles/filedetails/?id=3860823531) · [1.0.37 更新说明](https://github.com/baitang14654/CellsTogether/releases/tag/v1.0.37)
 
 <img align="right" width="32%" src="src/docs/cover.jpg" alt="共生联机合作，近战与弓手从两侧同时攻击巨人的拳头">
 
@@ -10,7 +10,7 @@
 一个人探索不完的地图，那就分头行动。<br>
 一个人倒在地上，还有队友愿意冒险把你救起来。
 
-**共生是《死亡细胞》的 2–4 人联机合作模组。** 用 Steam 好友邀请、房间码或局域网开一局。每个人都有自己的角色、装备和流派。你们可以从牢房一路并肩杀到黑色大桥，也可以分头探图，听见一句「救命」再赶回来。
+**共生是《死亡细胞》的 2–8 人联机合作模组。** 用 Steam 好友邀请、房间码或局域网开一局。每个人都有自己的角色、装备和流派。你们可以从牢房一路并肩杀到黑色大桥，也可以分头探图，听见一句「救命」再赶回来。
 
 **Play Dead Cells with friends.** Split up, jump into a boss fight halfway through and spend your own HP to revive a teammate. [English setup guide →](README.en.md#start-your-first-run)
 
@@ -57,10 +57,10 @@
 
 ## 和朋友开第一局
 
-**全队准备好** Steam 版《死亡细胞》v35、[.NET 11 运行时（Windows x64）](https://dotnet.microsoft.com/zh-cn/download/dotnet/11.0) 和相同的共生 **1.0.36**。新开房间按全队共有的 DLC 确定可用内容，不要求每个人都买齐 DLC。
+**全队准备好** Steam 版《死亡细胞》v35、[.NET 11 运行时（Windows x64）](https://dotnet.microsoft.com/zh-cn/download/dotnet/11.0) 和相同的共生 **1.0.37**。新开房间按全队共有的 DLC 确定可用内容，不要求每个人都买齐 DLC。
 
-1. **选一种安装方式。** 第一次玩建议下载上方完整版，已带 [DCCM 35.17.4](https://github.com/dead-cells-core-modding/core/releases/tag/v35.17.4)。把整个 `CellsTogether-1.0.36` 文件夹解压到游戏目录，和 `deadcells.exe`、`res.pak` 并列。
-2. **启动共生。** 保持 Steam 在线，双击 **`CellsTogether-1.0.36\Start-Relay.cmd`**。主菜单应显示「共生 · Cells Together 1.0.36」。完整版使用独立资料目录，旧版入口和存档请先保留。
+1. **选一种安装方式。** 第一次玩建议下载上方完整版，已带 [DCCM 35.17.4](https://github.com/dead-cells-core-modding/core/releases/tag/v35.17.4)。把整个 `CellsTogether-1.0.37` 文件夹解压到游戏目录，和 `deadcells.exe`、`res.pak` 并列。
+2. **启动共生。** 保持 Steam 在线，双击 **`CellsTogether-1.0.37\Start-Relay.cmd`**。主菜单应显示「共生 · Cells Together 1.0.37」。完整版使用独立资料目录，旧版入口和存档请先保留。
 3. **一人建房。** 进入「多人游戏」，选 Steam 好友房或局域网，选择联机存档与路线。房主可在「联机规则」里分别调整小怪、精英、首领的血量和友伤。友伤默认关闭，开启后可设为 1%–100%，开局后锁定。
 4. **其他人加入。** 用 Steam 邀请、房间码或局域网地址入队。大家确认路线和共有 DLC，点准备，房主开局。
 
@@ -68,8 +68,8 @@
 <summary>已经用上 DCCM，或想走创意工坊？</summary>
 
 - **工坊用户**按 [DCCM 工坊安装说明](https://dead-cells-core-modding.github.io/docs/zh/docs/tutorial/install-workshop/) 配好工坊加载方式，再[订阅共生](https://steamcommunity.com/sharedfiles/filedetails/?id=3860823531)，通过对应入口启动。只订阅模组还需要 DCCM 才能加载。
-- **手动安装 DCCM 35.17.4 的玩家**可下载[仅模组版 Lite](https://github.com/baitang14654/CellsTogether/releases/download/v1.0.36/CellsTogether-1.0.36-Lite.zip)，把里面的 `CellsTogether` 文件夹放到 `coremod\mods\`，再用自己的 DCCM 启动。Lite 仅含模组和许可文件。
-- 同一启动环境只加载一份共生。完整版、工坊和手动安装的存档位置可能不同。**旧版和 1.0.36 不能混联**，即使协议号同为 `35058` 也请全员更新。
+- **手动安装 DCCM 35.17.4 的玩家**可下载[仅模组版 Lite](https://github.com/baitang14654/CellsTogether/releases/download/v1.0.37/CellsTogether-1.0.37-Lite.zip)，把里面的 `CellsTogether` 文件夹放到 `coremod\mods\`，再用自己的 DCCM 启动。Lite 仅含模组和许可文件。
+- 同一启动环境只加载一份共生。完整版、工坊和手动安装的存档位置可能不同。**旧版和 1.0.37 不能混联**，即使协议号同为 `35059` 也请全员更新。
 
 </details>
 
@@ -87,11 +87,11 @@
 
 即使房主留在上一张图，另外两人也能一起打怪。有人留在图里，战斗就能继续。最后一个人离开后，这张图暂停。队友在挑装备或看个人对话时，你可以照常清怪。菜单中的角色暂时退出怪物的目标范围，仍要留意陷阱和持续伤害。
 
-| 默认血量 | 1 人 | 2 人 | 3 人 | 4 人 |
-| --- | --- | --- | --- | --- |
-| 普通怪 | ×1 | ×1.25 | ×1.5 | ×1.75 |
-| 精英 | ×1 | ×3 | ×5 | ×7 |
-| Boss | ×1 | ×3 | ×5 | ×7 |
+| 默认血量 | 1 人 | 2 人 | 3 人 | 4 人 | 5 人 | 6 人 | 7 人 | 8 人 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 普通怪 | ×1 | ×1.25 | ×1.5 | ×1.75 | ×2 | ×2.25 | ×2.5 | ×2.75 |
+| 精英 | ×1 | ×3 | ×5 | ×7 | ×9 | ×11 | ×13 | ×15 |
+| Boss | ×1 | ×3 | ×5 | ×7 | ×9 | ×11 | ×13 | ×15 |
 
 小怪和精英按区域人数算。自由分队下，支持增援的 Boss 按进场并就绪的人数算。房主可以在开局前给这三类敌人分别指定固定倍率。
 

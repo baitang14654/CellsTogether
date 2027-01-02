@@ -166,11 +166,13 @@ namespace DeadCellsMultiplayerMod
 #if TOGETHER_QA
             // The single-process reference needs only a fixed RNG input.
             // Skip the mod's new-run coordination and call native newGame.
-            if (Environment.GetEnvironmentVariable("TOGETHER_SCENARIO")=="native-reference")
+            bool soloSlot=LobbySession.NetRef==null && Environment.GetEnvironmentVariable("TOGETHER_SCENARIO")=="relayroom" &&
+                Environment.GetEnvironmentVariable("QA_MAPS") is "slotContinue" or "slotBiome" or "slotDownAfter1";
+            if (soloSlot || Environment.GetEnvironmentVariable("TOGETHER_SCENARIO")=="native-reference")
             {
-                if (LobbySession.NetRef!=null || Environment.GetEnvironmentVariable("TOGETHER_QA")!="single" ||
+                if (LobbySession.NetRef!=null || Environment.GetEnvironmentVariable("TOGETHER_QA")!=(soloSlot?"host":"single") ||
                     !int.TryParse(Environment.GetEnvironmentVariable("QA_SEED"),out int referenceSeed) ||
-                    referenceSeed!=(Environment.GetEnvironmentVariable("QA_MAPS")=="scroll"?434891:116568))
+                    referenceSeed!=(soloSlot || Environment.GetEnvironmentVariable("QA_MAPS")=="scroll"?434891:116568))
                     throw new InvalidOperationException("invalid no-room reference");
                 orig(self, referenceSeed, isTwitch, isCustom, mode, gdata);
                 _log?.Information("[NativeRef] original User.newGame seed={Seed} net=None",referenceSeed);

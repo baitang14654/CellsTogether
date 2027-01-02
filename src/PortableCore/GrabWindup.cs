@@ -6,7 +6,7 @@ internal readonly record struct GrabWindup(int Actor, long Lease, int Floor, int
 {
     internal int Resolve(long lease, int floor, int boss, double now, bool sameBody, bool eligible)
     {
-        if(Actor is <1 or >4 || Lease<=0 || Floor<=0 || Boss<=0 ||
+        if(Actor is <1 or >PartyLimits.MaxPlayers || Lease<=0 || Floor<=0 || Boss<=0 ||
            !double.IsFinite(Start) || !double.IsFinite(now) || now<Start || now-Start>210 ||
            Lease!=lease || Floor!=floor || Boss!=boss || !sameBody || !eligible)
             return 0;

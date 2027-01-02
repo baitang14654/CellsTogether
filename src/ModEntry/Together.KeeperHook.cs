@@ -9,7 +9,7 @@ public partial class ModEntry
     {
         long now=Environment.TickCount64;
         if(_net is not {IsAlive:true} n || ListeningGroup(n,now) is not {} seat ||
-           n.DrivesCombat==(target==n.id) || target is <1 or >4 || id<=0)return null;
+           n.DrivesCombat==(target==n.id) || target is <1 or >PartyLimits.MaxPlayers || id<=0)return null;
         var ticket=new KeeperHookReturn(actorEpoch,seat,id,target,open,flight,
             n.MobLease(n.DrivesCombat ? target : seat.Owner),n.DrivesCombat,now);
         return KeeperReturnLive(n,b,ticket,now) ? ticket : null;

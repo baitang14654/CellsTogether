@@ -105,7 +105,7 @@ internal sealed class VisualBacklog
             if(item.Until!=0 || (!reflected && !item.Data.StartsWith("vis|",StringComparison.Ordinal)))continue;
             var fields=item.Data.Split('|');
             if(!CoopVisual.Read(fields,out var image) || fields[1].Length==0 ||
-               !int.TryParse(fields[2],out int author) || author is <1 or >4 ||
+               !int.TryParse(fields[2],out int author) || author is <1 or >PartyLimits.MaxPlayers ||
                item.Sender!=1 && item.Sender!=author)continue;
             var key=new Sprite(item.Sender,item.Lease,item.Epoch,fields[1],author,image.Id);
             // An empty group is a terminal event. Never merge across it,

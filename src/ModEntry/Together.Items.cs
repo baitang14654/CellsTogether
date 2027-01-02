@@ -60,7 +60,13 @@ public partial class ModEntry
         };
         Hook_LootGen.generate += (orig,gen) =>
         {
-            orig(gen);
+            if(s_nativeWorldBuild is {Population:{} saved} build && saved.Matches(gen.maps))
+            {
+                build.Population=null;
+                try { orig(gen); }
+                finally { saved.Restore(); }
+            }
+            else orig(gen);
             if (_net is {IsAlive:true,IsHost:false})
                 Logger.Information("[Together] Client loot generation finished");
         };
@@ -83,8 +89,10 @@ public partial class ModEntry
         {
             if (IsRemoteKingTransitionActive) item = CheckGeneratedItem(item,"drop initialization")!;
             var local = orig(drop,item);
-            if (local == null || local._itemData == null || local != item
-                || IsRemoteKingTransitionActive || !LobbySession._inActualRun || drop._level != me?._level)
+            // Roll only the exact object the native initializer returned unchanged.
+            // A replacement already owns its result, even if an address is reused.
+            if (local == null || local._itemData == null || !ReferenceEquals(local,item)
+                || IsRemoteKingTransitionActive || !LobbySession._inActualRun || !SameNativeProxy(drop._level,me?._level))
                 return local!;
             if (_net is { IsHost:false, IsAlive:true, id: > 1 } client && item != null)
             {
@@ -153,6 +161,6 @@ public partial class ModEntry
         };
         InstallCollector();
         Hook_PreciousItem.pickUp += (orig,e,h) =>
-        { if(h!=me || !TryPreciousKeyPickup(e,()=>orig(e,h)))orig(e,h); };
+        { if(me==null || !SameNativeProxy(h,me) || !TryPreciousKeyPickup(e,()=>orig(e,h)))orig(e,h); };
     }
 }

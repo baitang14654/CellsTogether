@@ -21,7 +21,7 @@ public partial class ModEntry
 
     private void ObservePlan(NetNode n,int owner,string[] p)
     {
-        if(!n.IsHost || owner is <2 or >4 || p.Length!=6 || !long.TryParse(p[2],out var epoch) ||
+        if(!n.IsHost || owner is <2 or >PartyLimits.MaxPlayers || p.Length!=6 || !long.TryParse(p[2],out var epoch) ||
            !cellPrices.ContainsKey(p[3]) || !int.TryParse(p[4],out var x) || !int.TryParse(p[5],out var y) ||
            !JoinReturnPoint.ValidCell(x,y) || assignments[owner] is not {MapDelegated:true} group ||
            group.MapOwner!=owner || group.Epoch!=epoch || !ConfirmedSeatMember(n,group,owner) ||

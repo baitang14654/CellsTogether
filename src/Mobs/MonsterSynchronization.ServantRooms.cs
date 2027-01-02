@@ -119,7 +119,7 @@ public partial class MobsSynchronization
         net=LobbySession.NetRef!;
         seat=net?.LocalSeat!;
         return net is {IsAlive:true,DrivesCombat:false,LeadsResidentMotion:false} &&
-            seat is {Epoch:>0,Owner:>=1 and <=4,Count:>=2} && seat.Owner!=net.id &&
+            seat is {Epoch:>0,Owner:>=1 and <=PartyLimits.MaxPlayers,Count:>=2} && seat.Owner!=net.id &&
             seat.Contains(net.id) && seat.Contains(seat.Owner) && net.MobLease(seat.Owner)>0 &&
             LobbySession._inActualRun && !ModEntry.IsRecoveryBarrierBlocking(net) &&
             s is {destroyed:false,life:>0,initDone:true,spr:not null,delayer:not null,_level:{destroyed:false} l} &&

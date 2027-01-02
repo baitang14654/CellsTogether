@@ -9,7 +9,7 @@ public partial class ModEntry
     private int seatMenus;
     private int activeCount;
     private long countChangedAt;
-    private readonly CombatSeat?[] assignments=new CombatSeat?[5];
+    private readonly CombatSeat?[] assignments=new CombatSeat?[PartyLimits.Slots];
 
     internal bool BeginFreeExit(NetNode n,string destination)
         =>BeginIndependentTravel(n,destination,false);
@@ -72,7 +72,7 @@ public partial class ModEntry
         UpdateArenas(n,here,now);
         nextSeats=now+(arenaBooks.Count>0?350:700);
         int seen=0, onHost=2, menus=LocalCombatSheltered?2:0, down=0;
-        for(int peer=2;peer<=4;peer++)
+        for(int peer=2;peer<=PartyLimits.MaxPlayers;peer++)
         {
             if(n.CombatPlayerLease(peer)==0 || !worldPeerWitnesses.TryGetValue(peer,out var witness) ||
                now-witness.At>5000 || witness.World.Run!=here.Run)continue;
@@ -95,14 +95,14 @@ public partial class ModEntry
 #endif
         // A departed explorer may still be fully connected to the room.
         // Drop only their old map's MOBDRAW subscription on a confirmed move.
-        for(int peer=2;peer<=4;peer++)
+        for(int peer=2;peer<=PartyLimits.MaxPlayers;peer++)
             if(prior[peer] is {} oldSeat && oldSeat.World.SameGrid(here) &&
                 assignments[peer] is {} newSeat && !newSeat.World.SameGrid(here))
                 MobSync.RemoveHostClientInterestForUser(peer);
         long floorActor=FreeRoutes && personalNet==n && pendingFreshPersonalNet!=n &&
             here.Run==personalRoomSeed && MayMergeNativeWorld(n)?actorEpoch:0;
         n.PublishCombatSeats(assignments,observedTravelLeases,floorActor,here,worldPeerWitnesses);
-        for(int id=2;id<=4;id++)
+        for(int id=2;id<=PartyLimits.MaxPlayers;id++)
             if(assignments[id] is {} grant)n.SendTogetherTo(id,grant.Encode(menus & grant.Mask));
         PublishArenas(n,here,now);
     }
@@ -152,7 +152,7 @@ public partial class ModEntry
         if(seat is {Delegated:true} && prior?.Owner==seat.Owner && prior.Epoch!=seat.Epoch)
         {
             if(seat.Owner==n.id)
-                for(int peer=1;peer<=4;peer++)
+                for(int peer=1;peer<=PartyLimits.MaxPlayers;peer++)
                     if(prior.Contains(peer) && !seat.Contains(peer))
                         MobSync.RemoveHostClientInterestForUser(peer);
             MobSync.RefreshCombatRoster(n,seat.World.Generation);

@@ -104,7 +104,7 @@ public partial class MobsSynchronization
         double x,double y,int dir)
     {
         if(mob is not Boss b || LobbySession.NetRef is not {DrivesCombat:false} n ||
-           area || peer is <1 or >4 || wire!=ArenaImpactCue.Wave && peer!=(n.LocalSeat?.Owner??1) ||
+           area || peer is <1 or >PartyLimits.MaxPlayers || wire!=ArenaImpactCue.Wave && peer!=(n.LocalSeat?.Owner??1) ||
            !ImpactLive(b,n) || !ImpactPosition(b,x,y) || dir is not (-1 or 1) ||
            b is Behemoth && IsMobCulledLocally(b))return;
         var actor=ImpactActor(b);

@@ -15,13 +15,13 @@ public partial class ModEntry
     {
         Hook_PerkMaster.onActivate += (orig,npc,hero,longPress) =>
         {
-            if (_net?.IsAlive == true && me != null && hero != me) return;
+            if (_net?.IsAlive == true && me != null && !SameNativeProxy(hero,me)) return;
             orig(npc,hero,longPress);
         };
         // PerkSelect writes only to its local Hero. No perk ID or reset is broadcast.
         Hook_PerkSelect.update += (orig,ui) =>
         {
-            if (ui.hero == me && _net is {IsAlive:true} n)
+            if (me!=null && SameNativeProxy(ui.hero,me) && _net is {IsAlive:true} n)
             {
                 localPerkPanel = ui;
                 if (!n.IsHost && Environment.TickCount64 >= nextPerkNotice)
@@ -34,7 +34,7 @@ public partial class ModEntry
         };
         Hook_PerkSelect.onDispose += (orig,ui) =>
         {
-            if (ui == localPerkPanel)
+            if (SameNativeProxy(ui,localPerkPanel))
             {
                 localPerkPanel = null;
                 nextPerkNotice = 0;

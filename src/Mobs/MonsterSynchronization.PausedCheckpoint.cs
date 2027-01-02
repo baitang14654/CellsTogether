@@ -17,11 +17,11 @@ public partial class MobsSynchronization
         var rows=new List<NetNode.MobStateSnapshot>();
         lock(Sync)
         {
-            if(!s_levelIdentityReady || s_levelIdentityToken!=generation || currentLevel!=level ||
+            if(!s_levelIdentityReady || s_levelIdentityToken!=generation || !SameNativeMobLevel(currentLevel,level) ||
                 level.destroyed || IsSyncQuiescedForTransition())return false;
             foreach(var (id,mob) in IdToMob.OrderBy(p=>p.Key))
             {
-                if(retired.ContainsKey(id) || !IsSyncMob(mob) || mob._level!=level || mob.life<=0)continue;
+                if(retired.ContainsKey(id) || !IsSyncMob(mob) || !SameNativeMobLevel(mob._level,level) || mob.life<=0)continue;
                 var type=BuildMobStateTypeSignature(mob);
                 if(string.IsNullOrEmpty(type))return false;
                 double x=GetWorldX(mob),y=GetWorldY(mob),frame=GetCurrentFrame(mob);
@@ -61,7 +61,7 @@ public partial class MobsSynchronization
 
         lock(Sync)
         {
-            if(!s_levelIdentityReady || s_levelIdentityToken!=generation || currentLevel!=level ||
+            if(!s_levelIdentityReady || s_levelIdentityToken!=generation || !SameNativeMobLevel(currentLevel,level) ||
                 level.destroyed || IsSyncQuiescedForTransition())return false;
         }
         var alive=rows.Where(row=>row.MaxLife>0).ToArray();
@@ -94,13 +94,13 @@ public partial class MobsSynchronization
             foreach(var row in alive)
             {
                 if(!TryGetTrackedMobBySyncIdLocked(row.Index,out var local) || local==null || local.destroyed ||
-                    local._level!=level || !DoesMobMatchStateType(local,row.Type) ||
+                    !SameNativeMobLevel(local._level,level) || !DoesMobMatchStateType(local,row.Type) ||
                     local.life!=row.Life || local.maxLife!=row.MaxLife ||
                     clientLastReportedMobLife.GetValueOrDefault(local,-1)!=row.Life)return false;
             }
             foreach(var mob in trackedMobs)
             {
-                if(!IsSyncMob(mob) || mob.destroyed || mob._level!=level || !IsMobHostileToPlayers(mob) ||
+                if(!IsSyncMob(mob) || mob.destroyed || !SameNativeMobLevel(mob._level,level) || !IsMobHostileToPlayers(mob) ||
                     BossSyncHelpers.IsBossEncounterCombatant(mob) || IsBossOwnedTransientPart(mob) || mob is dc.en.mob.MariaCat)
                     continue;
                 if(MobToId.TryGetValue(mob,out var id) && aliveIds.Contains(id))continue;
@@ -118,7 +118,7 @@ public partial class MobsSynchronization
 
     private static bool DropPausedCheckpointReplica(Mob mob)
     {
-        try {mob.destroy();return mob.destroyed || mob._level!=currentLevel;}
+        try {mob.destroy();return mob.destroyed || !SameNativeMobLevel(mob._level,currentLevel);}
         catch(Exception e){Log.Debug(e,"[WorldBarrier] Could not retire a non-authoritative replica");return false;}
     }
 }

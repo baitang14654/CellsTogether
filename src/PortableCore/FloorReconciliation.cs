@@ -34,7 +34,7 @@ internal sealed class FloorReconciliation
     // player id is reusable. Only the host knows the transport's per-peer lease.
     internal bool Bind(object session, long run, int local, CombatSeat? seat, NativeWorldWitness here)
     {
-        if (run <= 0 || local is <2 or >4 || seat is not {Delegated:true, Epoch:>0, World.Branch:0} ||
+        if (run <= 0 || local is <2 or >PartyLimits.MaxPlayers || seat is not {Delegated:true, Epoch:>0, World.Branch:0} ||
             !here.IsValid || !seat.World.SameGrid(here) || seat.Owner != local || !seat.Contains(local))
         {
             Reset();

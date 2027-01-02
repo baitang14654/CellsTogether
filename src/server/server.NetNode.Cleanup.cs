@@ -10,7 +10,7 @@ public sealed partial class NetNode
         _remotes.Clear();
         _roomHealth = null;
         localSeat=null;
-        combatSeats=new PublishedSeat?[5];
+        combatSeats=new PublishedSeat?[PartyLimits.Slots];
         separateMobGrids=ActivePartyCount=0;
         _primaryRemoteId = 0;
         _hasRemote = false;

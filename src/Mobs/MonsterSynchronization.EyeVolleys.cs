@@ -66,7 +66,7 @@ public partial class MobsSynchronization
                EyeVolleyCue.Continues(cast.Mega,cast.Opened,cast.Last,cast.Expected,
                    attack.SkillId,attack.Data,attack.AttackSeq))return;
             if(cast.Expected==0 && state.Mob is Beholder {destroyed:false,life:>0} b &&
-               !attack.RequiresTargetInArea && attack.TargetUserId is >=1 and <=4)
+               !attack.RequiresTargetInArea && attack.TargetUserId is >=1 and <=PartyLimits.MaxPlayers)
             {
                 bool Wave(NetNode.MobAttack a)=>EyeVolleyCue.BufferedWave(
                     ImpactRush(b),cast.Phase,cast.Expected,cast.Last,a.SkillId,a.Data,a.AttackSeq);
@@ -77,7 +77,7 @@ public partial class MobsSynchronization
                         var next=attacks[j];
                         if(next.Index!=attack.Index || next.Generation!=generation)continue;
                         if(next.AttackSeq==attack.AttackSeq+1 && !next.RequiresTargetInArea &&
-                           next.TargetUserId is >=1 and <=4 && Wave(next))return;
+                           next.TargetUserId is >=1 and <=PartyLimits.MaxPlayers && Wave(next))return;
                         break;
                     }
             }
@@ -165,7 +165,7 @@ public partial class MobsSynchronization
     private static bool PlaceEyeVolley(Beholder b,ClientMobAttackIntent i,long seq,double x,double y)
     {
         if(!IsClient(LobbySession.NetRef) || seq<=0 || i.RequiresTargetInArea ||
-           i.TargetUserId is <1 or >4 || b.bHidden || b.isDying || IsMobCulledLocally(b) ||
+           i.TargetUserId is <1 or >PartyLimits.MaxPlayers || b.bHidden || b.isDying || IsMobCulledLocally(b) ||
            !EyeVolleyCue.ReadStart(i.SkillId,i.Data,out int phase,out _,out _) ||
            BossStateSync.TryGetLastSyncedBossPhase(b,out int synced) && synced>phase ||
            !EyeOrigin(b,x,y))return false;

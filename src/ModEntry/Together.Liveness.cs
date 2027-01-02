@@ -13,11 +13,21 @@ public partial class ModEntry
         if (PresenceWire.Contact(peer,Environment.TickCount64,lastContact,silent)) Logger.Information("[Together] Peer {Peer} traffic resumed",peer);
     }
 
+    // Native animation and combat callbacks may expose the same body through
+    // a new proxy. A name, slot number or reused entity uid alone is not a match.
+    private static int FindGhostSlot(dc.Entity body)
+    {
+        for (int i=0; i<clients.Length; i++)
+            if (clients[i] is {} ghost && SameNativeProxy(ghost,body)) return i;
+        return -1;
+    }
+
     internal static bool SilentGhost(dc.Entity entity, bool forCombat=false)
     {
-        if (entity is not GhostKing ghost || Instance is not {} self) return false;
-        int slot=Array.IndexOf(clients,ghost);
-        if(slot<0 || clientIds[slot] is not (>=1 and <=4))return true;
+        if (entity is not KingSkin || Instance is not {} self) return false;
+        int slot=FindGhostSlot(entity);
+        if(slot<0)return entity is GhostKing;
+        if(clientIds[slot] is not (>=1 and <=PartyLimits.MaxPlayers))return true;
         var peer=clientIds[slot];
         // The new roster may precede the frame that removes a departing ghost.
         if(forCombat && _net is {IsHost:false,LocalSeat:{} seat} && !seat.Contains(peer))return true;
@@ -31,7 +41,7 @@ public partial class ModEntry
             if (displays.Remove(key,out var old)) old.Remove();
         receivedPose.Remove(peer);
         MultiplayerModUI.lifeUI.MultiplayerUI.ShowPartyHint(peer,PartyHint.Clear);
-        if(peer is >=1 and <=4)
+        if(peer is >=1 and <=PartyLimits.MaxPlayers)
         {
             ForgetSignal(peer);
             rescueMarkers[peer]?.Close();

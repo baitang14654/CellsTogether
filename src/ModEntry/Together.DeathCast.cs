@@ -34,9 +34,7 @@ public partial class ModEntry
     {
         deathPulse=now+DeathReceipt.HeartbeatMs;
         var line=sentDeath.Encode(step);
-        for(int peer=2;peer<=4;peer++)
-            if(peer!=n.id && seat.Contains(peer) && (!n.IsHost || ConfirmedSeatMember(n,seat,peer)))
-                n.SendTogetherTo(peer,line);
+        SendBossToFollowers(n,seat,line);
     }
 
     internal void DeathEnded(Death boss,bool executed)

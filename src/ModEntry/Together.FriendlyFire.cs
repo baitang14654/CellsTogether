@@ -6,7 +6,7 @@ public partial class ModEntry
 {
     private FireRule fireRule;
     private long fireSeen,fireSerial,fireNotifyAt;
-    private readonly FireWindow?[] fireRequests=new FireWindow?[25],fireReceipts=new FireWindow?[5];
+    private readonly FireWindow?[] fireRequests=new FireWindow?[PartyLimits.Slots * PartyLimits.Slots],fireReceipts=new FireWindow?[PartyLimits.Slots];
     private readonly (long Seat,long At,double X,double Y)[] fireTrail=new (long,long,double,double)[18];
     private int fireTrailIndex;
     private long fireTrailNext;
@@ -151,7 +151,7 @@ public partial class ModEntry
            group.World.Run!=personalRoomSeed || !hit.Current(fireRule,group.Epoch,group.Mask,now))return;
         // An authenticated attempt against this seat is final, even when a menu,
         // distance or invulnerability vetoes it. A retry must not wait out the veto.
-        if(!(fireRequests[hit.From*5+hit.To]??=new()).Take(hit,now) ||
+        if(!(fireRequests[hit.From*PartyLimits.Slots+hit.To]??=new()).Take(hit,now) ||
            !ActiveFirePeer(n,group,hit.From,now) || !ActiveFirePeer(n,group,hit.To,now))return;
         if(hit.To!=1 && (!locations.TryGetValue(hit.To,out var loc) || now-loc.Seen>3200 ||
             loc.Map!=group.World.Map || loc.Branch!=group.World.Branch ||

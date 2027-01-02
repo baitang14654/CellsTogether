@@ -250,7 +250,7 @@ public partial class InteractionSync :
             return false;
         try
         {
-            if (entity==null || entity._level!=ModEntry.me?._level ||
+            if (entity==null || !ModEntry.SameNativeProxy(entity._level,ModEntry.me?._level) ||
                 string.IsNullOrEmpty(GetCurrentInteractionLevelId())) return false;
             var (x, y) = GetEntityPixelPos(entity);
             if (!IsFinitePosition(x,y)) return false;
@@ -342,7 +342,7 @@ public partial class InteractionSync :
 
     private void EnsureInteractionRuntimeLevel(Level? level)
     {
-        if (_interactionRuntimeLevel==level)
+        if (ModEntry.SameNativeProxy(_interactionRuntimeLevel,level))
             return;
 
         _interactionRuntimeLevel = level;
@@ -353,7 +353,7 @@ public partial class InteractionSync :
         _scratchDoorsToRemove.Clear();
         foreach (var door in _openedDoors)
         {
-            if (door == null || level == null || !SafeRead(() => door._level == level, false))
+            if (door == null || level == null || !SafeRead(() => ModEntry.SameNativeProxy(door._level,level), false))
                 _scratchDoorsToRemove.Add(door!);
         }
         for (var i = 0; i < _scratchDoorsToRemove.Count; i++)
@@ -362,7 +362,7 @@ public partial class InteractionSync :
         var staleAutoCloseDoors = new List<Door>();
         foreach (var door in _doorHadAutoClose.Keys)
         {
-            if (door == null || level == null || !SafeRead(() => door._level == level, false))
+            if (door == null || level == null || !SafeRead(() => ModEntry.SameNativeProxy(door._level,level), false))
                 staleAutoCloseDoors.Add(door!);
         }
         for (var i = 0; i < staleAutoCloseDoors.Count; i++)
@@ -371,7 +371,7 @@ public partial class InteractionSync :
         var staleDoorAnchors = new List<Door>();
         foreach (var door in _doorStableAnchors.Keys)
         {
-            if (door == null || level == null || !SafeRead(() => door._level == level, false))
+            if (door == null || level == null || !SafeRead(() => ModEntry.SameNativeProxy(door._level,level), false))
                 staleDoorAnchors.Add(door!);
         }
         for (var i = 0; i < staleDoorAnchors.Count; i++)

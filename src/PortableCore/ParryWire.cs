@@ -9,7 +9,7 @@ internal sealed class ParryLedger
     public bool Accepted {get;private set;}
     public void Contact(int peer,long lease,long now)
     {
-        if(peer is <2 or >4 || lease<=0 || now<=0)return;
+        if(peer is <2 or >PartyLimits.MaxPlayers || lease<=0 || now<=0)return;
         var old=peers.GetValueOrDefault(peer);
         peers[peer]=(lease,now,old.Lease==lease?old.Serial:0);
     }
@@ -20,7 +20,7 @@ internal sealed class ParryLedger
 
     public bool Commit(int peer,long lease,int serial,long now,bool targeted,bool dashing)
     {
-        if(peer is <2 or >4 || lease<=0 || serial<=0 || now<=0 ||
+        if(peer is <2 or >PartyLimits.MaxPlayers || lease<=0 || serial<=0 || now<=0 ||
            !targeted && !dashing && !Witnessed(peer,lease,now))return false;
         if(peers.TryGetValue(peer,out var row) && row.Lease==lease && serial<=row.Serial)return false;
         peers[peer]=(lease,0,serial);
@@ -46,7 +46,7 @@ internal static class ParryWire
         if(p.Length<3 || !CoopWorldScope.Matches(scope,p[1]) ||
            !int.TryParse(p[2],NumberStyles.None,CultureInfo.InvariantCulture,out id) || id<=0)return false;
         if(!owner)return sender==1 && p.Length==3 && p[0]=="shieldOpen";
-        if(sender is <2 or >4 || p.Length<4 ||
+        if(sender is <2 or >PartyLimits.MaxPlayers || p.Length<4 ||
            !int.TryParse(p[3],NumberStyles.None,CultureInfo.InvariantCulture,out serial) || serial<=0)return false;
         if(p[0]=="shieldParried")return p.Length==4;
         return p[0]=="shieldStop" && p.Length==5 &&

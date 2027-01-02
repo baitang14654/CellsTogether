@@ -20,6 +20,8 @@ public sealed partial class NetNode
         public EndPoint? RemoteEndPoint => Client.Client?.RemoteEndPoint;
         private int _handshakeComplete;
         public bool HandshakeComplete => Volatile.Read(ref _handshakeComplete) != 0;
+        // Per connection, separate from receiving HELLO. A reused id starts closed.
+        public volatile bool IdentitySent;
 
         public ClientConnection(TcpClient client, int assignedId)
         {
@@ -50,6 +52,12 @@ public sealed partial class NetNode
         public int AssignedId { get; }
         private int _handshakeComplete;
         public bool HandshakeComplete => Volatile.Read(ref _handshakeComplete) != 0;
+        // Per connection, separate from receiving HELLO. A reused id starts closed.
+        public volatile bool IdentitySent;
+        public readonly object IdentityGate = new();
+        private int _healthSeeded;
+        public bool TryBeginHealthSeed() => IdentitySent && HandshakeComplete && !Closing &&
+            Interlocked.Exchange(ref _healthSeeded,1)==0;
         private readonly object _initialStateSync = new();
         private DateTime _lastInitialStateSentUtc = DateTime.MinValue;
         private long _lastPacketReceivedTicks;

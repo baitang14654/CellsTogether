@@ -146,7 +146,10 @@ public sealed partial class NetNode
 
                 _log.Information("[NetNode] Host accepted {ep}", connection.RemoteEndPoint);
 
-                await SendLineToClientSafe(connection, BuildWelcomeLine()).ConfigureAwait(false);
+                // The registry already owns the socket for cancellation. Keep
+                // the game thread from sending into it until both lines have
+                // been written, including during a busy join in a live room.
+                await SendLineToStreamSafe(connection.Stream,connection.SendLock,BuildWelcomeLine(),connection).ConfigureAwait(false);
 
                 // Identity BEFORE state. Handling "ID|" is what makes the joining peer adopt the
                 // Client role, and the launch coordinator refuses a RUNCOMMIT from a peer whose role
@@ -154,7 +157,13 @@ public sealed partial class NetNode
                 // client rejected a perfectly valid launch it would never be offered again, and sat
                 // in the lobby. (The Steam path already sent WELCOME+ID before its cached state,
                 // which is why this reproduced far more readily over direct IP.)
-                await SendLineToClientSafe(connection, $"ID|{assignedId}\n").ConfigureAwait(false);
+                await SendLineToStreamSafe(connection.Stream,connection.SendLock,$"ID|{assignedId}\n",connection).ConfigureAwait(false);
+                if(connection.Lifetime.IsCancellationRequested || ct.IsCancellationRequested || _disposed)
+                {
+                    CleanupHostClient(connection);
+                    continue;
+                }
+                connection.IdentitySent=true;
 
                 if (_role == NetRole.Host)
                 {
@@ -334,7 +343,7 @@ public sealed partial class NetNode
         using var delayed=RelayLabDelay.Open(stream,ct);
         int loss=int.TryParse(Environment.GetEnvironmentVariable("RELAY_QA_LOSS"),out var pct)?Math.Clamp(pct,0,85):0;
         var lossRandom=new Random(40633+(senderId??0)*3461+(Environment.GetEnvironmentVariable("TOGETHER_QA_INSTANCE") switch
-            {"guest"=>2,"guest3"=>3,"guest4"=>4,_=>1}));
+            {"guest"=>2,"guest3"=>3,"guest4"=>4,"guest5"=>5,"guest6"=>6,"guest7"=>7,"guest8"=>8,_=>1}));
         int realtime=0,dropped=0;
         var traffic=new RelayTrafficSample(senderId??0);
 #endif
@@ -546,7 +555,7 @@ public sealed partial class NetNode
 
     private Task SendLineToClientSafe(ClientConnection client, string line)
     {
-        return SendLineToStreamSafe(client.Stream, client.SendLock, line, client);
+        return client.IdentitySent ? SendLineToStreamSafe(client.Stream, client.SendLock, line, client) : Task.CompletedTask;
     }
 
     private async Task SendKnownUsersToClientSafe(ClientConnection connection)

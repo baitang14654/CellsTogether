@@ -80,7 +80,7 @@ namespace DeadCellsMultiplayerMod.MultiplayerModUI.Connection
         }
 
         /// <summary>
-        /// Spawns the four lobby beheaded slots (UIChrome bg + sprite + nick). This IS the players list.
+        /// Spawns the lobby beheaded slots (UIChrome bg + sprite + nick). This IS the players list.
         /// Position offsets are user-tuned; do not casually move the root.
         /// </summary>
         private void PlaceLobbyBeheadedUnderPlayerList(
@@ -113,6 +113,15 @@ namespace DeadCellsMultiplayerMod.MultiplayerModUI.Connection
             const double boxOffsetY = -95.0;
             const double headOffsetY = -48.0;
 
+            // Keep the four-column footprint beside the native menu. Fit
+            // both rows below the room code, including each nickname.
+            int slotCount = System.Math.Max(slots.Count, _ConnectionUI.LobbySlotCount);
+            const int columns = 4;
+            int rows = (slotCount + columns - 1) / columns;
+            double belowCode = this._lobbyPanelHeight > 0
+                ? this._lobbyPanelHeight + 18.0 * uiScale : 0;
+            const double rowHeight = approxTileHeight*beheadedScale + boxPadY*2 + nickGap + 31 + 10;
+            uiScale = System.Math.Min(uiScale,System.Math.Max(1,_layoutH-screenPad*2-belowCode)/(rows*rowHeight));
             double scale = beheadedScale * uiScale;
             double bodyW = approxTileWidth * scale;
             double bodyH = approxTileHeight * scale;
@@ -127,26 +136,24 @@ namespace DeadCellsMultiplayerMod.MultiplayerModUI.Connection
             this._lobbyBeheadedRoot = new dc.h2d.Object(null);
             this._panelRoot.addChild(this._lobbyBeheadedRoot);
 
-            int slotCount = System.Math.Max(slots.Count, _ConnectionUI.LobbySlotCount);
-            double rowW = step * slotCount - gapBetweenBeheaded * uiScale;
+            double rowW = step * columns - gapBetweenBeheaded * uiScale;
             this._lobbyBeheadedRoot.x = this._layoutW - System.Math.Max(panelW, rowW) - screenPad + rootXNudge;
 
             // The origin is the sprite anchor. Position the visible plate,
             // including its negative offset, below the entire room code.
-            double belowCode = this._lobbyPanelHeight > 0
-                ? this._lobbyPanelHeight + 18.0 * uiScale : 0;
             this._lobbyBeheadedRoot.y = screenPad + belowCode - plateDY;
 
             for (int i = 0; i < slotCount; i++)
             {
                 var slot = i < slots.Count ? slots[i] : _ConnectionUI.LobbyPlayerSlot.Empty;
                 bool occupied = slot.Occupied && !slot.IsConnecting;
-                double slotX = i * step;
+                double slotX = i % columns * step;
+                double slotY = i / columns * rowHeight * uiScale;
                 // Beheaded stays on the geometric slot center — do not nudge these.
                 double sprX = slotX + slotW * 0.5;
-                double sprY = slotH * 0.5;
+                double sprY = slotY + slotH * 0.5;
                 double plateX = slotX + plateDX;
-                double plateY = plateDY;
+                double plateY = slotY + plateDY;
 
                 var plate = new Graphics(this._lobbyBeheadedRoot);
                 UiChrome.DrawRaisedPlate(

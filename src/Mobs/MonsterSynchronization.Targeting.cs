@@ -557,11 +557,11 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                 for (int i = 0; i < trackedMobs.Count; i++)
                 {
                     var boss = trackedMobs[i];
-                    if (boss is not {destroyed:false, life:>0} || boss._level != level ||
+                    if (boss is not {destroyed:false, life:>0} || !SameNativeMobLevel(boss._level,level) ||
                         !BossSyncHelpers.IsBossMob(boss)) continue;
                     var target = ResolveCurrentHostPlayerCombatTarget(boss);
                     int id = ResolveHostTargetUserId(target,n.id);
-                    if (id is >=1 and <=4 && target != null && IsNamedCombatParticipant(boss,target,n,id))
+                    if (id is >=1 and <=PartyLimits.MaxPlayers && target != null && IsNamedCombatParticipant(boss,target,n,id))
                         result |= 1 << id;
                 }
             }

@@ -12,7 +12,7 @@ internal readonly record struct QueenOrigin(long Run,long Epoch,int Owner,QueenS
     internal static QueenSource Read(string? token,long run,long epoch,int owner)
     {
         if(token is not {Length:>=9 and <=45} || !token.StartsWith("q.",StringComparison.Ordinal) ||
-           run<=0 || epoch<=0 || owner is <1 or >4)return default;
+           run<=0 || epoch<=0 || owner is <1 or >PartyLimits.MaxPlayers)return default;
         var kind=(QueenSource)(token[^1]-'0');
         return kind is >=QueenSource.Melee and <=QueenSource.StompRanged &&
             token==new QueenOrigin(run,epoch,owner,kind).Wire?kind:default;
@@ -73,7 +73,7 @@ internal readonly record struct QueenSignal(long Run,long Epoch,int Owner,int Ge
 
 internal sealed class QueenVisitBook
 {
-    private readonly int[] hits=new int[5],signals=new int[5];
+    private readonly int[] hits=new int[PartyLimits.Slots],signals=new int[PartyLimits.Slots];
     internal int Guard{get;private set;}
     private long armed;
 
@@ -81,7 +81,7 @@ internal sealed class QueenVisitBook
     internal bool Notice(int player,int serial)=>Next(signals,player,serial);
     private static bool Next(int[] high,int player,int serial)
     {
-        if(player is <1 or >4 || serial is <=0 or >10000000 || serial<=high[player])return false;
+        if(player is <1 or >PartyLimits.MaxPlayers || serial is <=0 or >10000000 || serial<=high[player])return false;
         high[player]=serial;
         return true;
     }

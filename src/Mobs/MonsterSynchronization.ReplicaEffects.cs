@@ -16,7 +16,7 @@ public partial class MobsSynchronization
 
     internal static void ObserveProvisionalReplicaEffect(Level level,dc.Entity? entity)
     {
-        if(entity is not (Grenade or Bullet) || localReplicaEffects is not {} action || action.Owner!=level)return;
+        if(entity is not (Grenade or Bullet) || localReplicaEffects is not {} action || !SameNativeMobLevel(action.Owner,level))return;
         (action.Entities??=[]).Add(entity);
     }
 

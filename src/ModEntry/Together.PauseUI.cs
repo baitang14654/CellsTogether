@@ -533,14 +533,16 @@ public partial class ModEntry
                 if (inCoop && !_localFakeDead && !actor.controlsLocked(Ref<bool>.Null))
                     actor.lockControlsS(0.12);
 
-                // F9 quick toggle for Debug drawer while ESC is open
-                if (travelMenu == ui && !typing && CanOpenDebugControls(n) && SafeKeyPressed(120)) // F9 opens the drawer, not a warp.
+                // Keep the same pause and its button callbacks between update wrappers.
+                // Rebuilding every frame can detach an Interactive between press and release.
+                bool firstOpen = !SameNativeProxy(travelMenu,ui);
+                if (!firstOpen) ui = travelMenu!;
+                if (!firstOpen && !typing && CanOpenDebugControls(n) && SafeKeyPressed(120))
                 {
                     ToggleDebugDrawer();
                     pauseUiRebuildRequested = true;
                 }
 
-                bool firstOpen = travelMenu != ui;
                 var stamp=DisplayStamp.Read(ui.root.getScene());
                 if (!stamp.Valid) return;
                 if (stamp!=pauseDisplay)
@@ -555,7 +557,7 @@ public partial class ModEntry
                     if (firstOpen || pauseUiRebuildRequested || sig != lastPauseMenuSignature)
                     {
                         travelMenu = ui;
-                        if (firstOpen) menuOpened = now;
+                        if (firstOpen) { menuOpened = now; teammatePage=0; }
                         pauseUiRebuildRequested = false;
                         BuildBeautifiedPauseOverlay(ui, n, inCoop, now);
                         // Build clears the previous overlay, including its signature.
@@ -572,7 +574,7 @@ public partial class ModEntry
                     Qa6412RallyPanel(ui);
 #endif
                     if(!typing && !debugPanelExpanded)
-                        for (int i = 0; i < menuPlayers.Count && i < 4; i++)
+                        for (int i = 0; i < menuPlayers.Count; i++)
                             if (SafeKeyPressed(49 + i))
                                 SelectTraveler(ui, menuPlayers[i]);
 #if TOGETHER_QA
@@ -627,7 +629,7 @@ public partial class ModEntry
         if (inCoop && n != null)
         {
             if(n.IsHost)
-                for(int peer=2;peer<=4;peer++)
+                for(int peer=2;peer<=PartyLimits.MaxPlayers;peer++)
                     sb.Append('|').Append(n.CombatPlayerLease(peer)).Append('/').Append(n.DebugAccess.Revision(peer));
             sb.Append('|').Append(FreeRoutes).Append('|').Append(lastCard)
               .Append('|').Append(FriendlyEnabled(n,now)).Append('|').Append(fireRule.Percent)
@@ -662,6 +664,7 @@ public partial class ModEntry
         return $"伤 {hits}  药 {(card.Flasks < 0 ? "–" : card.Flasks.ToString())}  救 {card.Rescues}  赠 {card.Gifts}";
     }
 
+    private int teammatePage;
     private void BuildBeautifiedPauseOverlay(DefaultPause ui, NetNode? n, bool inCoop, long now)
     {
         ClearPauseOverlay();
@@ -670,7 +673,7 @@ public partial class ModEntry
         if (inCoop && n != null)
         {
             foreach (var (id, loc) in locations.OrderBy(e => e.Key))
-                if (id != n.id && now - loc.Seen < TeammateTravelPolicy.MaxVisualRosterAgeMs)
+                if (id is >=1 and <=PartyLimits.MaxPlayers && id != n.id && now - loc.Seen < TeammateTravelPolicy.MaxVisualRosterAgeMs)
                     menuPlayers.Add(id);
         }
 
@@ -757,15 +760,32 @@ public partial class ModEntry
             false,
             mainContainer);
         HudLayout.CenterLine(title,24,0,Math.Min(224,mainW*.49),headerH,25,0,false);
+        int pages=PartyPanelLayout.Pages(menuPlayers.Count);
+        teammatePage=Math.Clamp(teammatePage,0,pages-1);
+        double statsRight=mainW-12;
+        if(pages>1)
+        {
+            statsRight-=128;
+            var pageControl=AddPauseButton(mainContainer,statsRight+5,3,127,21,
+                $"队友 {teammatePage+1}/{pages}  ›",0x263348,0x385779,0xA78656,0xFFE8BA,.53,()=>
+                {
+                    if(ui!=travelMenu || ui.destroyed || ui.shouldClose)return;
+                    teammatePage=(teammatePage+1)%pages;
+                    pauseUiRebuildRequested=true;
+                });
+#if TOGETHER_QA
+            Qa651UiControl("teammate-next",pageControl);
+#endif
+        }
         if (inCoop && lastCard is {} own)
         {
             string mine = $"我  {StatusLine(own)}";
-            if (sceneW >= 1200 && mainW >= 535 && focusAwards + assistAwards + finishAwards > 0)
+            if (pages==1 && sceneW >= 1200 && mainW >= 535 && focusAwards + assistAwards + finishAwards > 0)
                 mine += $"  集火 {focusAwards}  助 {assistAwards}  终 {finishAwards}";
             var ownText = dc.Assets.Class.makeText(mine.AsHaxeString(),0xF6DC8C,false,mainContainer);
             double start=36+SafeTextWidth(title,"队伍 · 自由分队");
-            HudLayout.CenterLine(ownText,start,0,mainW-start-12,headerH,22,0);
-            ownText.x=mainW-12-SafeTextWidth(ownText,mine);
+            HudLayout.CenterLine(ownText,start,0,statsRight-start,headerH,22,0);
+            ownText.x=statsRight-SafeTextWidth(ownText,mine);
         }
 
         if(CanOpenDebugControls(n))
@@ -848,8 +868,10 @@ public partial class ModEntry
         else
         {
             TryGetCurrentVisibilityContext(out var localMap, out var localBranch);
-            for (int i = 0; i < menuPlayers.Count; i++)
+            int first=teammatePage*PartyPanelLayout.PerPage;
+            for (int i=first;i<menuPlayers.Count && i<first+PartyPanelLayout.PerPage;i++)
             {
+                int column=i-first;
                 int id = menuPlayers[i];
                 var loc = locations[id];
                 string rawName = TogetherRules.Clean(
@@ -867,9 +889,9 @@ public partial class ModEntry
                 bool inMenu = IsInMenu(id) || card?.Activity.HasFlag(PlayerActivity.Menu) == true;
                 if (downed) safeLife = 0;
 
-                var rowObj = new dc.h2d.Object(i<2 ? mainContainer : side);
+                var rowObj = new dc.h2d.Object(column<2 ? mainContainer : side);
                 double rw = layout.CardWidth;
-                rowObj.x = gap + (i==1 ? rw+gap : 0);
+                rowObj.x = gap + (column==1 ? rw+gap : 0);
                 rowObj.y = headerH + 3;
                 bool compactCard=rw<330;
                 double actionW = compactCard ? 71 : rw >= 470 ? 139 : 108;
@@ -1024,8 +1046,11 @@ public partial class ModEntry
             var curTxt=dc.Assets.Class.makeText(curTag.AsHaxeString(),0x9BC2E8,false,drawer);
             HudLayout.CenterLine(curTxt,245,0,panelW-253,headerH,18,0);
         }
-        AddPauseButton(drawer,124,4,114,22,"怪物 / 卷轴 / 装备",0x253048,0x364868,0x6D8199,0xE2EBFF,.53,
+        var actionsButton=AddPauseButton(drawer,124,4,114,22,"怪物 / 卷轴 / 装备",0x253048,0x364868,0x6D8199,0xE2EBFF,.53,
             ()=>{debugActionTab=1;debugConfirmMap=null;pauseUiRebuildRequested=true;});
+#if TOGETHER_QA
+        if(ClockRejoin)Qa651UiControl("clock-actions",actionsButton);
+#endif
         double cursorY = headerH + 8.0;
         if(debugConfirmMap is {} selected)
         {

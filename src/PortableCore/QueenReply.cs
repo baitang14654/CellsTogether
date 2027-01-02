@@ -119,8 +119,8 @@ internal readonly record struct QueenOrbit(long Run,long Seat,int Token,int Slot
 
     internal bool BelongsTo(QueenBatch batch,int id,int owner,long run,long seat) =>
         Valid && batch.Pack()!=null && Token==batch.Token && run==Run && seat==Seat &&
-        id is >=1 and <=10000000 && owner is >=1 and <=4 &&
-        (id-1)%4+1==owner && Source.Peer!=owner;
+        id is >=1 and <=10000000 && owner is >=1 and <=PartyLimits.MaxPlayers &&
+        ShotLedger.BelongsTo(id,owner) && Source.Peer!=owner;
 
     // #8727 uses a fixed speed, multiplied by 1.5 for a heavy shot.
     // PC294 re-enables gravity. Check the signed initial vertical

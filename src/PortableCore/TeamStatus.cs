@@ -13,7 +13,7 @@ internal readonly record struct TeamStatus(int Player, int Run, PlayerActivity A
 
     internal static TeamStatus? Parse(string[] p, bool host, int sender, int run)
     {
-        if (p.Length != 10 || p[0] != "team" || !int.TryParse(p[1], out int peer) || peer is <1 or >4 ||
+        if (p.Length != 10 || p[0] != "team" || !int.TryParse(p[1], out int peer) || peer is <1 or >PartyLimits.MaxPlayers ||
             (host ? sender != peer || peer == 1 : sender != 1) ||
             !int.TryParse(p[2], out int seed) || seed <= 0 || seed != run ||
             !PartyRules.TryActivity(p[3], peer, out var flags) ||
@@ -50,7 +50,7 @@ internal readonly record struct RescueTicket(int Helper, int Target, int Run, lo
         step = default;
         if (p.Length != 8 || p[0] != "aid" || p[1] is not ("0" or "1" or "2") ||
             !int.TryParse(p[2], out int helper) || !int.TryParse(p[3], out int target) ||
-            target is <1 or >4 || helper is <1 or >4 || helper == target ||
+            target is <1 or >PartyLimits.MaxPlayers || helper is <1 or >PartyLimits.MaxPlayers || helper == target ||
             !int.TryParse(p[4], out int run) || run < 1 ||
             !long.TryParse(p[5], out long epoch) || epoch < 1 ||
             !long.TryParse(p[6], out long down) || down < 1 ||

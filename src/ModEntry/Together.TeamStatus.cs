@@ -5,9 +5,9 @@ namespace DeadCellsMultiplayerMod;
 
 public partial class ModEntry
 {
-    private readonly TeamStatus?[] cards = new TeamStatus?[5];
-    private readonly long[] cardSeen = new long[5];
-    private readonly long[] cardRelayAfter = new long[5];
+    private readonly TeamStatus?[] cards = new TeamStatus?[PartyLimits.Slots];
+    private readonly long[] cardSeen = new long[PartyLimits.Slots];
+    private readonly long[] cardRelayAfter = new long[PartyLimits.Slots];
     private readonly RescuePayment rescuePayment = new();
     private RescueTicket? lastRescue;
     private long nextTeamUpdate, nextTeamSend, confirmedDamage;
@@ -37,7 +37,7 @@ public partial class ModEntry
     }
 
     private TeamStatus? RecentCard(int peer, long now) =>
-        peer is >=1 and <=4 && now - cardSeen[peer] < 5200 ? cards[peer] : null;
+        peer is >=1 and <=PartyLimits.MaxPlayers && now - cardSeen[peer] < 5200 ? cards[peer] : null;
 
     internal static bool MenuIndicator(int peer) =>
         Instance is {} inst && (inst.IsInMenu(peer) ||
@@ -61,7 +61,7 @@ public partial class ModEntry
 
     private void TickTeamStatus(NetNode n, long now)
     {
-        if (n.id is <1 or >4 || me is not {destroyed:false, _level.game.data.gameSeed:>0} hero) return;
+        if (n.id is <1 or >PartyLimits.MaxPlayers || me is not {destroyed:false, _level.game.data.gameSeed:>0} hero) return;
         long down = _localFakeDead ? _localFakeDeadStartedTicks : 0;
         var activity = LocalActivity(n);
         if (now < nextTeamUpdate && lastCard?.Down == down && lastCard?.Activity == activity) return;
@@ -109,7 +109,7 @@ public partial class ModEntry
 
     private CombatSeat? RescueGroup(NetNode n, int other)
     {
-        if (other is <1 or >4 || n.id == other || !MayMergeNativeWorld(n) ||
+        if (other is <1 or >PartyLimits.MaxPlayers || n.id == other || !MayMergeNativeWorld(n) ||
             IsRecoveryBarrierBlocking(n)) return null;
         var group = n.IsHost ? assignments[other] : n.LocalSeat;
         if (group == null || !group.Contains(n.id) || !group.Contains(other) ||
@@ -120,7 +120,7 @@ public partial class ModEntry
     }
 
     private bool ConfirmedSeatMember(NetNode n, CombatSeat group, int peer) =>
-        peer is >=2 and <=4 && assignments[peer] == group && observedTravelLeases[peer] != 0 &&
+        peer is >=2 and <=PartyLimits.MaxPlayers && assignments[peer] == group && observedTravelLeases[peer] != 0 &&
         n.CombatPlayerLease(peer) == observedTravelLeases[peer] &&
         worldPeerWitnesses.TryGetValue(peer, out var frame) && frame.World.SameGrid(group.World) &&
         Environment.TickCount64 - frame.At < 3200;

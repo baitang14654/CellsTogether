@@ -6,7 +6,7 @@ namespace DeadCellsMultiplayerMod;
 public partial class ModEntry
 {
     private readonly HashSet<SoloUse> soloUsed = new();
-    private readonly SoloGrant?[] soloIssued = new SoloGrant?[5];
+    private readonly SoloGrant?[] soloIssued = new SoloGrant?[PartyLimits.Slots];
     private SoloRequest? soloRequest;
     private SoloRescue? soloPrompt;
 #if TOGETHER_QA
@@ -40,7 +40,7 @@ public partial class ModEntry
     private bool HasDistantSurvivor(NetNode n, NativeWorldWitness here, long now)
     {
         bool survivor=false;
-        for(int id=1;id<=4;id++)
+        for(int id=1;id<=PartyLimits.MaxPlayers;id++)
         {
             if(id==n.id)continue;
             if(!locations.TryGetValue(id,out var place) || now-place.Seen>3200)continue;
@@ -78,7 +78,7 @@ public partial class ModEntry
         var here=CurrentNativeWorld(me?._level);
         if(!here.IsValid || here.Run!=personalRoomSeed || peer!=1 && here.Map==use.Floor.Map)return false;
         bool living=peer!=1 && !_localFakeDead && !_reviveOnArrival && me is {life:>0};
-        for(int id=2;id<=4;id++)
+        for(int id=2;id<=PartyLimits.MaxPlayers;id++)
         {
             if(id==peer || n.CombatPlayerLease(id)==0)continue;
             if(assignments[id] is not {} other || !ConfirmedSeatMember(n,other,id) ||
@@ -185,7 +185,7 @@ public partial class ModEntry
         long now=Environment.TickCount64;
         if(n.IsHost)
         {
-            if(sender is <2 or >4 || p[1]!="ask" || assignments[sender] is not {Delegated:true,Count:1} seat ||
+            if(sender is <2 or >PartyLimits.MaxPlayers || p[1]!="ask" || assignments[sender] is not {Delegated:true,Count:1} seat ||
                seat.Owner!=sender || seat.Epoch!=ticket.Seat || !ConfirmedSeatMember(n,seat,sender) ||
                !personalPeers.TryGetValue(sender,out var peer) || peer.Lease!=n.CombatPlayerLease(sender))return;
             var use=new SoloUse(peer.Key,seat.World);

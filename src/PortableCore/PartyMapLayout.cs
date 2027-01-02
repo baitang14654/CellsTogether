@@ -11,13 +11,21 @@ internal static class PartyMapLayout
 
     internal static bool Eligible(int local,int peer,bool inSeat,string map,int branch,
         string observedMap,int observedBranch,long age,int x,int y,int width,int height)=>
-        local is >=1 and <=4 && peer is >=1 and <=4 && peer!=local && inSeat &&
+        local is >=1 and <=PartyLimits.MaxPlayers && peer is >=1 and <=PartyLimits.MaxPlayers && peer!=local && inSeat &&
         map.Length>0 && map==observedMap && branch==observedBranch &&
         TeammateTravelPolicy.PositionFresh(age) &&
         x>=0 && y>=0 && x<width && y<height;
 
     internal static int Color(int peer)=>peer switch {
-        1=>0xFFD479, 2=>0x65EEEC, 3=>0xD7A2FF, _=>0xA8EA72 };
+        1=>0xFFD479, 2=>0x65EEEC, 3=>0xD7A2FF, 4=>0xA8EA72,
+        5=>0xFF9BC6, 6=>0x8CBBFF, 7=>0xFFA069, 8=>0xE9F7FD, _=>0xB3B9C5 };
+
+    // 3 × 5 pixel numerals work without colours or a font.
+    internal static int Digit(int peer)=>peer switch {
+        1=>0b010_110_010_010_111, 2=>0b111_001_111_100_111,
+        3=>0b111_001_111_001_111, 4=>0b101_101_111_001_001,
+        5=>0b111_100_111_001_111, 6=>0b111_100_111_101_111,
+        7=>0b111_001_010_010_010, 8=>0b111_101_111_101_111, _=>0 };
 
     internal static double Unit(double height,bool fullScreen)=>
         Math.Clamp(Math.Round(height/(fullScreen?320.0:96.0)*2)*.5,1,3.5);
@@ -41,7 +49,7 @@ internal static class PartyMapLayout
             else ay=Math.Sign(dy);
         }
         double x=Math.Clamp(mx+dx/ratio,pad,w-pad),y=Math.Clamp(my+dy/ratio,pad,h-pad);
-        // Up to three teammates can share a cell, including at an edge.
+        // Multiple teammates can share a cell, including at an edge.
         // Check bounded alternatives along the edge before moving inward.
         double best=-1;
         ReadOnlySpan<int> offsets=[0,-1,1,-2,2,-3,3];

@@ -18,7 +18,7 @@ internal sealed class RunePresentation
         if(!sent.TryGetValue(key,out var offer) || run!=offer.Run || seat!=offer.Seat || token!=offer.Token)return false;
         sent.Remove(key);
         int bit=TogetherRules.RoomRuneBit(key);
-        if(local is <2 or >4 || picker!=local || bit==0 || (seen&bit)!=0)return false;
+        if(local is <2 or >PartyLimits.MaxPlayers || picker!=local || bit==0 || (seen&bit)!=0)return false;
         seen|=bit;
         ready.Enqueue(offer);
         return true;

@@ -54,7 +54,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
 
         private static void SetHostClientInterestLocked(int mobSyncId, int userId, bool isInterested, bool onScreen)
         {
-            if (mobSyncId < 0 || userId is < 1 or > 4)
+            if (mobSyncId < 0 || userId is < 1 or > PartyLimits.MaxPlayers)
                 return;
             var viewers = hostClientInterestUsersBySyncId.GetValueOrDefault(mobSyncId)
                 .With(userId, isInterested, onScreen);
@@ -78,7 +78,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
         // A disconnect, menu return, or map change can happen without a final MOBDRAW.
         internal static void RemoveHostClientInterestForUser(int userId)
         {
-            if (userId is < 1 or > 4)
+            if (userId is < 1 or > PartyLimits.MaxPlayers)
                 return;
             lock (Sync)
             {
@@ -494,7 +494,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             if(skill==null || boss==null || !BossSyncHelpers.IsBossMob(boss) ||
                !bossOldSkillFocus.TryGetValue(skill,out var focus))return null;
             bossOldSkillFocus.Remove(skill);
-            if(GetCurrentFrame(boss)>focus.Until || focus.Player._level!=boss._level ||
+            if(GetCurrentFrame(boss)>focus.Until || !SameNativeMobLevel(focus.Player._level,boss._level) ||
                !IsPreservablePlayerCombatTargetForMob(boss,focus.Player))return null;
             return focus.Player;
         }

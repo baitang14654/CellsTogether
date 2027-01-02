@@ -14,7 +14,7 @@ public partial class ModEntry
         "Lighthouse"=>"灯塔三侍从",_=>"首领"
     };
 
-    private static string ArenaPeers(int mask)=>string.Join("、",Enumerable.Range(1,4)
+    private static string ArenaPeers(int mask)=>string.Join("、",Enumerable.Range(1,PartyLimits.MaxPlayers)
         .Where(id=>(mask&(1<<id))!=0).Select(id=>$"P{id}"));
 
     private void PublishArenaStatus(NetNode n,NativeWorldWitness world,ArenaBook book,ArenaView view,long now)
@@ -29,7 +29,7 @@ public partial class ModEntry
             view.Held,view.Health?.Percent??0);
         PresentArenaStatus(n,notice,now);
         string wire=notice.Encode();
-        for(int id=2;id<=4;id++)
+        for(int id=2;id<=PartyLimits.MaxPlayers;id++)
             if(n.CombatPlayerLease(id)>0 && n.CombatPlayerLease(id)==observedTravelLeases[id])
                 n.SendTogetherTo(id,wire);
     }

@@ -16,7 +16,7 @@ internal sealed class BridgeHandoff
 
     internal static BridgeHandoff? Capture(object session,long actor,int peer,CombatSeat? seat,NativeWorldWitness here)
     {
-        if(actor<=0 || peer is <2 or >4 || seat is not {Epoch:>0,MotionOwner:0} ||
+        if(actor<=0 || peer is <2 or >PartyLimits.MaxPlayers || seat is not {Epoch:>0,MotionOwner:0} ||
            seat.Owner!=peer || !seat.Contains(peer) || seat.Contains(1) || !here.IsValid ||
            here.Map!="PurpleGarden" || here.Branch!=0 || !here.SameGrid(seat.World))return null;
         return new(session,actor,seat);
@@ -31,7 +31,7 @@ internal sealed class BridgeHandoff
            seat.Epoch<=source.Epoch || !seat.World.SameGrid(source.World))return false;
         if(seat.Owner==source.Owner)
         {
-            if((seat.Mask&~28)!=0 || seat.Mask==source.Mask || (seat.Mask&source.Mask)!=source.Mask)
+            if((seat.Mask&~PartyLimits.GuestMask)!=0 || seat.Mask==source.Mask || (seat.Mask&source.Mask)!=source.Mask)
                 return false;
             source=seat;
             return true;
@@ -47,7 +47,7 @@ internal sealed class BridgeHandoff
     // actually moved from raised to lowered. A follower receipt cannot qualify.
     internal bool MayAdopt(object session,long epoch,int peer,int sender,CombatSeat? seat,
         NativeWorldWitness here,long age)=>
-        destination==null && age is >=0 and <2400 && sender is >=2 and <=4 && sender!=peer &&
+        destination==null && age is >=0 and <2400 && sender is >=2 and <=PartyLimits.MaxPlayers && sender!=peer &&
         ReferenceEquals(connection,session) && actor==epoch && source.Owner==peer &&
         seat==source && source.Contains(sender) && source.World.SameGrid(here);
 

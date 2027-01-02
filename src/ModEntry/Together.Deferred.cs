@@ -7,7 +7,7 @@ namespace DeadCellsMultiplayerMod;
 public partial class ModEntry
 {
     private readonly DeferredScrollBook scrollBank=new();
-    private readonly long[] nextSpend=new long[5];
+    private readonly long[] nextSpend=new long[PartyLimits.Slots];
     private long nextScrollStatus,lastScrollStatus;
     private int holdTicket,heldNumber,heldCount;
     private string heldKind="";
@@ -19,6 +19,8 @@ public partial class ModEntry
     private PersonalTierSnapshot? grantedAll;
     private string? restoredPersonalTier;
     private dc.ui.TierSelect? resumedPersonalDialog;
+    private long retryPersonalTierAt;
+    private int personalTierFailures;
 
     // The fourth fragment is removed by vanilla before its choice appears.
     // Keep the owed selection in the guest profile until validation updates
@@ -30,7 +32,7 @@ public partial class ModEntry
         {
             if(dialog.destroyed || dialog.closing)continue;
             var kind=Kind(dialog.ii);
-            if(kind=="QuarterUp" || DeferredScrollBook.Eligible(kind) && (dialog==resumedPersonalDialog || IsPersonalScrollEntity(dialog.sourceEnt)))
+            if(kind=="QuarterUp" || DeferredScrollBook.Eligible(kind) && (SameNativeProxy(dialog,resumedPersonalDialog) || IsPersonalScrollEntity(dialog.sourceEnt)))
                 return kind;
         }
         return null;
@@ -38,19 +40,33 @@ public partial class ModEntry
 
     private void ResumePersonalPicker(NetNode n)
     {
-        if(restoredPersonalTier is not {} kind || LocalMenuOpen || typing || !CanSpendLocal(n))return;
-        if(dc.tool.InventItem.Class.fromItem(kind.AsHaxeString(),null) is not {_itemData:not null} item)return;
-        var ui=new dc.ui.TierSelect(me,me,item);
-        if(!personalTierDialogs.Contains(ui))personalTierDialogs.Add(ui);
+        if(restoredPersonalTier is not {} kind || Environment.TickCount64<retryPersonalTierAt ||
+           LocalMenuOpen || typing || !CanSpendLocal(n))return;
+        if(dc.tool.InventItem.Class.fromItem(kind.AsHaxeString(),null) is not {_itemData:not null} item ||
+           TryBuildTier(item) is not {} ui)
+        {
+            DelayPersonalPicker(kind);
+            return;
+        }
+        personalTierDialogs.Add(ui);
+        NotifyScrollBusy(n,true);
         resumedPersonalDialog=ui;
         restoredPersonalTier=null;
         MultiplayerUI.PushSystemMessage("上次还有个人卷轴没选完，已恢复选择。",4,1);
     }
 
+    private void DelayPersonalPicker(string kind)
+    {
+        restoredPersonalTier=kind;
+        retryPersonalTierAt=++personalTierFailures<3 ? Environment.TickCount64+2300 : long.MaxValue;
+        if(retryPersonalTierAt==long.MaxValue)
+            MultiplayerUI.PushSystemMessage("个人卷轴界面未能打开，已保留。请在 Esc 菜单点手动恢复。",6,1);
+    }
+
     private void ResetDeferred()
     {
         scrollBank.Reset();Array.Clear(nextSpend);heldRequest.Clear();
-        for(int i=2;i<=4;i++)scrollTakes[i]=new();
+        for(int i=2;i<=PartyLimits.MaxPlayers;i++)scrollTakes[i]=new();
         scrollTakeId=0;
         automaticScroll=0;nextAutomatic=0;grantedAll=null;
         nextScrollStatus=lastScrollStatus=0;
@@ -62,7 +78,7 @@ public partial class ModEntry
     {
         if(!n.IsHost || actorEpoch<=0)return null;
         if(peer==1)return LobbySession.GetRoomPersonalKey(personalRoomWorld);
-        if(peer is <2 or >4 || !personalPeers.TryGetValue(peer,out var actor) ||
+        if(peer is <2 or >PartyLimits.MaxPlayers || !personalPeers.TryGetValue(peer,out var actor) ||
            actor.Lease!=n.CombatPlayerLease(peer) ||
            !personalProfiles.TryGetValue(actor.Key,out var profile) || profile.Tiers is not {IsValid:true})return null;
         return actor.Key;
@@ -92,7 +108,7 @@ public partial class ModEntry
         if(n.IsHost && now>=nextScrollStatus)
         {
             nextScrollStatus=now+1750;
-            for(int peer=1;peer<=4;peer++)
+            for(int peer=1;peer<=PartyLimits.MaxPlayers;peer++)
             {
                 if(ScrollActor(n,peer) is not {} key)continue;
                 var (first,total)=scrollBank.Pending(key);
@@ -176,7 +192,7 @@ public partial class ModEntry
 
     private void GrantHeld(NetNode n,int sender,int number,char color,PersonalTierSnapshot expected,bool live)
     {
-        if(sender is <1 or >4 || ScrollActor(n,sender) is not {} key ||
+        if(sender is <1 or >PartyLimits.MaxPlayers || ScrollActor(n,sender) is not {} key ||
             !expected.FromInventory || !MayMergeNativeWorld(n) || scrollBank.Find(key,number) is not {} entry ||
             !DeferredScrollBook.CanClaim(entry.Receipt.Kind,color))return;
         long now=Environment.TickCount64;

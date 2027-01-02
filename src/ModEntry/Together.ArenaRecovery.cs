@@ -110,7 +110,7 @@ public partial class ModEntry
            !SameNativeProxy(mob._level,me?._level) || !arenaWorld.SameGrid(seat.World))return false;
         // A late MOBSTATE with the old party size cannot shrink or inflate
         // a newer grant. Native phase changes with a new basis still pass.
-        for(int p=1;p<=4;p++)
+        for(int p=1;p<=PartyLimits.MaxPlayers;p++)
             if(p!=view.Players && maximum==Math.Clamp(Math.Round(h.Basis*n.CombatRules.Factor(LifeClass.Boss,p)),1,int.MaxValue))
                 return true;
         return false;

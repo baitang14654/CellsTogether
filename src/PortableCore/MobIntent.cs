@@ -18,7 +18,7 @@ internal readonly record struct MobIntent(int Generation,ulong Layout,int Id,dou
     internal static bool Read(string[] p,bool authority,int sender,bool control,out MobIntent obs)
     {
         obs=default;
-        if(!authority || sender is <2 or >4 || p.Length!=(control?9:6) ||
+        if(!authority || sender is <2 or >PartyLimits.MaxPlayers || p.Length!=(control?9:6) ||
             p[0]!=(control?"mobControl":"mobWake") ||
             !int.TryParse(p[1],out int gen) || gen<=0 ||
             !ulong.TryParse(p[2],NumberStyles.HexNumber,CultureInfo.InvariantCulture,out ulong layout) || layout==0 ||

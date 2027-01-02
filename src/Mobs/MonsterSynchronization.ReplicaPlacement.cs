@@ -34,7 +34,7 @@ public partial class MobsSynchronization
         dormantReplicaPlacements.Clear();
         lock (Sync)
         {
-            if (currentLevel is not {destroyed:false} || currentLevel!=ModEntry.me?._level) return;
+            if (currentLevel is not {destroyed:false} || !SameNativeMobLevel(currentLevel,ModEntry.me?._level)) return;
             int count=trackedMobs.Count;
             for (int i=0;i<System.Math.Min(count,96);i++)
             {
@@ -48,7 +48,7 @@ public partial class MobsSynchronization
 
         foreach(var (mob,target) in dormantReplicaPlacements)
         {
-            if (mob.destroyed || mob._level!=ModEntry.me?._level ||
+            if (mob.destroyed || !SameNativeMobLevel(mob._level,ModEntry.me?._level) ||
                 mob._isOnScreen() || !IsMobHostileToPlayers(mob) ||
                 BossSyncHelpers.IsBossEncounterCombatant(mob) || IsBossOwnedTransientPart(mob)) continue;
             try
@@ -78,7 +78,7 @@ public partial class MobsSynchronization
         orig(entity);
         if (!IsClient(LobbySession.NetRef) || !LobbySession._inActualRun ||
             entity is not Mob {destroyed:false,spr:{destroyed:false,visible:true} sprite} mob ||
-            mob._level!=ModEntry.me?._level || !IsSyncMob(mob) ||
+            !SameNativeMobLevel(mob._level,ModEntry.me?._level) || !IsSyncMob(mob) ||
             !IsMobHostileToPlayers(mob) || BossSyncHelpers.IsBossEncounterCombatant(mob) ||
             IsBossOwnedTransientPart(mob) || IsSyncQuiescedForTransition()) return;
         lock(Sync)

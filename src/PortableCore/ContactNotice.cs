@@ -6,7 +6,7 @@ namespace DeadCellsMultiplayerMod;
 internal sealed class ContactNotice
 {
     private int focused;
-    private readonly long[] next = new long[4];
+    private readonly long[] next = new long[PartyLimits.MaxPlayers];
 
     internal void TrackFocus(int current)
     {
@@ -15,7 +15,7 @@ internal sealed class ContactNotice
 
     internal bool ShouldSend(int player, long now)
     {
-        if (player is < 1 or > 4 || focused == player || now < next[player - 1])
+        if (player is < 1 or > PartyLimits.MaxPlayers || focused == player || now < next[player - 1])
             return false;
         focused = player;
         next[player - 1] = now + 320;

@@ -31,7 +31,7 @@ internal readonly record struct ServantArrow(int Cast,int Slot,int X16,int Y16,i
     }
 
     internal bool Launch(int id,ShotPoint p,string group,double dx,double dy,int w,int h)=>
-        id is >0 and <=10000000 && (id&3)==1 && p is {Owner:>0,Kind:1} && group=="amazonArrow" &&
+        id is >0 and <=10000000 && ShotLedger.BelongsTo(id,1) && p is {Owner:>0,Kind:1} && group=="amazonArrow" &&
         Bow is (-28 or -18 or -5 or 5 or 18 or 28) && X>=0 && Y>=0 && X<24.0*w && Y<=24.0*h &&
         Math.Abs(p.X-X)<80 && Math.Abs(p.Y-Y)<80 &&
         Math.Abs(dx+.45*Math.Cos(Angle))<=.001 && Math.Abs(dy+.45*Math.Sin(Angle))<=.001;

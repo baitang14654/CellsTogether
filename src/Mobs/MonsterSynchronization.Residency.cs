@@ -33,7 +33,7 @@ public partial class MobsSynchronization
     private static readonly Dictionary<(nint Pointer,int Uid,int Token),ResidentMobScope> residentMobScopes=[];
     private static NetNode? residentIdentityNet;
 
-    private static bool SameNativeMobLevel(Level? a,Level? b)
+    internal static bool SameNativeMobLevel(Level? a,Level? b)
     {
         if(a==null || b==null)return a==b;
         if(a==b)return true;

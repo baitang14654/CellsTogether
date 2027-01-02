@@ -1060,7 +1060,7 @@ public sealed partial class NetNode
     internal bool SendExitTransitionCommit(ExitTransitionCommit commit,int id,long lease)
     {
         if (_role!=NetRole.Host || !commit.Source.IsValid || !commit.Receipt.Valid || commit.Sequence<=0 ||
-            id is <2 or >4 || commit.Receipt.Token(id)==0 || lease==0)return false;
+            id is <2 or >PartyLimits.MaxPlayers || commit.Receipt.Token(id)==0 || lease==0)return false;
         ClientConnection? tcp;
         SteamClientConnection? steam;
         lock(_clientsLock)

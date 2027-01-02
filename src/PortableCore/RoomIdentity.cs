@@ -57,13 +57,13 @@ internal static class RoomIdentity
     internal static string Instance(string baseKey,int index)=>index switch
     {
         1=>baseKey,
-        2 or 3=>Tag("relay:copy:"+index+":"+baseKey),
+        >=2 and <=PartyLimits.MaxGuests=>Tag("relay:copy:"+index+":"+baseKey),
         _=>throw new ArgumentOutOfRangeException(nameof(index))
     };
 }
 
 // Only clients reserve a seat. A host and the first guest may start in either
-// order. All three clients from one Windows session can use the same folder.
+// order. Multiple clients from one Windows session can use the same folder.
 // Object lifetime, not mutex ownership or a PID, represents the reservation.
 // It survives a reconnect and vanishes when the game process exits.
 internal sealed class LocalGuestSeat : IDisposable
@@ -75,7 +75,7 @@ internal sealed class LocalGuestSeat : IDisposable
     {
         if(reservation!=null && roomKey==key)return RoomIdentity.Instance(key,index);
         Dispose();
-        for(int seat=1;seat<=3;seat++)
+        for(int seat=1;seat<=PartyLimits.MaxGuests;seat++)
         {
             var handle=new Mutex(false,@"Local\CellsTogether.Relay.Guest."+key+"."+seat,out bool created);
             if(!created){handle.Dispose();continue;}

@@ -97,7 +97,7 @@ public partial class MobsSynchronization
                 if(key>0)
                 {
                     shot.Flight=seq;
-                    if(shot.Peer is >=1 and <=4)peer=shot.Peer;
+                    if(shot.Peer is >=1 and <=PartyLimits.MaxPlayers)peer=shot.Peer;
                     StartKeeperReturn(shot,peer);
                 }
             }
@@ -124,7 +124,7 @@ public partial class MobsSynchronization
     private static void ReceiveKeeperHook(TimeKeeper b,string wire,int? data,bool area,int peer,int dir,
         long seq,double x,double y)
     {
-        if(area || dir is not (1 or -1) || peer is <1 or >4 || seq is <=0 or >int.MaxValue ||
+        if(area || dir is not (1 or -1) || peer is <1 or >PartyLimits.MaxPlayers || seq is <=0 or >int.MaxValue ||
            data is not >0 || LobbySession.NetRef is not {DrivesCombat:false} n || !EarlyBossLive(b,n) ||
            IsMobCulledLocally(b) || !ImpactPosition(b,x,y))return;
         bool prepare=wire is KeeperHookCue.Windup or KeeperHookCue.Slash;

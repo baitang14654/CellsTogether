@@ -73,7 +73,7 @@ public sealed partial class NetNode
     }
     internal void SendTogetherTo(int peer,string data)
     {
-        if(peer is <1 or >4 || peer==1 && (IsHost || localSeat is not {HostedArena:true}) || data.Length>508 || data.IndexOfAny(['\r','\n'])>=0) return;
+        if(peer is <1 or >PartyLimits.MaxPlayers || peer==1 && (IsHost || localSeat is not {HostedArena:true}) || data.Length>508 || data.IndexOfAny(['\r','\n'])>=0) return;
         var line="CT1|"+data+"\n";
         if(!IsHost)
         {

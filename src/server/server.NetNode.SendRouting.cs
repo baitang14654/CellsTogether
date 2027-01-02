@@ -64,7 +64,7 @@ public sealed partial class NetNode
     private volatile int separateMobGrids;
     internal void SetSeparateMobGrids(int mask)=>separateMobGrids=mask;
     internal static bool SkipGridSnapshot(int mask,int peer,string line)=>
-        peer is >=1 and <=4 && (mask & (1<<peer))!=0 &&
+        peer is >=1 and <=PartyLimits.MaxPlayers && (mask & (1<<peer))!=0 &&
         (line.StartsWith("MOBSTATE2|",StringComparison.Ordinal) ||
          line.StartsWith("MOBSTATE|",StringComparison.Ordinal) ||
          line.StartsWith("MOBMOVE|",StringComparison.Ordinal) ||
@@ -82,7 +82,7 @@ public sealed partial class NetNode
         if(transport.Role==NetRole.Host && localSeat is {HostedArena:true} arena && CombatWire.Scoped(line))
         {
             if(WrapCombat(arena,line) is {} packet)
-                for(int peer=2;peer<=4;peer++)
+                for(int peer=2;peer<=PartyLimits.MaxPlayers;peer++)
                     if(CombatWire.Allows(arena,1,peer,line.AsSpan().TrimEnd()))SendCombatTo(peer,packet,arena);
             return Task.CompletedTask;
         }
@@ -122,7 +122,7 @@ public sealed partial class NetNode
             {
                 steamSnapshot = new List<SteamClientConnection>(_steamClients.Count);
                 foreach (var c in _steamClients.Values)
-                    if(!SkipRoomCombat(c.AssignedId,line))steamSnapshot.Add(c);
+                    if(c.IdentitySent && !SkipRoomCombat(c.AssignedId,line))steamSnapshot.Add(c);
             }
             if (steamSnapshot.Count == 0) return;
             var sendType = ResolveSteamSendType(line);
@@ -255,22 +255,28 @@ public sealed partial class NetNode
 
     private Task SendLineToSteamClientSafe(SteamClientConnection client, string line, EP2PSend? sendType = null)
     {
+        if(client.IdentitySent)TrySendSteamPeerLine(client,line,sendType);
+        return Task.CompletedTask;
+    }
+
+    private bool TrySendSteamPeerLine(SteamClientConnection client, string line, EP2PSend? sendType = null)
+    {
         var bridge = _steamBridge;
         if (client.Closing || bridge == null)
-            return Task.CompletedTask;
+            return false;
         var encoded = ProtocolWire.Encode(line, MaxProtocolLineChars);
         if (!encoded.Success)
         {
             _log.Warning("[NetNode] Rejected Steam payload for {SteamId}: {Error}", client.SteamId.m_SteamID, encoded.Error);
-            return Task.CompletedTask;
+            return false;
         }
         var bytes = encoded.Bytes;
         NetTrafficDiagnostics.RecordSent(bytes.Length);
         var st = sendType ?? ResolveSteamSendType(line);
-        if (client.Closing) return Task.CompletedTask;
-        if (!bridge.TrySend(client.SteamId.m_SteamID, st, SteamP2PChannelHostToClient, bytes, out var err))
-            _log.Warning("[NetNode] Steam send failed to {SteamId}: {Error}", client.SteamId.m_SteamID, err);
-        return Task.CompletedTask;
+        if (client.Closing) return false;
+        if (bridge.TrySend(client.SteamId.m_SteamID, st, SteamP2PChannelHostToClient, bytes, out var err))return true;
+        _log.Warning("[NetNode] Steam send failed to {SteamId}: {Error}", client.SteamId.m_SteamID, err);
+        return false;
     }
 
     private Task SendLineToSteamBridgeSafe(ulong steamId, string line, EP2PSend sendType, int channel)

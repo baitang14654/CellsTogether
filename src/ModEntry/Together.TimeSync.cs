@@ -42,7 +42,7 @@ public partial class ModEntry
         if(!here.IsValid)return false;
         if(n.IsHost)
         {
-            for(int id=2;id<=4;id++)
+            for(int id=2;id<=PartyLimits.MaxPlayers;id++)
             {
                 if(n.CombatPlayerLease(id)<=0)continue;
                 if(!worldPeerWitnesses.TryGetValue(id,out var w) || now-w.At>3200 || w.World.Run!=here.Run)return false;
@@ -57,7 +57,7 @@ public partial class ModEntry
             if(n.LocalSeat is not {} seat || now-lastSeatAt>3200 || !seat.World.SameGrid(here))return false;
             members=seat.Mask;
             menus=seatMenus;
-            foreach(int id in _remoteDowned.Keys)if(id is >=1 and <=4)down|=1<<id;
+            foreach(int id in _remoteDowned.Keys)if(id is >=1 and <=PartyLimits.MaxPlayers)down|=1<<id;
         }
         return TogetherRules.PauseOnlyMap(LocalMenuOpen,level.game?.curCine is {destroyed:false},
             !IsRemoteKingTransitionActive,n.id,members,menus,down);

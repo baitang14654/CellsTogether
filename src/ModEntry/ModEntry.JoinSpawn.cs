@@ -37,7 +37,7 @@ public partial class ModEntry
         cell=default;
         try
         {
-            if(me is not {destroyed:false,life:>0} hero || hero._level!=level ||
+            if(me is not {destroyed:false,life:>0} hero || !SameNativeProxy(hero._level,level) ||
                Math.Abs(hero.dy)>=.32 || hero.distToGroundCase()>1 ||
                !JoinReturnPoint.ValidCell(hero.cx,hero.cy) ||
                !IsNativeTeammateStand(level,hero.cx,hero.cy,null))return false;
@@ -84,7 +84,7 @@ public partial class ModEntry
             MultiplayerUI.PushSystemMessage("中途进入定位超时，未强制传送。可在安全时手动恢复。",6,1);
             return;
         }
-        if(now<j.Next || me?._level is not {destroyed:false} level || level.game?.curLevel!=level)return;
+        if(now<j.Next || me?._level is not {destroyed:false} level || !SameNativeProxy(level.game?.curLevel,level))return;
         j.Next=now+220;
         var local=CurrentNativeWorld(level);
         if(!local.IsValid || local.Run!=j.Run)return;

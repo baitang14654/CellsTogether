@@ -5,7 +5,7 @@ namespace DeadCellsMultiplayerMod;
 internal sealed record SoloGrant(object Session,int Player,long Lease,SoloUse Use,SoloRescue Ticket)
 {
     internal bool Matches(object session,int player,long lease,SoloUse use,SoloRescue ticket) =>
-        ReferenceEquals(Session,session) && player is >=2 and <=4 && player==Player &&
+        ReferenceEquals(Session,session) && player is >=2 and <=PartyLimits.MaxPlayers && player==Player &&
         lease>0 && lease==Lease && use==Use && ticket.Valid && ticket==Ticket;
 }
 

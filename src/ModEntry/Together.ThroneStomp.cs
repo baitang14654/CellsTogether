@@ -36,9 +36,7 @@ public partial class ModEntry
         var point=new ThroneStomp(++throneStompSeq,kind,x,y);
         if(!point.Fits(map.wid,map.hei,boss.cx,boss.cy) || !throneStomps.Take(actorEpoch,seat,id,point.Seq,now))return;
         string data=point.Encode(CurrentWorldScope,seat,actorEpoch,id);
-        for(int peer=2;peer<=4;peer++)
-            if(peer!=n.id && seat.Contains(peer) && (!n.IsHost || ConfirmedSeatMember(n,seat,peer)))
-                n.SendTogetherTo(peer,data);
+        SendBossToFollowers(n,seat,data);
 #if TOGETHER_QA
         LogThroneStomp(boss,id,point);
 #endif

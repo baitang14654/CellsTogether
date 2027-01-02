@@ -12,7 +12,7 @@ internal static class FloorItemWire
         out FloorReport report)
     {
         report=default;
-        if(!seat.MapDelegated || seat.MapOwner!=peer || peer is <2 or >4 || room<=0 || lease<=0 || lease!=observed ||
+        if(!seat.MapDelegated || seat.MapOwner!=peer || peer is <2 or >PartyLimits.MaxPlayers || room<=0 || lease<=0 || lease!=observed ||
            p.Length!=8 || p[0]!="floorItem" || !long.TryParse(p[1],out long actor) || actor!=room ||
            !long.TryParse(p[2],out long epoch) || epoch<=0 || !seat.Accepts(peer,epoch) ||
            !int.TryParse(p[5],out int x) || !int.TryParse(p[6],out int y) ||

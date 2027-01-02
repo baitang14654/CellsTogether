@@ -42,7 +42,7 @@ public sealed partial class NetNode
         if (parts.Length == 3)
         {
             if (!int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out var seat) ||
-                seat is < 1 or > 4) return false;
+                seat is < 1 or > PartyLimits.MaxPlayers) return false;
             parsedId = seat;
         }
         else if (parts.Length != 2) return false;
@@ -84,7 +84,7 @@ public sealed partial class NetNode
         int i = 0;
         if (int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out var id))
         {
-            if (id is < 1 or > 4) return false;
+            if (id is < 1 or > PartyLimits.MaxPlayers) return false;
             parsedId = id;
             i++;
         }
@@ -256,7 +256,7 @@ public sealed partial class NetNode
 
             if (index < 0 || !MobWireCodec.FiniteMotion(x,y,time,dx,dy))
                 continue;
-            int focus = parts.Length == 10 && parts[9] is "2" or "3" or "4" ? parts[9][0] - '0' : 0;
+            int focus = parts.Length == 10 && PartyLimits.GuestDigit(parts[9]) ? parts[9][0] - '0' : 0;
             moves.Add(new MobMoveSnapshot(index, x, y, dir, animPayload, generation, time, dx, dy, focus));
         }
 
@@ -346,7 +346,7 @@ public sealed partial class NetNode
         if(seat!=null && (!seat.Delegated || !forceSenderId || senderId!=seat.Owner ||
             !seat.Contains(seat.Owner) || generation!=seat.World.Generation || mobIndex<=0))return false;
         if(parts.Length==7 && int.TryParse(parts[6],NumberStyles.None,CultureInfo.InvariantCulture,out int credit) &&
-           credit is >=1 and <=4 && (seat==null ? parsedUserId==1 : seat.Contains(credit)))killer=credit;
+           credit is >=1 and <=PartyLimits.MaxPlayers && (seat==null ? parsedUserId==1 : seat.Contains(credit)))killer=credit;
         die = new MobDie(parsedUserId, mobIndex, x, y, generation, type,killer);
         return true;
     }
@@ -368,7 +368,7 @@ public sealed partial class NetNode
         if (parts.Length is < 7 or > 10 || parts[2] is not ("0" or "1") || parts[3] is not ("0" or "1"))
             return false;
         if (strict && (parts.Length != 10 ||
-            parts[7] is not ("0" or "2" or "3" or "4") || parts[8] is not ("-1" or "0" or "1")))
+            parts[7] != "0" && !PartyLimits.GuestDigit(parts[7]) || parts[8] is not ("-1" or "0" or "1")))
             return false;
 
         if (!int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out var mobIndex))
@@ -628,7 +628,7 @@ public sealed partial class NetNode
         if (!TryParseBool(parts[6], out var isOnScreen))
             return false;
 
-        if (parsedUserId>4 || doorCx is <0 or >50000 || doorCy is <0 or >50000 ||
+        if (parsedUserId>PartyLimits.MaxPlayers || doorCx is <0 or >50000 || doorCy is <0 or >50000 ||
             !NativeWorldRecipe.Name(parts[7],64) || !DoorConsent.Parse(parts[8],out var consent) ||
             pressed!=(consent.Token>0) || pressed && !insideCircle)return false;
         state = new ExitReadyState(parsedUserId, doorCx, doorCy, pressed, insideCircle, isOutOfGame, isOnScreen, parts[7],consent);

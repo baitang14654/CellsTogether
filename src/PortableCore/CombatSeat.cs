@@ -5,7 +5,7 @@ namespace DeadCellsMultiplayerMod;
 // layout, including its side room and generation, never just a map name.
 internal sealed record CombatSeat(NativeWorldWitness World, long Epoch, int Owner, int Mask)
 {
-    internal bool Contains(int id) => id is >=1 and <=4 && (Mask & (1<<id))!=0;
+    internal bool Contains(int id) => id is >=1 and <=PartyLimits.MaxPlayers && (Mask & (1<<id))!=0;
     internal int Count => System.Numerics.BitOperations.PopCount((uint)Mask);
     internal bool Delegated => Owner!=1;
     // Positive only on a host-confirmed, active free-route boss layout.
@@ -28,7 +28,7 @@ internal sealed record CombatSeat(NativeWorldWitness World, long Epoch, int Owne
             body.StartsWith("CT1|parry|",StringComparison.Ordinal));
     internal static int ElectMotion(int mask,int incumbent,int unavailable)
     {
-        if((mask&2)!=0 || (mask&~28)!=0 || System.Numerics.BitOperations.PopCount((uint)mask)<2)return 0;
+        if((mask&2)!=0 || (mask&~PartyLimits.GuestMask)!=0 || System.Numerics.BitOperations.PopCount((uint)mask)<2)return 0;
         int active=mask & ~unavailable;
         return Elect(active!=0?active:mask,incumbent,false);
     }
@@ -40,13 +40,13 @@ internal sealed record CombatSeat(NativeWorldWitness World, long Epoch, int Owne
 
     internal static CombatSeat? Parse(string[] p,int local)
     {
-        if(p.Length is not (11 or 12 or 13 or 14) || p[0]!="seat" || local is <2 or >4 ||
+        if(p.Length is not (11 or 12 or 13 or 14) || p[0]!="seat" || local is <2 or >PartyLimits.MaxPlayers ||
            !int.TryParse(p[1],out int run) || !int.TryParse(p[3],out int seed) ||
            !int.TryParse(p[4],out int branch) || !int.TryParse(p[5],out int gen) ||
            !ulong.TryParse(p[6],NumberStyles.HexNumber,CultureInfo.InvariantCulture,out ulong layout) ||
            !long.TryParse(p[7],out long epoch) || epoch<=0 ||
-           !int.TryParse(p[8],out int owner) || owner is <1 or >4 ||
-           !int.TryParse(p[9],out int mask) || (mask & ~30)!=0 ||
+           !int.TryParse(p[8],out int owner) || owner is <1 or >PartyLimits.MaxPlayers ||
+           !int.TryParse(p[9],out int mask) || (mask & ~PartyLimits.MemberMask)!=0 ||
             !int.TryParse(p[10],out int menus) || (menus & ~mask)!=0)return null;
         var seat=new CombatSeat(new(run,p[2],seed,branch,gen,layout),epoch,owner,mask);
         if(!seat.World.IsValid || !seat.Contains(local) || seat.Delegated && !seat.Contains(owner))return null;
@@ -63,15 +63,15 @@ internal sealed record CombatSeat(NativeWorldWitness World, long Epoch, int Owne
         if(seat.Delegated && seat.Contains(1))return null;
         if(p.Length==11)return seat;
         if(!int.TryParse(p[11],NumberStyles.None,CultureInfo.InvariantCulture,out int motion) ||
-            owner!=1 || motion is <2 or >4 || ElectMotion(mask,motion,0)!=motion)return null;
+            owner!=1 || motion is <2 or >PartyLimits.MaxPlayers || ElectMotion(mask,motion,0)!=motion)return null;
         return seat with {MotionOwner=motion};
     }
 
     internal static int Elect(int mask,int incumbent,bool resident)
     {
         if(resident || (mask & 2)!=0)return 1;
-        if(incumbent is >=2 and <=4 && (mask & (1<<incumbent))!=0)return incumbent;
-        for(int id=2;id<=4;id++)if((mask & (1<<id))!=0)return id;
+        if(incumbent is >=2 and <=PartyLimits.MaxPlayers && (mask & (1<<incumbent))!=0)return incumbent;
+        for(int id=2;id<=PartyLimits.MaxPlayers;id++)if((mask & (1<<id))!=0)return id;
         return 0;
     }
 }

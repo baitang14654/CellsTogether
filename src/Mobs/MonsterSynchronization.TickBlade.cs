@@ -103,7 +103,7 @@ public partial class MobsSynchronization
     private static void ReplayTickBlade(MamaTick b,ClientMobAttackIntent i,long seq,Action<ClientMobAttackIntent> run)
     {
         if(!EarlyArenaLive(b,LobbySession.NetRef) || LobbySession.NetRef is not {DrivesCombat:false} n ||
-           seq<=0 || i.RequiresTargetInArea || i.TargetUserId is <1 or >4 || i.AttackDir is not (-1 or 1) ||
+           seq<=0 || i.RequiresTargetInArea || i.TargetUserId is <1 or >PartyLimits.MaxPlayers || i.AttackDir is not (-1 or 1) ||
            IsMobCulledLocally(b))return;
         int phase;
         var actor=TickActor(b);
@@ -149,7 +149,7 @@ public partial class MobsSynchronization
     private static bool PrepareTickSwing(MamaTick b,ClientMobAttackIntent i,long seq)
     {
         if(seq<1 || !EarlyArenaLive(b,LobbySession.NetRef) || !IsClient(LobbySession.NetRef) ||
-           i.RequiresTargetInArea || i.TargetUserId is <1 or >4 || i.AttackDir is not (-1 or 1) ||
+           i.RequiresTargetInArea || i.TargetUserId is <1 or >PartyLimits.MaxPlayers || i.AttackDir is not (-1 or 1) ||
            IsMobCulledLocally(b) || b.leftArm==null || b.rightArm==null)return false;
         BossStateSync.TryGetLastSyncedBossPhase(b,out int observed);
         if(!TickBladeCue.ReadSwing(i.SkillId,i.Data,observed,out int phase,out int hit))return false;

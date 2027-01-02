@@ -34,13 +34,28 @@ internal sealed class PeerMovement
 {
     private double x,y;
     private long lastY,lastX;
+    private int steps,direction;
     private bool initialized;
     public void Observe(double px,double py,long now)
     {
-        if (!initialized || Math.Abs(px-x) >= 0.8) { lastX=now; x=px; }
-        if (!initialized || Math.Abs(py-y) >= 0.8) { lastY=now; y=py; }
+        if(!double.IsFinite(px) || !double.IsFinite(py))return;
+        bool vertical=!initialized || Math.Abs(py-y)>=0.8;
+        if(vertical){lastY=now;y=py;steps=0;}
+        double distance=Math.Abs(px-x);
+        if(!initialized || distance>=0.8)
+        {
+            int dir=Math.Sign(px-x);
+            steps=vertical || distance>24 || now-lastX>150 ? 0 :
+                dir==direction ? Math.Min(steps+1,3) : 1;
+            direction=dir;
+            lastX=now;
+            x=px;
+        }
         initialized=true;
     }
+    // Position and art travel independently after a room switch. A warp or
+    // a single correction is not evidence that a new body is walking.
+    public bool Walking(long now) => steps>=3 && now-lastX is >=0 and <120 && now-lastY>=160;
     public string Resolve(string group,long now) =>
         initialized ? TogetherCombat.GroundPose(group,now-lastY,now-lastX < 120) : group;
 }

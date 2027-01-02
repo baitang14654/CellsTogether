@@ -9,7 +9,7 @@ public sealed partial class NetNode
     {
         if(!RushDraft.TryRead(line,IsHost,out var draft))return;
         int peer=IsHost?sender??0:1;
-        if(IsHost && peer is not (>=2 and <=4))return;
+        if(IsHost && peer is not (>=2 and <=PartyLimits.MaxPlayers))return;
         long lease=IsHost?CombatPlayerLease(peer):0;
         if(IsHost && lease<=0)return;
         // No native objects or menu actions on a transport thread.

@@ -367,7 +367,7 @@ namespace DeadCellsMultiplayerMod
             dc.level.LevelMap? map = null;
             try { map = me?._level?.map; } catch { }
 
-            if (map != null && ReferenceEquals(map, _cachedPosLevelMap) && _cachedPosLevelId.Length > 0)
+            if (map != null && SameNativeProxy(map, _cachedPosLevelMap) && _cachedPosLevelId.Length > 0)
                 return _cachedPosLevelId;
 
             string id;
@@ -396,10 +396,16 @@ namespace DeadCellsMultiplayerMod
             return id;
         }
 
+        // Two different layouts can both be called PrisonStart. Keep the
+        // location and world-witness exchange live for join, but never publish
+        // or draw sprite coordinates on the guest's temporary entrance.
+        private bool WaitingForJoinMap(NetNode net) =>
+            worldSyncHold?.Net==net && IsJoinPlacementPending(net);
+
         private void SendHeroCoords()
         {
             if (_netRole == NetRole.None) return;
-            if (_net == null || me == null || IsRemoteKingTransitionActive || IsRemoteKingCreationBlocked ||
+            if (_net == null || me == null || IsRemoteKingTransitionActive || IsRemoteKingCreationBlocked || WaitingForJoinMap(_net) ||
                 me._level?.map?.id == null || me.spr == null || me.spr.destroyed) return;
             int dir = me.dir;
 
@@ -427,7 +433,7 @@ namespace DeadCellsMultiplayerMod
         internal static bool TryGetClientIndex(int localId, int remoteId, out int index)
         {
             index = -1;
-            if (localId <= 0 || remoteId <= 0 || remoteId == localId)
+            if (localId is <1 or >PartyLimits.MaxPlayers || remoteId is <1 or >PartyLimits.MaxPlayers || remoteId == localId)
                 return false;
 
             var mapped = remoteId < localId ? remoteId - 1 : remoteId - 2;
@@ -563,7 +569,7 @@ namespace DeadCellsMultiplayerMod
 
             // Buffer snapshots while native code replaces or resumes the display tree. Creating a
             // GhostKing in this window can attach it to the outgoing level and break the return path.
-            if (IsRemoteKingTransitionActive || IsRemoteKingCreationBlocked)
+            if (IsRemoteKingTransitionActive || IsRemoteKingCreationBlocked || WaitingForJoinMap(net))
                 return;
 
             if (!net.TryConsumeRemoteSnapshot(out var remotes))
@@ -986,10 +992,11 @@ namespace DeadCellsMultiplayerMod
                 var stale = false;
                 try
                 {
+                    // Continue and native room changes can re-wrap a live Level.
+                    // Treating the view as a new room rebuilds the body every snapshot.
                     stale = existing.destroyed ||
                             me?._level == null ||
-                            existing._level == null ||
-                            existing._level != me._level ||
+                            !SameNativeProxy(existing._level, me._level) ||
                             existing.spr == null ||
                             existing.spr.destroyed ||
                             existing.spr.parent == null;
@@ -1845,7 +1852,7 @@ namespace DeadCellsMultiplayerMod
 
         private bool IsLocalInventory(Inventory self)
         {
-            return me != null && self != null && ReferenceEquals(self, me.inventory);
+            return me != null && self != null && SameNativeProxy(self, me.inventory);
         }
 
         private bool TryApplyRemoteWeaponUpdate(int remoteId, string? kindId, int slot, int permanentId, int? ammo = null)
@@ -1933,7 +1940,7 @@ namespace DeadCellsMultiplayerMod
                 existing = newItem;
             }
             else if(currentSlotItem != null &&
-                    !ReferenceEquals(currentSlotItem, existing) &&
+                    !SameNativeProxy(currentSlotItem, existing) &&
                     (currentSlotItem.permanentId == 0 ||
                      existing.permanentId == 0 ||
                      currentSlotItem.permanentId != existing.permanentId))
@@ -1944,7 +1951,7 @@ namespace DeadCellsMultiplayerMod
             if (slot >= 0)
                 existing.posID = slot;
 
-            var needsEquip = slot < 0 || !ReferenceEquals(currentSlotItem, existing);
+            var needsEquip = slot < 0 || !SameNativeProxy(currentSlotItem, existing);
             var needsAmmoUpdate = !DoesWeaponAmmoMatch(existing, ammo);
             if (!needsEquip && !needsAmmoUpdate)
                 return;
@@ -1978,13 +1985,13 @@ namespace DeadCellsMultiplayerMod
 
         private static void TryRemoveSupersededRemoteWeapon(Inventory inv, InventItem? superseded, InventItem replacement)
         {
-            if(inv == null || superseded == null || replacement == null || ReferenceEquals(superseded, replacement))
+            if(inv == null || superseded == null || replacement == null || SameNativeProxy(superseded, replacement))
                 return;
 
             try
             {
-                if(ReferenceEquals(inv.getEquippedWeaponOn(0), superseded) ||
-                   ReferenceEquals(inv.getEquippedWeaponOn(1), superseded))
+                if(SameNativeProxy(inv.getEquippedWeaponOn(0), superseded) ||
+                   SameNativeProxy(inv.getEquippedWeaponOn(1), superseded))
                     return;
 
                 inv.remove(superseded);

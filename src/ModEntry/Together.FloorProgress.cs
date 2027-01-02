@@ -5,10 +5,10 @@ namespace DeadCellsMultiplayerMod;
 public partial class ModEntry
 {
     private readonly FloorProgress floorProgress=new();
-    private readonly long[] floorSentTo=new long[5];
-    private readonly long[] floorResendAfter=new long[5];
+    private readonly long[] floorSentTo=new long[PartyLimits.Slots];
+    private readonly long[] floorResendAfter=new long[PartyLimits.Slots];
     private readonly FloorReconciliation floorReview=new();
-    private readonly FloorTransfer?[] floorUploads=new FloorTransfer?[5];
+    private readonly FloorTransfer?[] floorUploads=new FloorTransfer?[PartyLimits.Slots];
     private long floorSaveAt;
 
     private void FlushFloorProgress(NetNode n,long now)
@@ -21,7 +21,7 @@ public partial class ModEntry
                 floorReview.Pump(now,n.SendTogether);
             return;
         }
-        for(int id=2;id<=4;id++)
+        for(int id=2;id<=PartyLimits.MaxPlayers;id++)
         {
             if(floorUploads[id] is not {} snapshot)continue;
             if(assignments[id] is {Delegated:true} seat && seat.Epoch==snapshot.Epoch && seat.Owner==id &&
@@ -96,7 +96,7 @@ public partial class ModEntry
 
     private void ReceiveFloorProgress(NetNode n,int sender,string[] p)
     {
-        if(!FreeRoutes || actorEpoch<=0 || sender is <1 or >4 || !MayMergeNativeWorld(n))return;
+        if(!FreeRoutes || actorEpoch<=0 || sender is <1 or >PartyLimits.MaxPlayers || !MayMergeNativeWorld(n))return;
         var seat=n.IsHost?assignments[sender]:n.LocalSeat;
         if(seat is not {Delegated:true,World.Branch:0} || seat.World.Run!=personalRoomSeed)return;
         if(n.IsHost)

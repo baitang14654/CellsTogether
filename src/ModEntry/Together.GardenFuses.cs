@@ -70,14 +70,7 @@ public partial class ModEntry
                !PlantGroup(n,out var b,out var group,out int id) ||
                PlantKey(b,group,id,m) is not {} key)return;
             string wire=key.Encode(n.DrivesCombat);
-            if(n.DrivesCombat)
-            {
-                for(int peer=2;peer<=4;peer++)
-                    if(peer!=n.id && group.Contains(peer) && (!n.IsHost || ConfirmedSeatMember(n,group,peer)))
-                        n.SendTogetherTo(peer,wire);
-            }
-            // SendTogetherTo only targets downstream slots (2..4). The
-            // ToOwner channel forwards to P1 or the elected side room.
+            if(n.DrivesCombat)SendBossToFollowers(n,group,wire);
             else n.SendTogether(wire);
 #if TOGETHER_QA
             QaFuse(n,m,n.DrivesCombat?"offer":"tap",key);
@@ -109,8 +102,15 @@ public partial class ModEntry
 
     private void ReceiveGardenFuse(NetNode n,int sender,string[] p)
     {
-        if(p.Length!=8 || !PlantGroup(n,out var b,out var group,out int id) ||
-           !group.Contains(sender) || sender==n.id || n.IsHost && !ConfirmedSeatMember(n,group,sender) ||
+        if(p.Length!=8 || !PlantGroup(n,out var b,out var group,out int id))return;
+        // CombatWire.DeliveredAs normalizes the authenticated simulator to 1.
+        // GardenPlant validates the actual actor. Never remap a player's tap.
+        if(!n.DrivesCombat)
+        {
+            if(sender!=1 || p[0]!="gardenFuse")return;
+            sender=group.Owner;
+        }
+        if(!group.Contains(sender) || sender==n.id || n.IsHost && !ConfirmedSeatMember(n,group,sender) ||
            n.DrivesCombat && DownIndicator(sender) || b.mushes is not {length:>0} list ||
            !int.TryParse(p[5],out int cx) || !int.TryParse(p[6],out int cy))return;
         for(int i=0;i<list.length;i++)

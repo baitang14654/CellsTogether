@@ -360,7 +360,7 @@ public partial class ModEntry
                 f.Next=now+600;
                 var step=f.Advance?EndingStep.Advance:f.Running?EndingStep.Play:EndingStep.Stage;
                 var body=round.Signal(step).Encode();
-                for(int peer=2;peer<=4;peer++)
+                for(int peer=2;peer<=PartyLimits.MaxPlayers;peer++)
                     if(EndingParticipantLease(n,peer)>0)n.SendTogetherTo(peer,body);
             }
         }

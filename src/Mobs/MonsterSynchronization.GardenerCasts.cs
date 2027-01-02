@@ -152,7 +152,7 @@ public partial class MobsSynchronization
     private static void ReceiveGardenerCast(GardenerBoss b,string wire,int? key,bool area,int peer,int dir,
         long seq,double x,double y)
     {
-        if(area || peer is <1 or >4 || dir is not (-1 or 1) || seq is <=0 or >int.MaxValue ||
+        if(area || peer is <1 or >PartyLimits.MaxPlayers || dir is not (-1 or 1) || seq is <=0 or >int.MaxValue ||
            LobbySession.NetRef is not {DrivesCombat:false} n || !EarlyBossLive(b,n) ||
            IsMobCulledLocally(b) || !ImpactPosition(b,x,y))return;
         var book=GardenState(b,n);

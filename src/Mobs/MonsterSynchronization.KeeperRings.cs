@@ -123,7 +123,7 @@ public partial class MobsSynchronization
     private static void ReplayKeeperRise(TimeKeeper b,int? data,long seq,double x,double y,
         bool area,int peer,int dir,Action run)
     {
-        if(area || peer is <1 or >4 || dir is not (-1 or 1) ||
+        if(area || peer is <1 or >PartyLimits.MaxPlayers || dir is not (-1 or 1) ||
            LobbySession.NetRef is not {DrivesCombat:false} net || !EarlyBossLive(b,net) ||
            IsMobCulledLocally(b) || !ImpactPosition(b,x,y) ||
            !KeeperRingCue.Read(data,true,b.bossRushModifiers?.enabled==true,seq,

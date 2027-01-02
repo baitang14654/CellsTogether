@@ -67,13 +67,13 @@ internal readonly record struct RushDraft(Guid Room,long Run,int Sequence,char S
 // on the same transport connections, for the same ordered route.
 internal sealed class RushVotes
 {
-    private readonly long[] leases=new long[5];
+    private readonly long[] leases=new long[PartyLimits.Slots];
     private int mask,ready;
     internal bool Capture(DoorReceipt door,Func<int,long> current)
     {
         mask=ready=0;
         if(!door.Valid || door.Kind!="BossRushDoor")return false;
-        for(int i=2;i<=4;i++)
+        for(int i=2;i<=PartyLimits.MaxPlayers;i++)
         {
             if(door.Token(i)==0)continue;
             if((leases[i]=current(i))<=0){mask=0;return false;}
@@ -83,11 +83,11 @@ internal sealed class RushVotes
     }
     internal bool Live(Func<int,long> current)
     {
-        for(int i=2;i<=4;i++)
+        for(int i=2;i<=PartyLimits.MaxPlayers;i++)
             if((mask&(1<<i))!=0 && current(i)!=leases[i])return false;
         return mask!=0;
     }
-    internal bool Member(int id,long lease)=>id is >=2 and <=4 && (mask&(1<<id))!=0 &&
+    internal bool Member(int id,long lease)=>id is >=2 and <=PartyLimits.MaxPlayers && (mask&(1<<id))!=0 &&
         lease>0 && lease==leases[id];
     internal bool Accept(int id,long lease,RushDraft proposal,RushDraft reply)
     {

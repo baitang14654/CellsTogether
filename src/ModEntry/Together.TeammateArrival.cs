@@ -24,7 +24,7 @@ public partial class ModEntry
         {
             if(entities.getDyn(i) is not ZDoor {destroyed:false,lockZDoor:false,destMap:{}} door)continue;
             for(int j=0;j<subLevels.length;j++)
-                if(subLevels.getDyn(j) is Level candidate && candidate.map==door.destMap &&
+                if(subLevels.getDyn(j) is Level candidate && SameNativeProxy(candidate.map,door.destMap) &&
                    (desiredBranch==0?!candidate.isSubLevel:candidate.isSubLevel && ComputeCanonicalBranchToken(candidate)==desiredBranch))
                 {yield return door;break;}
         }
@@ -33,7 +33,7 @@ public partial class ModEntry
     private bool TryUseNativeTeammateDoor(ZDoor door)
     {
         if(me is not {destroyed:false,life:>0} local || local._level is not {destroyed:false} here ||
-           door.destroyed || door._level!=here || door.destMap==null || door.lockZDoor)return false;
+           door.destroyed || !SameNativeProxy(door._level,here) || door.destMap==null || door.lockZDoor)return false;
         // Move only the initiating player's Hero. Never use activateSubLevel as a
         // substitute for a native rejection; plot/rune locks must still apply.
         int fromX=local.cx,fromY=local.cy;
@@ -53,7 +53,7 @@ public partial class ModEntry
         }
         catch
         {
-            if(!local.destroyed && local._level==here)
+            if(!local.destroyed && SameNativeProxy(local._level,here))
                 local.setPosCase(fromX,fromY,fromXr,fromYr);
             return false;
         }

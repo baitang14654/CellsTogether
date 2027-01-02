@@ -94,7 +94,7 @@ public partial class ModEntry
                 tip.setRelativePos(hero,area.widPx,0);
             }
             int mask=bullet==null?0:partyShotContacts.GetValueOrDefault(bullet.__uid);
-            for(int id=1;id<=4;id++)
+            for(int id=1;id<=PartyLimits.MaxPlayers;id++)
             {
                 int bit=1<<id;
                 if(id==n.id || (mask&bit)!=0 || !seat.Contains(id) ||

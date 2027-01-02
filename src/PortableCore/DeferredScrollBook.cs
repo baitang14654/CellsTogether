@@ -33,7 +33,7 @@ internal sealed class DeferredScrollBook
 
     private void Compact()
     {
-        if(entries.Count<=Limit-4)return;
+        if(entries.Count<=Limit-PartyLimits.MaxPlayers)return;
         // A later successful claim includes the previous floor, regardless
         // of ticket order. Keep pending tickets and one checkpoint per player.
         foreach(var group in entries.Values.Where(e=>e.Result!=null).GroupBy(e=>e.Key).ToArray())
@@ -48,7 +48,7 @@ internal sealed class DeferredScrollBook
         }
     }
     internal bool CanHold(string key,int number)=>Key(key) && number>0 &&
-        entries.Count<=Limit-4 && !entries.ContainsKey((key,number));
+        entries.Count<Limit && !entries.ContainsKey((key,number));
     internal (Entry? First,int Count) Pending(string key)
     {
         Entry? next=null; int pending=0;
@@ -90,7 +90,8 @@ internal sealed class DeferredScrollBook
         string[] keys=players.Distinct().ToArray();
         if(keys.Length==0)return commit();
         Compact();
-        if(!Valid(receipt) || keys.Length>4 || keys.Any(k=>!CanHold(k,receipt.Ticket)))return false;
+        if(!Valid(receipt) || keys.Length>PartyLimits.MaxPlayers || entries.Count>Limit-keys.Length ||
+           keys.Any(k=>!CanHold(k,receipt.Ticket)))return false;
         foreach(var key in keys)entries.Add((key,receipt.Ticket),new(key,receipt));
         bool saved=false;
         try {return saved=commit();}

@@ -50,18 +50,18 @@ internal readonly record struct Meeting(long Run,long Seat,string Event,int X,in
 
 internal sealed class Attendance
 {
-    private readonly long[] leases=new long[5], reported=new long[5];
+    private readonly long[] leases=new long[PartyLimits.Slots], reported=new long[PartyLimits.Slots];
     internal void Arrive(int id,long lease,long now)
     {
-        if(id is <1 or >4 || lease<=0 || now<reported[id])return;
+        if(id is <1 or >PartyLimits.MaxPlayers || lease<=0 || now<reported[id])return;
         leases[id]=lease;
         reported[id]=now;
     }
     internal void Leave(int id,long lease,long now)
     {
-        if(id is <1 or >4 || lease<=0 || leases[id]!=lease || now<reported[id])return;
+        if(id is <1 or >PartyLimits.MaxPlayers || lease<=0 || leases[id]!=lease || now<reported[id])return;
         leases[id]=0;reported[id]=now;
     }
-    internal bool Present(int id,long lease,long now)=>id is >=1 and <=4 && lease>0 && leases[id]==lease &&
+    internal bool Present(int id,long lease,long now)=>id is >=1 and <=PartyLimits.MaxPlayers && lease>0 && leases[id]==lease &&
         now>=reported[id] && now-reported[id]<Meeting.FreshMs;
 }

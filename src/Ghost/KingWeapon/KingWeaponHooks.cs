@@ -152,7 +152,7 @@ internal static class KingWeaponHooks
            sec > 0 &&
            sec <= SuppressLocalHeroSkillLockMaxSeconds &&
            ModEntry.me != null &&
-           ReferenceEquals(self, ModEntry.me) &&
+           ModEntry.SameNativeProxy(self, ModEntry.me) &&
            !ShouldBypassKingContextControlSuppression(self))
             return;
         orig(self, sec);
@@ -235,28 +235,28 @@ internal static class KingWeaponHooks
 
     private static void Hook_Entity_recoil(Hook_Entity.orig_recoil orig, Entity self, double dx)
     {
-        if(KingWeaponSupport.IsInKingContext && ModEntry.me != null && ReferenceEquals(self, ModEntry.me))
+        if(KingWeaponSupport.IsInKingContext && ModEntry.me != null && ModEntry.SameNativeProxy(self, ModEntry.me))
             return;
         orig(self, dx);
     }
 
     private static void Hook_Entity_bump(Hook_Entity.orig_bump orig, Entity self, double dy, double ignoreResist, bool? dx)
     {
-        if(KingWeaponSupport.IsInKingContext && ModEntry.me != null && ReferenceEquals(self, ModEntry.me))
+        if(KingWeaponSupport.IsInKingContext && ModEntry.me != null && ModEntry.SameNativeProxy(self, ModEntry.me))
             return;
         orig(self, dy, ignoreResist, dx);
     }
 
     private static void Hook_Entity_bumpAwayFrom(Hook_Entity.orig_bumpAwayFrom orig, Entity self, Entity e, double? pow, bool? ignoreResist)
     {
-        if(KingWeaponSupport.IsInKingContext && ModEntry.me != null && ReferenceEquals(self, ModEntry.me))
+        if(KingWeaponSupport.IsInKingContext && ModEntry.me != null && ModEntry.SameNativeProxy(self, ModEntry.me))
             return;
         orig(self, e, pow, ignoreResist);
     }
 
     private static void Hook_Entity_cancelVelocities(Hook_Entity.orig_cancelVelocities orig, Entity self)
     {
-        if(KingWeaponSupport.IsInKingContext && ModEntry.me != null && ReferenceEquals(self, ModEntry.me))
+        if(KingWeaponSupport.IsInKingContext && ModEntry.me != null && ModEntry.SameNativeProxy(self, ModEntry.me))
             return;
         orig(self);
     }
@@ -824,7 +824,7 @@ internal static class KingWeaponHooks
 
     private static void Hook_Ammo_startMagnet(Hook_Ammo.orig_startMagnet orig, Ammo self, Entity e)
     {
-        if(TryGetAmmoSource(self, out var source) && source != null && ModEntry.me != null && ReferenceEquals(e, ModEntry.me))
+        if(TryGetAmmoSource(self, out var source) && source != null && ModEntry.me != null && ModEntry.SameNativeProxy(e, ModEntry.me))
         {
             orig(self, source);
             return;
@@ -842,14 +842,14 @@ internal static class KingWeaponHooks
     private static void Hook_Ammo_retrieve(Hook_Ammo.orig_retrieve orig, Ammo self, Hero h)
     {
         orig(self, h);
-        if(ModEntry.me != null && ReferenceEquals(h, ModEntry.me))
+        if(ModEntry.me != null && ModEntry.SameNativeProxy(h, ModEntry.me))
             ModEntry.Instance?.NotifyLocalAmmoChangedFromKingWeaponHooks(self?.item);
     }
 
     private static void Hook_Ammo_pickUp(Hook_Ammo.orig_pickUp orig, Ammo self, Hero h)
     {
         orig(self, h);
-        if(ModEntry.me != null && ReferenceEquals(h, ModEntry.me))
+        if(ModEntry.me != null && ModEntry.SameNativeProxy(h, ModEntry.me))
             ModEntry.Instance?.NotifyLocalAmmoChangedFromKingWeaponHooks(self?.item);
     }
 

@@ -114,8 +114,10 @@ public partial class LevelExitSync
 
     private static bool ValidForShortcut(Hero hero,NetNode n) =>
         ModEntry.Instance is {FreeRoutes:false} entry && entry.CanAnswerDoor(n) && !ModEntry.IsLocalPlayerDowned() &&
-        !IsInBossFight() && !hero.inCombat() && !hero.inDanger() &&
-        !hero.controlsLocked(HaxeProxy.Runtime.Ref<bool>.Null);
+        !IsInBossFight() && !hero.inCombat() && !hero.inDanger();
+
+    private bool ShortcutLocked(Hero? hero) =>
+        _shortcut.HasValue && (hero==null || hero.controlsLocked(HaxeProxy.Runtime.Ref<bool>.Null));
 
     private bool FreshRemotePress(PlayerExitState s,NetNode n,CombatSeat group,ModEntry entry) =>
         s.UserId!=n.id && s.Pressed && s.InsideCircle && !IsPlayerDownedForExit(s.UserId,n.id) &&
@@ -141,7 +143,7 @@ public partial class LevelExitSync
         if(LobbySession.NetRef is not {IsAlive:true} n || IsTransitionInProgress ||
            ModEntry.me is not {destroyed:false,_level:{destroyed:false} level} hero ||
            ModEntry.Instance is not {} entry || entry.DoorGroup(n) is not {} group || _localPressed ||
-           !ValidForShortcut(hero,n))return false;
+           !ValidForShortcut(hero,n) || hero.controlsLocked(HaxeProxy.Runtime.Ref<bool>.Null))return false;
         Entity? offer=null;
         PlayerExitState? invitation=null;
         foreach(var state in _playerStates.Values)
@@ -165,10 +167,13 @@ public partial class LevelExitSync
     {
         target=null;
         if(_shortcut is not {} a)return false;
+        // The guest checks this before reading the host receipt for this frame.
+        // A temporary input lock can delay application but isn't a withdrawal.
+        bool committed=_pendingNativeSeedExit is {} wait && wait.Net==n && MatchesPress(n,wait.Commit);
         if(!_localPressed || level==null || !IsTrackedExitTargetCandidate(level,a.Door) ||
            !SupportsShortcut(a.Door) || !ValidForShortcut(hero,n) ||
            System.Math.Abs(hero.cx+hero.xr-a.X)>1.5 || System.Math.Abs(hero.cy+hero.yr-a.Y)>1.5 ||
-           _pendingNativeSeedExit==null && (Environment.TickCount64>a.Until ||
+           !committed && (Environment.TickCount64>a.Until ||
              InvitationWithdrawn(n,a.Inviter,a.Anchor)))
         {
             ClearPress();
@@ -208,21 +213,22 @@ public partial class LevelExitSync
     private bool CanCommit(NetNode n,Entity target,out DoorReceipt result)
     {
         result=default;
-        if(ModEntry.Instance is not {} mod || !mod.CanAnswerDoor(n) || IsInBossFight())return false;
+        if(ModEntry.Instance is not {} mod || !mod.CanAnswerDoor(n) || IsInBossFight() ||
+           ShortcutLocked(ModEntry.me))return false;
         bool down=ModEntry.IsLocalPlayerDowned();
         if(!down && (!_localPressed || !_localInsideCircle || !SameSelection(target)))return false;
         if(!n.HasRemote)return !down;
         if(mod.DoorGroup(n) is not {} g)return false;
         if(!down && (_pressSeat!=g.Epoch || _pressRoom!=mod.PassageRoom || _pressToken<=0))return false;
-        Span<long> tokens=stackalloc long[5];
+        Span<long> tokens=stackalloc long[PartyLimits.Slots];
         tokens.Clear();
         tokens[1]=down?-1:_pressToken;
-        Span<long> anchors=stackalloc long[5];
+        Span<long> anchors=stackalloc long[PartyLimits.Slots];
         anchors.Clear();
         anchors[1]=down?0:_shortcut?.Anchor??0;
         string kind=target.GetType().Name;
         string dest=ResolveExitDestinationLevelId(target);
-        for(int id=2;id<=4;id++)
+        for(int id=2;id<=PartyLimits.MaxPlayers;id++)
         {
             if(n.CombatPlayerLease(id)==0)continue;
             if(!g.Contains(id) && mod.FreeRoutes && target is not (BossRushDoor or HomonFountain or TopLighthouseGetAway))continue;
@@ -234,18 +240,18 @@ public partial class LevelExitSync
             tokens[id]=s.Consent.Token;
             anchors[id]=s.Consent.Anchor;
         }
-        result=new(mod.PassageRoom,g.Epoch,kind,tokens[1],tokens[2],tokens[3],tokens[4]);
+        result=DoorReceipt.Create(mod.PassageRoom,g.Epoch,kind,tokens);
         return result.Valid && DoorConsent.Endorsed(tokens,anchors);
     }
 
     private bool MatchesPress(NetNode n,NetNode.ExitTransitionCommit c)
     {
-        if(ModEntry.Instance is not {} entry || !entry.CanAnswerDoor(n) || IsTransitionInProgress)return false;
+        if(ModEntry.Instance is not {} entry || IsTransitionInProgress)return false;
         bool down=ModEntry.IsLocalPlayerDowned();
         if(!c.Receipt.Agrees(n.id,entry.PassageRoom,down?_lastSharedGrid?.Epoch??0:_pressSeat,_pressToken,down))return false;
         if(down)return _lastSharedGrid?.World.SameGrid(c.Source)==true;
         if(_shortcut is {} a && c.Receipt.Token(a.Inviter)!=a.Anchor)return false;
-        return _pressRoom==entry.PassageRoom && _localPressed && _localInsideCircle &&
+        return entry.CanAnswerDoor(n) && _pressRoom==entry.PassageRoom && _localPressed && _localInsideCircle &&
             _localDoorCx==c.DoorCx && _localDoorCy==c.DoorCy && _pressedDoor is {destroyed:false} target &&
             SameSelection(target) && c.Receipt.Kind==_pressSite.Kind && _pressSite.To==c.DestinationLevelId;
     }

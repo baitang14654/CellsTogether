@@ -12,7 +12,7 @@ internal static class RallyWire
         out QuickSignal signal)
     {
         signal=default;
-        return sender is >=2 and <=4 && lease>0 && p.Length is 2 or 3 && p[0]=="rallyAsk" &&
+        return sender is >=2 and <=PartyLimits.MaxPlayers && lease>0 && p.Length is 2 or 3 && p[0]=="rallyAsk" &&
             SignalNames.Read(p[1],out signal) &&
             (lease!=windows[sender].Lease || now>=windows[sender].Until);
     }
@@ -21,7 +21,7 @@ internal static class RallyWire
     {
         signal=default;id=branch=0;
         return sender==1 && p.Length is 5 or 6 && p[0]=="rally" && SignalNames.Read(p[4],out signal) &&
-            int.TryParse(p[1],out id) && id is >=1 and <=4 &&
+            int.TryParse(p[1],out id) && id is >=1 and <=PartyLimits.MaxPlayers &&
             NativeWorldRecipe.Name(p[2],64) && int.TryParse(p[3],out branch) && branch>=0;
     }
 
@@ -36,7 +36,7 @@ internal static class SignalNames
     // Display-only pings from a verified fallen teammate never change the
     // travel bit. Missing, expired or wrong-attempt status is not a pass.
     internal static bool MayRelay(bool ready,TeamStatus? recent,int peer,int run) =>
-        ready || peer is >=2 and <=4 && run>0 &&
+        ready || peer is >=2 and <=PartyLimits.MaxPlayers && run>0 &&
         recent is {Down:>0} card && card.Player==peer && card.Run==run && card.Activity.HasFlag(PlayerActivity.Downed);
 
     internal static bool NeedsRescue(this QuickSignal signal,bool down) =>

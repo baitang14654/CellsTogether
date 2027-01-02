@@ -21,7 +21,7 @@ public partial class MobsSynchronization
         var n=LobbySession.NetRef;
         if(n is not {IsAlive:true} || !IsClient(n) || !LobbySession._inActualRun ||
            seq<=0 || intent.SkillId!=OldSkillChargeCompletePacketPrefix+skill ||
-           intent.RequiresTargetInArea || intent.Data is not (null or 0) || intent.TargetUserId is <1 or >4 ||
+           intent.RequiresTargetInArea || intent.Data is not (null or 0) || intent.TargetUserId is <1 or >PartyLimits.MaxPlayers ||
            intent.AttackDir is not (-1 or 1) || queen.destroyed || queen.life<=0 ||
            !SameNativeMobLevel(queen._level,ModEntry.me?._level) ||
            original.chargeMaxF>0 || original.id?.ToString()!=skill ||

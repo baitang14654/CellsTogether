@@ -35,7 +35,7 @@ public partial class ModEntry
 
     private void ReceiveStation(NetNode n,int sender,string[] p)
     {
-        if(!n.IsHost || sender is <2 or >4 || p.Length!=6 || p[3] is not ("forge" or "collector") ||
+        if(!n.IsHost || sender is <2 or >PartyLimits.MaxPlayers || p.Length!=6 || p[3] is not ("forge" or "collector") ||
            !long.TryParse(p[2],out var epoch) || !int.TryParse(p[4],out int x) || !int.TryParse(p[5],out int y) ||
            !JoinReturnPoint.ValidCell(x,y) || assignments[sender] is not {MapDelegated:true} group ||
            group.MapOwner!=sender || group.Epoch!=epoch || !ConfirmedSeatMember(n,group,sender) ||

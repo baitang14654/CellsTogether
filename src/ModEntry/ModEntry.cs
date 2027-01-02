@@ -777,7 +777,7 @@ namespace DeadCellsMultiplayerMod
                     return;
 
                 var net = _net;
-                if (net == null || !net.IsAlive || me == null || self == null || !ReferenceEquals(self, me))
+                if (net == null || !net.IsAlive || me == null || self == null || !SameNativeProxy(self, me))
                     return;
 
                 var rawSkin = dc.Main.Class.ME?.user?.heroSkin?.ToString();
@@ -866,7 +866,7 @@ namespace DeadCellsMultiplayerMod
                 _net.IsAlive &&
                 me != null &&
                 lp != null &&
-                lp == me;
+                SameNativeProxy(lp,me);
 
             // Never enter a ZDoor while a local scroll selection or pickup is active,
             // otherwise the level switch destroys/orphans the scroll dialog or drops a stat point.
@@ -999,7 +999,8 @@ namespace DeadCellsMultiplayerMod
         {
             // HiddenTrigger.fixedUpdate iterates every team member. A remote
             // presentation body must never enter a story on the local hero's behalf.
-            if (dh is GhostKing || dh is Hero && me!=null && !SameNativeProxy(me,dh)) return;
+            bool localTrigger = dh is Hero && me!=null && SameNativeProxy(me,dh);
+            if (dh is GhostKing || dh is Hero && me!=null && !localTrigger) return;
             var senderLevelId = Area.Length==0 ? levelId?.Trim() ?? "" : Area;
             // Never re-fire a boss-room intro trigger once the intro has already completed or
             // the arena boss is already defeated (e.g. a peer walking across the room or
@@ -1007,7 +1008,7 @@ namespace DeadCellsMultiplayerMod
             // boss crashes HashLink with Null access .fastCheck.
             if (
                 self != null &&
-                dh == me &&
+                localTrigger &&
                 !string.Equals(senderLevelId, "BossRushZone", StringComparison.OrdinalIgnoreCase) &&
                 self.genericEventId?.ToString() is { } bossTriggerId &&
                 BossRoomGenericEventIds.Contains(bossTriggerId))
@@ -1033,7 +1034,7 @@ namespace DeadCellsMultiplayerMod
             // Lighthouse Servant intro / arena triggers read amazon._infos directly without null-checking
             // whether that Servant is already dead (which can happen in co-op when a peer lags behind
             // or teleports up after a Servant has fallen). Suppress stale Lighthouse Servant triggers.
-            if (self != null && dh == me && string.Equals(senderLevelId, "Lighthouse", StringComparison.OrdinalIgnoreCase))
+            if (self != null && localTrigger && string.Equals(senderLevelId, "Lighthouse", StringComparison.OrdinalIgnoreCase))
             {
                 var lhEv = self.genericEventId?.ToString() ?? string.Empty;
                 if (lhEv.Contains("Amazon", StringComparison.OrdinalIgnoreCase) ||
@@ -1078,7 +1079,7 @@ namespace DeadCellsMultiplayerMod
             }
             // Free routes have no mandatory rally, including when P1 is on
             // this floor. Only a native contact by this hero starts a fight.
-            if (self != null && dh == me && me != null && _net is {IsAlive:true} live &&
+            if (self != null && localTrigger && me != null && _net is {IsAlive:true} live &&
                 LobbySession._inActualRun && self.genericEventId?.ToString() is {} eventId &&
                 new ArenaGate(eventId,self.cx,self.cy).Matches(senderLevelId) && FreeArena(self._level))
             {
@@ -1101,7 +1102,7 @@ namespace DeadCellsMultiplayerMod
                 return;
             }
 
-            if (self == null || self.used || dh != me || me == null ||
+            if (self == null || self.used || !localTrigger || me == null ||
                 self.genericEventId?.ToString() is not {} room || !BossRoomGenericEventIds.Contains(room) ||
                 _net is not {IsAlive:true,HasRemote:true} net || !LobbySession._inActualRun)
             {
@@ -1563,10 +1564,10 @@ namespace DeadCellsMultiplayerMod
             bool isHeroHead = false;
             try
             {
-                isHeroBody = meRef.spr?._animManager != null && ReferenceEquals(self, meRef.spr._animManager);
+                isHeroBody = meRef.spr?._animManager != null && SameNativeProxy(self,meRef.spr._animManager);
                 isHeroHead = !isHeroBody &&
                              meRef.heroHead?.customHeadSpr?._animManager != null &&
-                             ReferenceEquals(self, meRef.heroHead.customHeadSpr._animManager);
+                             SameNativeProxy(self,meRef.heroHead.customHeadSpr._animManager);
             }
             catch
             {

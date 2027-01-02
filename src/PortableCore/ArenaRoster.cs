@@ -15,7 +15,7 @@ internal sealed class ArenaRoster
         internal bool Ready,EverReady,Menu,Attacked;
     }
 
-    private readonly Member?[] members=new Member?[5];
+    private readonly Member?[] members=new Member?[PartyLimits.Slots];
     private int first;
     private bool started;
     internal int Driver {get;private set;}
@@ -27,11 +27,11 @@ internal sealed class ArenaRoster
     internal int Down {get;private set;}
     internal int Count => BitOperations.PopCount((uint)Paying);
     internal bool Held => started && !Complete && Active==0;
-    internal bool Has(int id,long lease)=>id is >=1 and <=4 && lease>0 && members[id]?.Lease==lease;
-    internal bool CanAct(int id)=>id is >=1 and <=4 && (Active&(1<<id))!=0;
+    internal bool Has(int id,long lease)=>id is >=1 and <=PartyLimits.MaxPlayers && lease>0 && members[id]?.Lease==lease;
+    internal bool CanAct(int id)=>id is >=1 and <=PartyLimits.MaxPlayers && (Active&(1<<id))!=0;
     internal bool Enter(int id,long lease,long now)
     {
-        if(Complete || id is <1 or >4 || lease<=0)return false;
+        if(Complete || id is <1 or >PartyLimits.MaxPlayers || lease<=0)return false;
         if(!Has(id,lease))
         {
             members[id]=new(lease,now);
@@ -86,7 +86,7 @@ internal sealed class ArenaRoster
     internal void Tick(long now)
     {
         int entered=0,active=0,paying=0,guards=0,downed=0,menus=0;
-        for(int i=1;i<=4;i++)
+        for(int i=1;i<=PartyLimits.MaxPlayers;i++)
         {
             if(members[i] is not {} m)continue;
             if(now-m.Seen>SilenceMs){Leave(i,m.Lease);continue;}

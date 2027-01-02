@@ -108,7 +108,7 @@ public partial class ModEntry
         boundShots.Clear();
         foreach(var (obj,shot) in projectiles.ToArray())
         {
-            if(obj.destroyed || !SameNativeProxy(obj._level,me?._level) || locallyTurned(obj))
+            if(obj.destroyed || !MobSync.SameNativeMobLevel(obj._level,me?._level) || locallyTurned(obj))
             {
                 projectiles.Remove(obj);
                 continue;
@@ -204,7 +204,7 @@ public partial class ModEntry
         };
         Hook_BaseShield.counterBullet += (orig,shield,attack,bullet,full) =>
         {
-            if (shield.owner!=me || _net is not {IsAlive:true})
+            if (_net is not {IsAlive:true} || !IsLocalShotOwner(shield.owner))
                 return orig(shield,attack,bullet,full);
             var original = bullet ?? attack?.carrier as Bullet;
             if (original==null || !projectiles.ContainsKey(original))
@@ -216,7 +216,7 @@ public partial class ModEntry
         };
         Hook__RepeledGrenade.__constructor__ += (orig,obj,hero,grenade,item,power) =>
         {
-            if (hero!=me || grenade==null) { orig(obj,hero,grenade,item,power); return; }
+            if (grenade==null || !IsLocalShotOwner(hero)) { orig(obj,hero,grenade,item,power); return; }
             if (!projectiles.ContainsKey(grenade)) TrackHostileShot(grenade,grenade.parent,2);
             CaptureNativeTurn(grenade,2,()=>{orig(obj,hero,grenade,item,power);return obj;});
         };
@@ -246,7 +246,7 @@ public partial class ModEntry
         }
         finally
         {
-            if (reflected!=null && (reflected.parent==me || reflected is Bullet rb && rb.atk?.source==me))
+            if (reflected!=null && (IsLocalShotOwner(reflected.parent) || reflected is Bullet rb && IsLocalShotOwner(rb.atk?.source)))
                 LocalTurn(n,original,reflected,reserved,incoming,kind);
             else if (original!=null && reserved!=null && !original.destroyed)
                 projectiles.TryAdd(original,reserved);
@@ -262,7 +262,7 @@ public partial class ModEntry
     private void TrackHostileShot(Entity obj,Entity? source,int kind)
     {
         if (_net is not {IsAlive:true} n || !LobbySession._inActualRun || IsRemoteKingTransitionActive ||
-            projectiles.Count>=160 || obj==null || projectiles.ContainsKey(obj) || source==me ||
+            projectiles.Count>=160 || obj==null || projectiles.ContainsKey(obj) || IsLocalShotOwner(source) ||
             obj is RepeledGrenade or GrenadeSkill) return;
         var mob=source as Mob ?? source?.parent as Mob;
 #if TOGETHER_QA
@@ -311,7 +311,7 @@ public partial class ModEntry
     {
         var scope=CurrentWorldScope;
         if (IsRemoteKingTransitionActive || scope.Length==0 ||
-            original?._level!=me?._level && reflected._level!=me?._level) return;
+            !MobSync.SameNativeMobLevel(original?._level,me?._level) && !MobSync.SameNativeMobLevel(reflected._level,me?._level)) return;
         if (devices.TryGetValue(reflected,out var existing) && existing.ReflectedKind>0) return;
         var now=Environment.TickCount64;
         var id=shot?.Id??0;
@@ -397,20 +397,23 @@ public partial class ModEntry
         finishingFuses.Remove(id);
         HideShot(id);
         if (!boundShots.Remove(id,out var obj) || !projectiles.Remove(obj)) return false;
-        if (!obj.destroyed && obj._level==me?._level && !locallyTurned(obj)) obj.destroy();
+        if (!obj.destroyed && MobSync.SameNativeMobLevel(obj._level,me?._level) && !locallyTurned(obj)) obj.destroy();
         return true;
     }
 
+    private bool IsLocalShotOwner(Entity? owner) =>
+        me!=null && owner is Hero && SameNativeProxy(owner,me);
+
     private bool locallyTurned(Entity obj) =>
         localOnlyReflections.Contains(obj) || pendingParries.Values.Any(record=>record.Reflected==obj) ||
-        obj.parent==me || obj is Bullet b && b.atk?.source==me;
+        IsLocalShotOwner(obj.parent) || obj is Bullet b && IsLocalShotOwner(b.atk?.source);
 
     private bool ReceiveShot(NetNode n,int sender,string[] p)
     {
         if (p[0] is not ("orb" or "gone" or "parry" or "turned" or "miss")) return false;
         if (p.Length<3 || !CoopWorldScope.Matches(CurrentWorldScope,p[1]) || IsRemoteKingTransitionActive ||
             (!n.LeadsEnemyActions && sender!=(n.LocalSeat is {MotionOwner:>0} room?room.MotionOwner:1)) ||
-            (n.LeadsEnemyActions && !(n.LeadsResidentMotion ? sender is >=2 and <=4 : n.IsCombatFollower(sender)))) return true;
+            (n.LeadsEnemyActions && !(n.LeadsResidentMotion ? sender is >=2 and <=PartyLimits.MaxPlayers : n.IsCombatFollower(sender)))) return true;
         if (!int.TryParse(p[2],out var id) || id is <0 or >10000000) return true;
         long now=Environment.TickCount64;
         if (!n.LeadsEnemyActions && p[0]=="miss" && p.Length==4 && id==n.id && int.TryParse(p[3],out var lost))
@@ -484,7 +487,7 @@ public partial class ModEntry
             // CombatWire exposes a delegated owner as seat 1 for delivery.
             // Its native self-parry still names the actual player on the wire.
             int leader=n.LocalSeat is {Delegated:true} party ? party.Owner : sender;
-            if (winner is <1 or >4 || (winner==leader ? receipt!=0 : winner==1 || receipt<=0)) return true;
+            if (winner is <1 or >PartyLimits.MaxPlayers || (winner==leader ? receipt!=0 : winner==1 || receipt<=0)) return true;
             // The owner echoes the original request. A stale token must
             // neither retire another flight nor publish a buffered hit.
             if (winner==n.id && pendingParries.TryGetValue(receipt,out var prediction) &&
@@ -523,7 +526,7 @@ public partial class ModEntry
         {
             if(Area!="DookuArena" ||
                MobSync.ApiTryGetMobBySyncId(point.Owner) is not dc.en.mob.boss.DookuBeast {destroyed:false} beast ||
-               !SameNativeProxy(beast._level,me?._level) ||
+               !MobSync.SameNativeMobLevel(beast._level,me?._level) ||
                boundShots.TryGetValue(id,out var heldRock) &&
                  (!projectiles.TryGetValue(heldRock,out var flight) || flight.Rock!=key) ||
                !beastRocks.Observe(id,point.Owner,key,now))return true;
@@ -608,7 +611,7 @@ public partial class ModEntry
 
     private void CorrectHostShot(Entity e,NativeShot local,(ShotPoint Point,double Dx,double Dy,long At,GrenadePath? Path) motion,long now,bool first)
     {
-        if(locallyTurned(e) || e._level!=me?._level || now-motion.At>160) return;
+        if(me?._level is not {} level || locallyTurned(e) || !MobSync.SameNativeMobLevel(e._level,level) || now-motion.At>160) return;
         var pos=local.Point(e);
         var (x,y)=TogetherRules.ProjectileSamplePoint(motion.Point.X,motion.Point.Y,motion.Dx,motion.Dy,now-motion.At);
         double errorX=x-pos.X,errorY=y-pos.Y;
@@ -672,7 +675,7 @@ public partial class ModEntry
             if(now-row.At>2000 && !boundShots.ContainsKey(key))throneFlights.Remove(key);
         foreach(var (finishedId,until) in finishingFuses)
             if(now>=until || !boundShots.ContainsKey(finishedId))RetireShot(finishedId);
-        localOnlyReflections.RemoveWhere(e=>e.destroyed || e._level!=me?._level);
+        localOnlyReflections.RemoveWhere(e=>e.destroyed || !MobSync.SameNativeMobLevel(e._level,me?._level));
         foreach (var (id,until) in lateTurns) if (now>until) lateTurns.Remove(id);
         foreach(var (id,motion) in hostShotMotion) if(now-motion.At>1500) hostShotMotion.Remove(id);
         foreach (var (token,prediction) in pendingParries)
@@ -688,7 +691,7 @@ public partial class ModEntry
             {
                 // A queued release has never been advertised. In particular
                 // neither periodic samples nor a tombstone may race its birth.
-                if(obj.destroyed || !n.LeadsEnemyActions || !SameNativeProxy(obj._level,me._level) ||
+                if(obj.destroyed || !n.LeadsEnemyActions || !MobSync.SameNativeMobLevel(obj._level,me._level) ||
                    now-shot.Born>1800)
                 {
                     if(obj.destroyed)DiscardPendingArrow(shot,now);
@@ -698,7 +701,7 @@ public partial class ModEntry
             }
             if(shot.LastAirStep)
             {
-                if(obj.destroyed || !SameNativeProxy(obj._level,me._level) ||
+                if(obj.destroyed || !MobSync.SameNativeMobLevel(obj._level,me._level) ||
                    !ServantArrow.StepPending(shot.AirStepped,obj._level.ftime-shot.AirFinalFrame,now-shot.Born))
                     RetireShot(id);
                 continue;
@@ -723,11 +726,11 @@ public partial class ModEntry
             }
             if (!n.DrivesCombat && obj is dc.en.bu.BeholderSpike {destroyed:false} &&
                 Area=="BeholderPit" && MultiplayerSettingsStorage.EnableMobsSync &&
-                obj._level==me._level && !locallyTurned(obj) &&
+                MobSync.SameNativeMobLevel(obj._level,me._level) && !locallyTurned(obj) &&
                 (obj._level.boss is dc.en.mob.boss.Beholder {bHidden:true} ||
                  now-shot.Born>680 && (id<=0 || !hostShotMotion.TryGetValue(id,out var activeMotion) ||
                      now-activeMotion.At>680))) obj.destroy();
-            if (obj.destroyed || obj._level!=me._level)
+            if (obj.destroyed || !MobSync.SameNativeMobLevel(obj._level,me._level))
             {
                 projectiles.Remove(obj);
                 if (id<=0) continue;

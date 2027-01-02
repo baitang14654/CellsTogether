@@ -419,6 +419,7 @@ public sealed partial class NetNode
     }
 
     private readonly DeadCellsMultiplayerMod.PartyNames partyNames=new();
+    private readonly string?[] partyLabels=new string?[DeadCellsMultiplayerMod.PartyLimits.MaxPlayers];
 
     internal string PartyLabel(int userId,string fallback,bool showSeat=false)
     {
@@ -429,7 +430,8 @@ public sealed partial class NetNode
         {
             string? Name(int peer)=>peer==id ? own :
                 _remotes.TryGetValue(peer,out var state) && state.HasRemote ? state.Username : null;
-            return partyNames.Label(userId,fallback,Name(1),Name(2),Name(3),Name(4),showSeat);
+            for(int i=0;i<partyLabels.Length;i++)partyLabels[i]=Name(i+1);
+            return partyNames.Label(userId,fallback,partyLabels,showSeat);
         }
     }
 

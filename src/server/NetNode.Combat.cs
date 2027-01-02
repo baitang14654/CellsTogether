@@ -5,7 +5,7 @@ public sealed partial class NetNode
     private sealed record PublishedSeat(CombatSeat Seat,long Lease,long Actor,NativeWorldWitness Host,
         WorldPeerFrame? Witness);
     private volatile CombatSeat? localSeat;
-    private volatile PublishedSeat?[] combatSeats=new PublishedSeat?[5];
+    private volatile PublishedSeat?[] combatSeats=new PublishedSeat?[PartyLimits.Slots];
     internal CombatSeat? LocalSeat
     {
         get=>localSeat;
@@ -32,7 +32,7 @@ public sealed partial class NetNode
     // Player one may send guest combat commands only while following an
     // authenticated arena seat. Keep permanent room authority independent.
     internal bool IsCombatFollower(int peer)=>DrivesCombat && peer!=id && (localSeat is {Delegated:true} group
-        ? group.Contains(peer) && (peer!=1 || group.HostedArena) : peer is >=2 and <=4);
+        ? group.Contains(peer) && (peer!=1 || group.HostedArena) : peer is >=2 and <=PartyLimits.MaxPlayers);
     internal bool LeadsResidentMotion => !IsHost && id>=2 && localSeat?.MotionOwner==id;
     internal bool LeadsEnemyActions => DrivesCombat || LeadsResidentMotion;
     internal int ActivePartyCount {get;set;}
@@ -50,8 +50,8 @@ public sealed partial class NetNode
     internal void PublishCombatSeats(CombatSeat?[] seats,long[] leases,long actor=0,NativeWorldWitness host=default,
         IReadOnlyDictionary<int,WorldPeerFrame>? witnesses=null)
     {
-        var published=new PublishedSeat?[5];
-        for(int i=2;i<5;i++)
+        var published=new PublishedSeat?[PartyLimits.Slots];
+        for(int i=2;i<PartyLimits.Slots;i++)
             if(seats[i] is {} seat && leases[i]!=0)
             {
                 WorldPeerFrame? peer=null;
@@ -61,7 +61,7 @@ public sealed partial class NetNode
         combatSeats=published;
     }
 
-    private CombatSeat? Published(int peer) => peer is >=2 and <=4 &&
+    private CombatSeat? Published(int peer) => peer is >=2 and <=PartyLimits.MaxPlayers &&
         combatSeats[peer] is {} entry && entry.Lease==CombatPlayerLease(peer) ? entry.Seat : null;
     private bool SkipRoomCombat(int peer,string line)=>SkipGridSnapshot(separateMobGrids,peer,line) ||
         CombatWire.RejectPlain(Published(peer),line);
@@ -113,7 +113,7 @@ public sealed partial class NetNode
                 attack.Dir is < -1 or > 1 || attack.TargetUserId!=0 && !seat.Contains(attack.TargetUserId)))
                 return true;
             string packet=line.EndsWith('\n')?line:line+"\n";
-            for(int peer=2;peer<=4;peer++)
+            for(int peer=2;peer<=PartyLimits.MaxPlayers;peer++)
                 if((to==0 || to==peer) && CombatWire.Allows(seat,from,peer,body))
                     SendCombatTo(peer,packet,seat);
             if(!seat.HostedArena || to>1 || localSeat!=seat)return true;

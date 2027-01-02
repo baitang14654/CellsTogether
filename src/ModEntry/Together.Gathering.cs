@@ -71,7 +71,7 @@ public partial class ModEntry
            !SameNativeProxy(me?._level,level) || !TravelReady || level.game.curCine is {destroyed:false} ||
            SharedBossGroup(n) is not {} group)return false;
         if(!n.IsHost)return n.MobLease(group.Owner)>0;
-        for(int p=2;p<=4;p++)
+        for(int p=2;p<=PartyLimits.MaxPlayers;p++)
             if(n.CombatPlayerLease(p)>0 && !IsRemotePlayerDowned(p) &&
                (!group.Contains(p) || !ConfirmedSeatMember(n,group,p) ||
                 !TryGetAuthorityPeer(n,p,out var world,out _,out _) || !world.SameGrid(group.World)))return false;
@@ -284,7 +284,7 @@ public partial class ModEntry
         if(!n.IsHost || now<r.Next)return;
         r.Next=now+330;
         int ready=LocalContact(r,now)?2:0, needed=2;
-        for(int id=2;id<=4;id++)
+        for(int id=2;id<=PartyLimits.MaxPlayers;id++)
         {
             if(!group.Contains(id) || IsRemotePlayerDowned(id))continue;
             needed|=1<<id;
@@ -297,7 +297,7 @@ public partial class ModEntry
                 // Do not leave another player's F5 prompt actionable for the
                 // entire heartbeat timeout when the last contact is gone.
                 var withdrawn=r.Key.Encode("clear",0,group.Mask);
-                for(int id=2;id<=4;id++)
+                for(int id=2;id<=PartyLimits.MaxPlayers;id++)
                     if(group.Contains(id) && ConfirmedSeatMember(n,group,id))n.SendTogetherTo(id,withdrawn);
                 if(!AtEntrance(r.Door))
                     MultiplayerUI.PushSystemMessage("首领入口已无人等待，集合已取消。",3,1);
@@ -316,7 +316,7 @@ public partial class ModEntry
         }
         else DescribeGathering(r,ready,needed,now);
         var line=r.Key.Encode(open?"open":"wait",ready,needed);
-        for(int id=2;id<=4;id++)
+        for(int id=2;id<=PartyLimits.MaxPlayers;id++)
             if((needed&(1<<id))!=0 && ConfirmedSeatMember(n,group,id))n.SendTogetherTo(id,line);
     }
 

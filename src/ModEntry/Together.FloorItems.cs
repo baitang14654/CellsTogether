@@ -15,8 +15,8 @@ public partial class ModEntry
     private sealed record FloorItem(CombatSeat Seat,long Lease,long Seen,string Kind,bool Moving);
     private readonly Dictionary<WorldPickups.Site,FloorItem> floorItems=[];
     private long nextItemSurvey;
-    private readonly long[] surveyWindow=new long[5];
-    private readonly int[] surveyCount=new int[5];
+    private readonly long[] surveyWindow=new long[PartyLimits.Slots];
+    private readonly int[] surveyCount=new int[PartyLimits.Slots];
 
     private void SurveyFloor(NetNode n, Level here,long now)
     {
@@ -32,7 +32,7 @@ public partial class ModEntry
                 e is not (ItemDrop or UpgradeShrine or PreciousItem or LockedDoor or LockedDoorButton) ||
                 !JoinReturnPoint.ValidCell(e.cx,e.cy))continue;
             bool nearby=me!=null && InSurveyRange(me.cx,me.cy,e.cx,e.cy);
-            for(int player=2;!nearby && player<=4;player++)
+            for(int player=2;!nearby && player<=PartyLimits.MaxPlayers;player++)
                 if(player!=n.id && seat.Contains(player) && locations.TryGetValue(player,out var loc) &&
                     loc.Map==seat.World.Map && loc.Branch==seat.World.Branch && now-loc.Seen<3300 &&
                     InSurveyRange(loc.X,loc.Y,e.cx,e.cy))nearby=true;
@@ -65,7 +65,7 @@ public partial class ModEntry
 
     private void ReceiveFloorItem(NetNode n,int sender,string[] p)
     {
-        if(!n.IsHost || sender is <2 or >4 || assignments[sender] is not {} seat ||
+        if(!n.IsHost || sender is <2 or >PartyLimits.MaxPlayers || assignments[sender] is not {} seat ||
            !FloorItemWire.FromOwner(p,sender,actorEpoch,seat,n.CombatPlayerLease(sender),observedTravelLeases[sender],out var report) ||
            !TryGetAuthorityPeer(n,sender,out var w,out _,out _,false) || !seat.World.SameGrid(w))return;
         var (type,kind,x,y,moving)=report;
@@ -80,7 +80,7 @@ public partial class ModEntry
         }
         if(++surveyCount[sender]>56)return;
         bool near=false;
-        for(int peer=2;peer<=4;peer++)
+        for(int peer=2;peer<=PartyLimits.MaxPlayers;peer++)
             if(seat.Contains(peer) && TryGetAuthorityPeer(n,peer,out var grid,out int px,out int py,false) &&
                 grid.SameGrid(w) && InSurveyRange(px,py,x,y)){near=true;break;}
         if(!near)return;

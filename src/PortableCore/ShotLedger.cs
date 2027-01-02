@@ -29,12 +29,17 @@ internal readonly record struct ShotPoint(int Owner,int Kind,int X,int Y,int Dir
 
 internal sealed class ShotLedger
 {
-    // Interleave the four senders within the existing wire range.
+    // Interleave senders within the existing wire range. Source checks
+    // and sequence wrap must use the same stride, including on P8.
+    private const int MaxSequence=10_000_000/PartyLimits.MaxPlayers;
+    internal static bool BelongsTo(int id,int player) =>
+        id is >0 and <=10_000_000 && (id-1)%PartyLimits.MaxPlayers+1==player;
+
     internal static int NextId(int player,ref int sequence)
     {
-        if(player is <1 or >4)throw new ArgumentOutOfRangeException(nameof(player));
-        if(sequence is <0 or >=2_500_000)sequence=0;
-        return 4*(sequence++)+player;
+        if(player is <1 or >PartyLimits.MaxPlayers)throw new ArgumentOutOfRangeException(nameof(player));
+        if(sequence is <0 or >=MaxSequence)sequence=0;
+        return PartyLimits.MaxPlayers*(sequence++)+player;
     }
 
     private sealed class Entry(ShotPoint point,long now)
@@ -121,11 +126,11 @@ internal sealed class ShotLedger
 // must never be matched against a second projectile passing the same point.
 internal sealed class ParryReceipts
 {
-    private readonly (long Lease,int Highest,ulong Seen)[] peers=new (long,int,ulong)[5];
+    private readonly (long Lease,int Highest,ulong Seen)[] peers=new (long,int,ulong)[PartyLimits.Slots];
     public void Clear()=>Array.Clear(peers);
     public bool Accept(int player,long lease,int token)
     {
-        if(player is <2 or >4 || lease<=0 || token<=0)return false;
+        if(player is <2 or >PartyLimits.MaxPlayers || lease<=0 || token<=0)return false;
         ref var state=ref peers[player];
         if(state.Lease!=lease)state=(lease,0,0);
         if(token>state.Highest)

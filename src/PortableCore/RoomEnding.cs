@@ -35,9 +35,9 @@ internal readonly record struct EndingSignal(long Run,EndingStep Step,RoomEnding
         value=default;
         if(run<=0||p.Length!=7||p[0]!="victory"||!Positive(p[1],out var r)||r!=run||
            !Positive(p[2],out var verb)||verb>6||!Positive(p[3],out var kind)||kind>6||
-           !Positive(p[4],out var peer)||peer>4||!Positive(p[5],out var serial))return false;
+           !Positive(p[4],out var peer)||peer>PartyLimits.MaxPlayers||!Positive(p[5],out var serial))return false;
         var step=(EndingStep)verb;
-        if(host ? sender is <2 or >4||step is not (EndingStep.Offer or EndingStep.Done or EndingStep.Ready)
+        if(host ? sender is <2 or >PartyLimits.MaxPlayers||step is not (EndingStep.Offer or EndingStep.Done or EndingStep.Ready)
                 : sender!=1||step is not (EndingStep.Play or EndingStep.Advance or EndingStep.Stage))return false;
         if(step==EndingStep.Offer ? peer!=sender||p[6].Length is 0 or >128 : p[6]!="-")return false;
         value=new(run,step,(RoomEnding)kind,(int)peer,serial,p[6]);
@@ -55,7 +55,7 @@ internal readonly record struct EndingSignal(long Run,EndingStep Step,RoomEnding
 // lose or replace any of the guests (including the winner) while credits roll.
 internal sealed class EndingBarrier(long run,RoomEnding story,int source,long floor)
 {
-    private readonly long[] ready=new long[5],finished=new long[5];
+    private readonly long[] ready=new long[PartyLimits.Slots],finished=new long[PartyLimits.Slots];
     internal EndingSignal Signal(EndingStep step)=>new(run,step,story,source,floor,"-");
 
     internal bool Ready(int peer,long lease,EndingSignal signal)=>
@@ -65,7 +65,7 @@ internal sealed class EndingBarrier(long run,RoomEnding story,int source,long fl
 
     private bool Record(long[] receipts,EndingStep step,int peer,long lease,EndingSignal signal)
     {
-        if(peer is <2 or >4||lease<=0||signal!=Signal(step))return false;
+        if(peer is <2 or >PartyLimits.MaxPlayers||lease<=0||signal!=Signal(step))return false;
         receipts[peer]=lease;
         return true;
     }
@@ -75,7 +75,7 @@ internal sealed class EndingBarrier(long run,RoomEnding story,int source,long fl
     private static bool All(long[] receipts,bool local,Func<int,long> connection)
     {
         if(!local)return false;
-        for(int id=2;id<=4;id++)
+        for(int id=2;id<=PartyLimits.MaxPlayers;id++)
         {
             long lease=connection(id);
             if(lease>0&&lease!=receipts[id])return false;

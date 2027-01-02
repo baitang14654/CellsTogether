@@ -11,9 +11,18 @@ namespace DeadCellsMultiplayerMod;
 
 public partial class ModEntry
 {
-    private readonly HashSet<TierSelect> personalTierDialogs=[];
-    internal bool AwaitingScroll => personalTierDialogs.Count>0 || choice!=null || ticket!=0 || localScrollRequest!=null;
+    // A picker can be returned through a different wrapper during update and
+    // disposal. These sets normally hold zero or one entry. A stable bucket
+    // keeps removal valid even when destruction clears the native pointer.
+    private static readonly IEqualityComparer<TierSelect> tierIdentity=
+        EqualityComparer<TierSelect>.Create(SameNativeProxy,_=>0);
+    private readonly HashSet<TierSelect> personalTierDialogs=new(tierIdentity);
+    internal bool ScrollDialogOpen => personalTierDialogs.Count>0 || choice!=null;
+    internal bool AwaitingScroll => ScrollDialogOpen || ticket!=0 || localScrollRequest!=null;
     private bool openingSavedPicker;
+    private TierSelect? openingTier;
+    private long nextTierCheck;
+    private Game? tierPauseGame;
     private TierSelect? choice;
     private int choiceIndex;
     private readonly ScrollLedger scrolls = new();
@@ -22,7 +31,7 @@ public partial class ModEntry
     private string choiceSpot = "";
     private bool voted;
     private TierSelect? releasing;
-    private readonly HashSet<TierSelect> released = [];
+    private readonly HashSet<TierSelect> released = new(tierIdentity);
     private readonly HashSet<dc.Entity> checkScrolls = [];
     private long nextSend;
     private (string Scope,string Spot,long Until)? localScrollRequest;
@@ -63,7 +72,7 @@ public partial class ModEntry
         {
             if (me?._level is not {destroyed:false} level || level.map is not {} map ||
                 level.game?.data is not {} data || map.id==null) return "";
-            if (worldScopeLevel != level || worldScopeRunSeed!=data.gameSeed || worldScopeMapSeed!=map.seed)
+            if (!SameNativeProxy(worldScopeLevel,level) || worldScopeRunSeed!=data.gameSeed || worldScopeMapSeed!=map.seed)
             {
                 worldScopeLevel=level;
                 worldScopeRunSeed=data.gameSeed;
@@ -86,12 +95,13 @@ public partial class ModEntry
         InstallPartyAttacks();
         Hook__TierSelect.__constructor__ += (orig,ui,hero,source,item) =>
         {
+            if(openingSavedPicker && SameNativeProxy(hero,me))openingTier=ui;
             orig(ui,hero,source,item);
 #if TOGETHER_QA
             QaTierConstructed(ui);
             Logger.Information("[ScrollQA] TierSelect item={Item} source={Source} personal={Personal}",Kind(item),source?.GetType().Name,IsPersonalScrollEntity(source));
 #endif
-            if(!openingSavedPicker && hero==me && _net?.IsAlive==true && LobbySession._inActualRun)
+            if(!openingSavedPicker && SameNativeProxy(hero,me) && _net?.IsAlive==true && LobbySession._inActualRun)
             {
                 personalTierDialogs.Add(ui);
                 personalNextSend=0;
@@ -100,18 +110,32 @@ public partial class ModEntry
         };
         Hook_TierSelect.update += TierUpdate;
         Hook_TierSelect.validate += TierValidate;
-        Hook_TierSelect.checkForFastCancel += (orig,ui) => { if (ui != choice) orig(ui); };
+        Hook_TierSelect.checkForFastCancel += (orig,ui) => { if (!SameNativeProxy(ui,choice)) orig(ui); };
         Hook_TierSelect.onDispose += (orig,ui) =>
         {
-            if(ui==choice)
+            var interrupted=SameNativeProxy(ui,choice) && !ui.closing ? tierPauseGame : null;
+            if(SameNativeProxy(ui,choice))
             {
+                tierPauseGame=null;
                 choice=null;choiceSpot="";voted=false;
                 if(picking!=null)FinishRound(ticket,activeSpot,false);
             }
-            if(resumedPersonalDialog==ui)resumedPersonalDialog=null;
+            if(SameNativeProxy(resumedPersonalDialog,ui))
+            {
+                if(!ui.closing && !released.Contains(ui))
+                {
+                    interrupted=tierPauseGame;
+                    var kind=Kind(ui.ii);
+                    if(kind=="QuarterUp" || DeferredScrollBook.Eligible(kind))DelayPersonalPicker(kind);
+                }
+                if(ui.closing)personalTierFailures=0;
+                resumedPersonalDialog=null;
+                tierPauseGame=null;
+            }
             if(personalTierDialogs.Remove(ui) && !AwaitingScroll)NotifyScrollBusy(_net,false);
             released.Remove(ui);
             orig(ui);
+            if(interrupted!=null)ResumeTierPause(interrupted,ui);
 #if TOGETHER_QA
             QaTierRetired(ui);
 #endif
@@ -135,7 +159,7 @@ public partial class ModEntry
         {
             // Stop only the currently played world's simulation. Boot, native
             // menus, camera drawing and the recovery protocol continue to tick.
-            if(level==me?._level && (ShouldPauseNativeWorld(level) || PauseOwnMap(level) || finale is {Done:true} && RoomEndingActive))
+            if(SameNativeProxy(level,me?._level) && (ShouldPauseNativeWorld(level) || PauseOwnMap(level) || finale is {Done:true} && RoomEndingActive))
             {
 #if TOGETHER_QA
                 Qa6412ObserveLevelTick(level,true);
@@ -172,15 +196,15 @@ public partial class ModEntry
 #if TOGETHER_QA
             QaScrollFocus(h,e,"shrine");
 #endif
-            if(h==me && _net?.IsAlive==true && LobbySession._inActualRun && e.item==null)return;
-            if(h!=me || !TryStartLocalScroll(e))orig(e,h,held);
+            if(SameNativeProxy(h,me) && _net?.IsAlive==true && LobbySession._inActualRun && e.item==null)return;
+            if(!SameNativeProxy(h,me) || !TryStartLocalScroll(e))orig(e,h,held);
         };
         Hook_ItemDrop.onActivate += (orig,e,h,held) =>
         {
 #if TOGETHER_QA
             QaScrollFocus(h,e,"floor");
 #endif
-            if (h == me && ItemDropCanReachPickItem(e, h, held) &&
+            if (SameNativeProxy(h,me) && ItemDropCanReachPickItem(e, h, held) &&
                 (TryStartLocalScroll(e) || TryPreemptKeyItemDrop(e))) return;
             orig(e,h,held);
         };
@@ -213,6 +237,7 @@ public partial class ModEntry
         picking=null;
         holdTicket=0;
         if(choice!=null)DiscardTier(choice);
+        tierPauseGame=null;
         choice = null;
         localScrollRequest=null;
         liveRoundUntil=0;
@@ -250,24 +275,56 @@ public partial class ModEntry
         inputLine = null;
     }
 
+    // v35 #19015 takes modalPause before allocating the controller and
+    // options. #19002 disposes the controller but only #19001 resumes play.
+    private void ResumeTierPause(Game game,TierSelect? owner)
+    {
+        if(!game.wasModalPause || IsRemoteKingTransitionActive || game.curCine!=null ||
+           me is not {destroyed:false,_level:{destroyed:false} active} ||
+           !SameNativeProxy(active.game,game) || !SameNativeProxy(game.curLevel,active) ||
+           ChoosingPerk || UsingCollector || TradeSealed || travelMenu is {destroyed:false,shouldClose:false} ||
+           dc.ui.ModalPopUp.Class.ME is {destroyed:false,closing:false} ||
+           choice!=null && !SameNativeProxy(choice,owner) ||
+           personalTierDialogs.Any(other=>!SameNativeProxy(other,owner) && !other.destroyed))return;
+        game.resume();
+        modalMenuOpen=false;
+        nextWorldWitnessAt=0;
+    }
+
+    private TierSelect? TryBuildTier(InventItem item)
+    {
+        if(openingSavedPicker || choice!=null || personalTierDialogs.Count>0 || me?._level?.game is not {curCine:null,wasModalPause:false} game ||
+           !SameNativeProxy(game.curLevel,me._level))return null;
+        openingSavedPicker=true;
+        try
+        {
+            var ui=new TierSelect(me,me,item);
+            nextTierCheck=Environment.TickCount64+1600;
+            tierPauseGame=game;
+            return ui;
+        }
+        catch(Exception ex)
+        {
+            Logger.Warning(ex,"[Together][Scroll] Kept the selection after native picker creation failed");
+            try { if(openingTier is {destroyed:false} partial)partial.destroy(); }
+            catch(Exception cleanup){Logger.Debug(cleanup,"[Together][Scroll] Partial dialog already retired");}
+            finally { ResumeTierPause(game,openingTier); }
+            return null;
+        }
+        finally { openingTier=null;openingSavedPicker=false; }
+    }
+
     private void DiscardTier(TierSelect ui,bool owned=false)
     {
         if(!released.Add(ui))return;
         // TierSelect starts Game.modalPause. Its disposal only removes the
         // controller and HUD. Vanilla normally resumes inside validate(),
         // which a deliberate F7/timeout/canceled transaction must not call.
-        bool ours=ui==choice || personalTierDialogs.Contains(ui) || owned;
-        bool mayResume=ours && !ui.closing && !IsRemoteKingTransitionActive &&
-            me is {destroyed:false,_level:{destroyed:false} active} && SameNativeProxy(ui.hero,me) &&
-            active.game?.curLevel==active && active.game is {curCine:null,wasModalPause:true} &&
-            !ChoosingPerk && !UsingCollector && !TradeSealed &&
-            travelMenu is not {destroyed:false,shouldClose:false} &&
-            dc.ui.ModalPopUp.Class.ME is not {destroyed:false,closing:false} &&
-            (choice==null || choice==ui) && personalTierDialogs.All(other=>other==ui || other.destroyed);
-        ui.destroy();
-        if(!mayResume || me?._level is not {destroyed:false,game:{wasModalPause:true} game})return;
-        game.resume();
-        modalMenuOpen=false;
+        bool ours=SameNativeProxy(ui,choice) || personalTierDialogs.Contains(ui) || owned;
+        var game=ours && !ui.closing && SameNativeProxy(ui.hero,me) ? tierPauseGame??me?._level?.game : null;
+        if(owned || SameNativeProxy(ui,choice) || SameNativeProxy(ui,resumedPersonalDialog))tierPauseGame=null;
+        try { if(!ui.destroyed)ui.destroy(); else released.Remove(ui); }
+        finally { if(game!=null)ResumeTierPause(game,ui); }
     }
 
     // Only a persisted offer creates a multiplayer picker. Scripted and
@@ -275,13 +332,13 @@ public partial class ModEntry
     // floor pickup, even if the native item happens to be AnyUp.
     private bool PrepareTier(TierSelect ui)
     {
-        if (ui.sourceEnt is { destroyed:false } source && source._level!=null && me?._level!=null &&
-            source._level!=me._level && _net?.IsAlive==true)
+        if (ui.sourceEnt is {destroyed:false, _level:{} sourceLevel} && me?._level is {} active &&
+            !SameNativeProxy(sourceLevel,active) && _net?.IsAlive==true)
         {
             DiscardTier(ui);
             return false;
         }
-        if(ui==choice || ui.closing || _net?.IsAlive!=true || !LobbySession._inActualRun)return true;
+        if(SameNativeProxy(ui,choice) || ui.closing || _net?.IsAlive!=true || !LobbySession._inActualRun)return true;
         if(ui.sourceEnt is UpgradeShrine or ItemDrop && !IsPersonalScrollEntity(ui.sourceEnt) &&
            TogetherRules.Scroll(Kind(ui.ii)) && AlreadyCollected(ui.sourceEnt))
         {
@@ -296,14 +353,14 @@ public partial class ModEntry
         // Native closing animations can run for several frames after validate.
         if (released.Contains(ui)) { if (ui.closing) orig(ui); return; }
         if (!PrepareTier(ui)) return;
-        if(ui==choice && holdTicket==ticket && ticket>0)return;
-        if (ui == choice && voted)
+        if(SameNativeProxy(ui,choice) && holdTicket==ticket && ticket>0)return;
+        if (SameNativeProxy(ui,choice) && voted)
         {
             ui.curTierId = choiceIndex;
             ui.title?.set_text("正在保存你的选择…".AsHaxeString());
             return;
         }
-        if(ui==choice && CanDeferCurrent())
+        if(SameNativeProxy(ui,choice) && CanDeferCurrent())
         {
             long seconds=Math.Max(1,(liveRoundUntil-Environment.TickCount64+999)/1000);
             ui.title?.set_text($"选择属性    F7 暂缓    {seconds} 秒后自动保留".AsHaxeString());
@@ -314,7 +371,7 @@ public partial class ModEntry
 
     private void TierValidate(Hook_TierSelect.orig_validate orig,TierSelect ui)
     {
-        if (ui == releasing)
+        if (SameNativeProxy(ui,releasing))
         {
             releasing = null;
 #if TOGETHER_QA
@@ -328,7 +385,7 @@ public partial class ModEntry
         }
         if(ui.destroyed || released.Contains(ui) || !PrepareTier(ui))return;
         if(ui.closing && personalTierDialogs.Contains(ui))return;
-        if (choice != ui || _net?.IsAlive != true)
+        if (!SameNativeProxy(choice,ui) || _net?.IsAlive != true)
         {
 #if TOGETHER_QA
             QaTierValidation(ui,"native");
@@ -367,7 +424,7 @@ public partial class ModEntry
         if (entity.destroyed || entity._level is not { destroyed: false } level || IsPersonalScrollEntity(entity)) return false;
         var kind=Kind(ScrollItem(entity));
         if (!TogetherRules.Scroll(kind)) return false;
-        string scope = level == me?._level ? CurrentWorldScope : FingerprintScope(CurrentNativeWorld(level));
+        string scope = SameNativeProxy(level,me?._level) ? CurrentWorldScope : FingerprintScope(CurrentNativeWorld(level));
         if (scope.Length == 0) return false;
         string area = level.map?.id?.ToString() ?? "";
         if(entity is ItemDrop drop && area!="Challenge")return SpentItemScroll(scope,drop);
@@ -391,14 +448,15 @@ public partial class ModEntry
         if(item?._itemData==null)return;
         // The ground entity has already been retired. Both validation and
         // its delayed effect need a live native source for the animation.
-        openingSavedPicker=true;
-        try
+        if(TryBuildTier(item) is not {} ui)
         {
-            choice=new TierSelect(me,me,item);
-            choiceSpot=spot;
-            NotifyScrollBusy(_net,true);
+            FinishRound(receipt.Ticket,spot,false);
+            nextScrollStatus=0;
+            return;
         }
-        finally { openingSavedPicker=false; }
+        choice=ui;
+        choiceSpot=spot;
+        NotifyScrollBusy(_net,true);
     }
 
     private bool FinishRound(int number,string spot,bool grant)
@@ -433,9 +491,10 @@ public partial class ModEntry
         catch (Exception ex)
         {
             Logger.Warning(ex,"[Together] Scroll {Spot} failed to apply, closing dialog",spot);
-            ui.destroy();
+            if(!ui.destroyed)ui.destroy();
+            if(tierPauseGame is {} game)ResumeTierPause(game,ui);
         }
-        finally { releasing = null; }
+        finally { releasing = null;tierPauseGame=null; }
         return true;
     }
 

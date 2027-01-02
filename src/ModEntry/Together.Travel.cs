@@ -219,7 +219,7 @@ public partial class ModEntry
         // their own branch unless they explicitly select Follow; only a fallen
         // spectator needs the native door replay to keep their living partner in view.
         if(!_localFakeDead || _localFakeDeadStartedTicks<=0 || sender!=_spectatedRemoteCameraId ||
-           sender==n.id || sender is <1 or >4 || actorEpoch<=0 || IsRemotePlayerDowned(sender))return true;
+           sender==n.id || sender is <1 or >PartyLimits.MaxPlayers || actorEpoch<=0 || IsRemotePlayerDowned(sender))return true;
         if(crossing!=null || p.Length!=13 || p[1]!=Area ||
            !SpectatorDoor.Notice(p,n.IsHost,sender,CurrentNativeWorld(me?._level),out var key) ||
            !SpectatorDoor.MayFollow(key,usedDoor,usedAt,now))return true;
@@ -367,7 +367,8 @@ public partial class ModEntry
         }
         bool reviveOnPassage=automaticPassage && _localFakeDead && !_allDownedRestartQueued && !AwaitingScroll &&
             !IsRemoteKingTransitionActive && me._level.game.curCine==null;
-        if(me is not {destroyed:false} travelHero || travelHero._level is not {destroyed:false} activeLevel)return;
+        if(me is not {destroyed:false} travelHero ||
+           travelHero._level is not {destroyed:false,game:{} activeGame} activeLevel)return;
         if ((!TravelReady && !reviveOnPassage) || (manualTeammateIntent!=null && DoingLocalTravelBlockingAction()))
         { TravelStatus("等待本地剧情、菜单或加载结束"); return; }
         if(manualTeammateIntent is {} outstanding && (outstanding.Session!=n || outstanding.Id!=following ||
@@ -389,7 +390,7 @@ public partial class ModEntry
         if (!TryGetCurrentVisibilityContext(out string here,out int localBranch)) return;
         var joining=IsJoinPassage(n);
         NativeWorldWitness activeHost=default;
-        if(joining && (passageFrames>0 || activeLevel.game?.curLevel!=activeLevel ||
+        if(joining && (passageFrames>0 || !SameNativeProxy(activeGame.curLevel,activeLevel) ||
             !TryGetLiveHostWorld(n,out activeHost) || activeHost.Map!=target.Map ||
             activeHost.Branch!=target.Branch || activeHost.Run!=target.RunSeed))return;
         if(!recoveryOnly && !joining && !n.IsHost && following==1 && automaticPassage &&
@@ -415,7 +416,7 @@ public partial class ModEntry
             {
                 // Automatically leave a ZDoor sublevel back to the main map when following a
                 // teammate who has already advanced to another biome.
-                var subs=activeLevel.game.subLevels;
+                var subs=activeGame.subLevels;
                 var list=activeLevel.entities;
                 if (subs!=null && list!=null)
                 {
@@ -424,7 +425,7 @@ public partial class ModEntry
                         if(list.getDyn(i) is not ZDoor z || z.destroyed || z.destMap==null || z.lockZDoor) continue;
                         bool leadsToMain=false;
                         for(int j=0;j<subs.length;j++)
-                            if(subs.getDyn(j) is dc.pr.Level lvl && lvl.map==z.destMap && !lvl.isSubLevel)
+                            if(subs.getDyn(j) is dc.pr.Level lvl && SameNativeProxy(lvl.map,z.destMap) && !lvl.isSubLevel)
                             { leadsToMain=true; break; }
                         if (!leadsToMain) continue;
                         if(manualTeammateIntent!=null && !TryUseNativeTeammateDoor(z))
@@ -463,7 +464,7 @@ public partial class ModEntry
                 // A seed and a graph packet alone are not admission to a level. Check the
                 // current native recipe and its exact graph digest before starting a cine,
                 // not inside the synchronous native load after the old world is disposed.
-                int run=following==1?target.RunSeed:activeLevel.game.data.gameSeed;
+                int run=following==1?target.RunSeed:activeGame.data.gameSeed;
                 var recipe=NativeRoomFor(n) is {} room?n.GetNativeWorldRecipe(room,run,loadingMap):null;
                 bool legacy=recipe==null && joining && !recoveryOnly && HasValidatedArchivedJoinMap(n,activeHost);
                 if(!legacy && (recipe==null || following==1 && (target.MapSeed!=recipe.Seed ||

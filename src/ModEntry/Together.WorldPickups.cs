@@ -92,7 +92,7 @@ public partial class ModEntry
     { PreciousItem {item:{} i}=>Kind(i), ItemDrop {item:{} i}=>Kind(i), _=>"" };
 
     private bool AlreadyPickedKey(Entity e) => worldPickups.Count>0 && !e.destroyed &&
-        e._level==me?._level && WorldKeyKind(e) is {} kind && TogetherRules.Keys.Contains(kind) &&
+        SameNativeProxy(e._level,me?._level) && WorldKeyKind(e) is {} kind && TogetherRules.Keys.Contains(kind) &&
         worldPickups.Get(CurrentWorldScope,"key",e.cx,e.cy,kind)!=null;
 
     private (int X,int Y) PickupSite(string type,Entity e)=>
@@ -222,7 +222,7 @@ public partial class ModEntry
     {
         string kind=WorldKeyKind(e);
         if(_net is not {IsAlive:true,id:>0} n || !LobbySession._inActualRun || !TogetherRules.Keys.Contains(kind) ||
-           e._level!=me?._level || CurrentWorldScope is not {Length:>0} scope)return false;
+           !SameNativeProxy(e._level,me?._level) || CurrentWorldScope is not {Length:>0} scope)return false;
         if(!SyncPersonalRoom(n) || actorEpoch<=0 || me?.inventory is not {} bag || !MayMergeNativeWorld(n))return true;
         int x=e.cx,y=e.cy;
         if(worldPickups.Get(scope,"key",x,y,kind) is {} old){RemovePickup(old);return true;}
@@ -244,7 +244,7 @@ public partial class ModEntry
     {
         string kind=WorldKeyKind(e);
         if(_net is not {IsAlive:true,id:>0} n || !LobbySession._inActualRun || !TogetherRules.Keys.Contains(kind) ||
-           e._level!=me?._level || CurrentWorldScope is not {Length:>0} scope)return false;
+           !SameNativeProxy(e._level,me?._level) || CurrentWorldScope is not {Length:>0} scope)return false;
         if(!SyncPersonalRoom(n) || actorEpoch<=0 || me?.inventory is not {} bag || !MayMergeNativeWorld(n))return true;
         int x=e.cx,y=e.cy;
         if(worldPickups.Get(scope,"key",x,y,kind) is {} old){RemovePickup(old);return true;}
@@ -302,7 +302,7 @@ public partial class ModEntry
     {
         string kind=WorldKeyKind(e);
         if(_net is not {IsAlive:true,id:>0} n || !LobbySession._inActualRun || !TogetherRules.Keys.Contains(kind) ||
-           e._level!=me?._level || CurrentWorldScope is not {Length:>0} scope)return false;
+           !SameNativeProxy(e._level,me?._level) || CurrentWorldScope is not {Length:>0} scope)return false;
         if(!SyncPersonalRoom(n) || actorEpoch<=0 || me?.inventory is not {} bag || !MayMergeNativeWorld(n))return true;
         int x=e.cx,y=e.cy;
         if(worldPickups.Get(scope,"key",x,y,kind) is {} old){RemovePickup(old);return true;}
@@ -457,7 +457,7 @@ public partial class ModEntry
                         if(scattered && worldPickups.Get(scope,"key",x,y,row.Kind) is {} taken)
                         {
                             long until=Environment.TickCount64+6500;
-                            for(int id=2;id<=4;id++)
+                            for(int id=2;id<=PartyLimits.MaxPlayers;id++)
                             {
                                 long lease=id==sender?request.Item2:n.CombatPlayerLease(id);
                                 if(lease>0)scatteredKeyReceipts[(id,lease,scope,row.Kind,request.x,request.y)]=(taken,until,sender);
@@ -511,7 +511,7 @@ public partial class ModEntry
                 bool fresh=worldPickups.Get(receipt.Scope,"key",x,y,receipt.Kind)==null;
                 if(!worldPickups.Observe(receipt))return true;
                 (int X,int Y)? origin=null;
-                if(p.Length==12 && int.TryParse(p[9],out int picker) && picker is >=2 and <=4 &&
+                if(p.Length==12 && int.TryParse(p[9],out int picker) && picker is >=2 and <=PartyLimits.MaxPlayers &&
                     int.TryParse(p[10],out int originalX) && int.TryParse(p[11],out int originalY) &&
                     JoinReturnPoint.ValidCell(originalX,originalY) && DynamicDrop.InRange(originalX,originalY,x,y))
                 {
@@ -582,7 +582,7 @@ public partial class ModEntry
                     SettleCommittedHostKey(n,pending.Scope,pending.Kind,pending.X,pending.Y,pending.Ticket,pending.BeforeStocks,afterStocks,bagMutated,pending.Native);
             }
         }
-        if(n.IsHost && (lastPickupIndexLevel!=level || now>=nextPickupIndex))
+        if(n.IsHost && (!SameNativeProxy(lastPickupIndexLevel,level) || now>=nextPickupIndex))
         {
             lastPickupIndexLevel=level;nextPickupIndex=now+950;ObserveWorldPickups(level,CurrentNativeWorld(level));
             foreach(var (key,row) in observedPickups.ToArray())

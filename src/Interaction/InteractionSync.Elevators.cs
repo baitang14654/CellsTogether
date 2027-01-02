@@ -65,7 +65,7 @@ public partial class InteractionSync
             {
                 if (elevatorTracks.Remove(car))
                 {
-                    for (int player=1;player<=4;player++) _elevatorLastAppliedSequence.Remove((car,player));
+                    for (int player=1;player<=PartyLimits.MaxPlayers;player++) _elevatorLastAppliedSequence.Remove((car,player));
                     stale=true;
                 }
                 continue;

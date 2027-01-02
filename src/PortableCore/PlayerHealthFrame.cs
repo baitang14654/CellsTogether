@@ -43,7 +43,7 @@ internal readonly record struct PlayerHealthFrame(int Life, int MaxLife, int Lif
                 return false;
         if (count == 6)
         {
-            if (values[0] is < 1 or > 4) return false;
+            if (values[0] is < 1 or > PartyLimits.MaxPlayers) return false;
             seat = values[0];
             values = values[1..];
         }

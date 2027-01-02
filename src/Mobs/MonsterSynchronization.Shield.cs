@@ -51,7 +51,7 @@ public partial class MobsSynchronization
            Environment.TickCount64-s.DashAt is <0 or >750 || shield.dir!=s.DashDir || shield.life<=0 ||
            !HasMobCooldownKey(shield,ShieldDashKey) || ModEntry.Instance?.IsActiveCombatPeerOnCurrentGrid(n,sender)!=true ||
            ResolveHostPlayerCombatEntity(sender) is not {destroyed:false,life:>0} hero ||
-           hero._level!=shield._level || ModEntry.IsEntityDownedForCombat(hero) ||
+           !SameNativeMobLevel(hero._level,shield._level) || ModEntry.IsEntityDownedForCombat(hero) ||
            !ValidDashStop(s.DashDir,s.DashStart,GetWorldX(shield),hit,GetWorldX(hero),GetWorldY(hero)-GetWorldY(shield)))
             return;
         s.PendingDash=0;
@@ -80,7 +80,7 @@ public partial class MobsSynchronization
         {
             if(LobbySession.NetRef is not {DrivesCombat:false,IsAlive:true} n ||
                !shieldParries.TryGetValue(mob,out var state) || state.PendingDash<=0 ||
-               !HasMobCooldownKey(mob,ShieldDashKey) || ModEntry.me is not {} hero || mob._level!=hero._level ||
+               !HasMobCooldownKey(mob,ShieldDashKey) || ModEntry.me is not {} hero || !SameNativeMobLevel(mob._level,hero._level) ||
                HasResidentBranchPresentation(mob)){orig(mob);return;}
             double x=GetWorldX(mob);
             int before=hero.life;
@@ -104,7 +104,7 @@ public partial class MobsSynchronization
         {
             var net=LobbySession.NetRef;
             int peer=net?.DrivesCombat==true && target!=null?ResolveHostTargetUserId(target,net.id):0;
-            if(peer is >=2 and <=4)
+            if(peer is >=2 and <=PartyLimits.MaxPlayers)
             {
                 var s=shieldParries.GetOrCreateValue(mob);
                 s.Parries.Contact(peer,net!.MobLease(peer),Environment.TickCount64);
@@ -121,7 +121,7 @@ public partial class MobsSynchronization
             orig(weapon,attack);
             if(weapon.owner!=ModEntry.me || attack?.source is not Shield shield ||
                 attack.carrier is dc.en.Bullet or dc.en.Grenade || LobbySession.NetRef is not {IsAlive:true} n ||
-                shield.destroyed || shield._level!=ModEntry.me?._level || !TryGetMobSyncId(shield,out int id) ||
+                shield.destroyed || !SameNativeMobLevel(shield._level,ModEntry.me?._level) || !TryGetMobSyncId(shield,out int id) ||
                 ModEntry.Instance?.WorldScopeForShieldParry is not {Length:>0} scope) return;
 
             var lease=shieldParries.GetOrCreateValue(shield);
@@ -154,10 +154,10 @@ public partial class MobsSynchronization
         if(p[0] is not ("shieldParried" or "shieldOpen" or "shieldStop")) return false;
         if(!ParryWire.Read(p,n.DrivesCombat,sender,ModEntry.Instance?.WorldScopeForShieldParry??"",
             out int id,out int serial,out double hit) || ApiTryGetMobBySyncId(id) is not Shield shield || shield.destroyed ||
-            shield._level!=ModEntry.me?._level) return true;
+            !SameNativeMobLevel(shield._level,ModEntry.me?._level)) return true;
         if(p[0]=="shieldStop"){ReceiveDashStop(n,sender,p,shield,serial,hit);return true;}
         if(p[0]=="shieldParried" &&
-            ResolveHostPlayerCombatEntity(sender) is {} attacker && attacker._level==shield._level &&
+            ResolveHostPlayerCombatEntity(sender) is {} attacker && SameNativeMobLevel(attacker._level,shield._level) &&
             Math.Abs(GetWorldX(attacker)-GetWorldX(shield))<=132 &&
             Math.Abs(GetWorldY(attacker)-GetWorldY(shield))<=76)
         {
@@ -243,7 +243,7 @@ public partial class MobsSynchronization
 
     private static void PublishGuard(Shield s,NetNode n)
     {
-        if (s.destroyed || s._level!=ModEntry.me?._level || s.spr==null || s.spr.destroyed ||
+        if (s.destroyed || !SameNativeMobLevel(s._level,ModEntry.me?._level) || s.spr==null || s.spr.destroyed ||
             !TryGetMobSyncId(s,out int id) || id<=0 || !TryGetCurrentLevelIdentityToken(out var gen)) return;
         var state=guards.GetOrCreateValue(s);
         long now=Environment.TickCount64;
@@ -270,7 +270,7 @@ public partial class MobsSynchronization
                 TryBindUnboundMobByTypeAndSpawnLocked(pose.Mob,pose.Type,pose.X,pose.Y,null,out bound);
             s=bound as Shield;
         }
-        if (s==null || s.destroyed || s._level!=ModEntry.me?._level) return;
+        if (s==null || s.destroyed || !SameNativeMobLevel(s._level,ModEntry.me?._level)) return;
         var state=guards.GetOrCreateValue(s);
         state.At=Environment.TickCount64; state.Face=pose.Face; state.Block=pose.Block;
         state.Group=pose.Group; state.Frame=pose.Frame; state.Winding=pose.Winding;

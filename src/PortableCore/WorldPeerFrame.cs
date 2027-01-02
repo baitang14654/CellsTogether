@@ -13,7 +13,7 @@ internal sealed record WorldPeerFrame(long Seq, NativeWorldWitness World, bool R
 
     internal static WorldPeerFrame? Read(string[] p, bool host, int sender, long now, WorldPeerFrame? prior)
     {
-        if ((host ? sender is < 2 or > 4 : sender != 1) ||
+        if ((host ? sender is < 2 or > PartyLimits.MaxPlayers : sender != 1) ||
             p.Length != 10 && (host || p.Length != 12) || p[0] != "wseed" ||
             !PartyRules.TryActivity(p[9], sender, out var activity) ||
             !long.TryParse(p[1], out var seq) || seq <= (prior?.Seq ?? 0) ||

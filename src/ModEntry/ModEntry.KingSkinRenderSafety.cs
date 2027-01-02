@@ -42,6 +42,9 @@ namespace DeadCellsMultiplayerMod
             HaxeProxy.Runtime.Ref<bool> outAnim)
         {
             var outermost = ++s_activateSubLevelRuntimeHookDepth == 1;
+#if TOGETHER_QA
+            long qaEnter=Environment.TickCount64,qaNative=0;
+#endif
             var guardActiveForCall = false;
             var callFailed = false;
             if (outermost)
@@ -83,7 +86,17 @@ namespace DeadCellsMultiplayerMod
                         s_activateSubLevelRuntimeHookDepth);
                 }
 
+#if TOGETHER_QA
+                qaNative=Environment.TickCount64;
+#endif
                 orig(self, levelMap, linkId, shouldSave, outAnim);
+#if TOGETHER_QA
+                if(outermost && sideDoorStage is 3 or 5)
+                {
+                    sideActivations++;
+                    sideNativeMs=Environment.TickCount64-qaNative;
+                }
+#endif
             }
             catch
             {
@@ -113,6 +126,9 @@ namespace DeadCellsMultiplayerMod
 
                 if (outermost)
                     MarkPassageStage("native:post-activateSubLevel");
+#if TOGETHER_QA
+                if(outermost && sideDoorStage is 3 or 5)sideTotalMs=Environment.TickCount64-qaEnter;
+#endif
             }
         }
 
@@ -319,6 +335,10 @@ namespace DeadCellsMultiplayerMod
 
         private void OnLocalLevelActivatedForCoop(Level? activatedLevel)
         {
+            // Level.resume can call onActivation before Game.activateSubLevel finishes
+            // moving the hero. Only the outer successful call owns that notification.
+            if (s_activateSubLevelRuntimeHookDepth > 0)
+                return;
             try
             {
                 if (activatedLevel == null || me == null)
@@ -328,6 +348,9 @@ namespace DeadCellsMultiplayerMod
                     return;
 
                 waitingDoor = null;
+#if TOGETHER_QA
+                if(sideDoorStage is 3 or 5)sideSyncs++;
+#endif
                 Mobs.MobsSynchronization.MobsSynchronization.OnLevelActivated(activatedLevel);
                 FlushBranchWitnessAndLocationImmediate();
                 SendCurrentRoomTarget(force: true);

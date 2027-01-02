@@ -36,8 +36,11 @@ public partial class ModEntry
         for(int i=0;i<names.Length;i++)
         {
             int page=i+1;
-            AddPauseButton(panel,12+i*118,37,112,23,names[i],page==tab?0x4C3C24:0x253048,0x364868,0x6D8199,0xE2EBFF,.54,
+            var pageButton=AddPauseButton(panel,12+i*118,37,112,23,names[i],page==tab?0x4C3C24:0x253048,0x364868,0x6D8199,0xE2EBFF,.54,
                 ()=>{debugActionTab=page;pauseUiRebuildRequested=true;});
+#if TOGETHER_QA
+            if(ClockRejoin && page==3)Qa651UiControl("clock-items",pageButton);
+#endif
         }
         for(int i=0;i<rows.Length;i++)
         {
@@ -59,7 +62,7 @@ public partial class ModEntry
         long now=Environment.TickCount64;
         if(tab is <1 or >3 || !DebugActions[tab-1].Any(row=>row.Id==id) || now<nextDebugNativeAction ||
            origin==null && !CanExecuteDebugWarp(_net) || (me??dc.pr.Game.Class.ME?.hero) is not {destroyed:false,life:>0} hero ||
-           hero._level is not {destroyed:false,map:{} map} level || level.game?.curLevel!=level)return false;
+           hero._level is not {destroyed:false,map:{} map} level || !SameNativeProxy(level.game?.curLevel,level))return false;
         nextDebugNativeAction=now+400;
         try
         {

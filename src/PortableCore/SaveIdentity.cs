@@ -13,4 +13,8 @@ internal static class SaveIdentity
     // The same original run may be imported into different numbered slots.
     public static string ImportId(ReadOnlySpan<byte> data) =>
         "import_"+Convert.ToHexString(SHA256.HashData(data))[..32];
+
+    internal static bool IsImported(string? world) =>
+        world is {Length:39} && world.StartsWith("import_",StringComparison.Ordinal) &&
+        world.AsSpan(7).IndexOfAnyExcept("0123456789ABCDEF")<0;
 }

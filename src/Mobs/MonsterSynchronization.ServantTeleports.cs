@@ -199,7 +199,7 @@ public partial class MobsSynchronization
         }
         if(!prepare && i.SkillId!=(plain?OldSkillExecutePacketPrefix:OldSkillChargeCompletePacketPrefix)+skill)return true;
         int key=i.Data.GetValueOrDefault();
-        if(seq<=0 || i.RequiresTargetInArea || i.TargetUserId is <1 or >4 || i.AttackDir is not (-1 or 1) ||
+        if(seq<=0 || i.RequiresTargetInArea || i.TargetUserId is <1 or >PartyLimits.MaxPlayers || i.AttackDir is not (-1 or 1) ||
            !IsClient(LobbySession.NetRef) || !WaitForAuthoritativeCharge(s,skill) ||
            s.destroyed || !s.initDone || s.life<=0 || s.playingDeathAnim ||
            s.playingPotionAnim && !AfterServantDose(s,skill) ||

@@ -27,7 +27,7 @@ public partial class ModEntry
         if(n.IsHost && now>=nextDebugGrantPulse)
         {
             nextDebugGrantPulse=now+450;
-            for(int peer=2;peer<=4;peer++)
+            for(int peer=2;peer<=PartyLimits.MaxPlayers;peer++)
                 if(n.DebugAccess.Refresh(peer,actorEpoch,n.CombatPlayerLease(peer),now) is {} line)
                     n.SendTogetherTo(peer,line);
         }
@@ -43,7 +43,7 @@ public partial class ModEntry
     private void BuildDebugAccess(dc.h2d.Object drawer,DefaultPause ui,NetNode n)
     {
         var bg=new dc.h2d.Graphics(drawer);
-        DrawGothicPanel(bg,372,206,30,accentColor:0xE3B254);
+        DrawGothicPanel(bg,372,75+PartyLimits.MaxGuests*38,30,accentColor:0xE3B254);
         void Caption(string text,double x,double y,double w,int color)
         {
             var label=dc.Assets.Class.makeText(text.AsHaxeString(),color,false,drawer);
@@ -53,13 +53,13 @@ public partial class ModEntry
         AddPauseButton(drawer,246,4,114,22,"返回地图",0x253048,0x364868,0x6D8199,0xE2EBFF,.53,
             ()=>{debugActionTab=0;pauseUiRebuildRequested=true;});
         Caption("仅本次连接有效，房主可以随时撤销",10,36,352,0xC4D9F2);
-        for(int i=2;i<=4;i++)
+        for(int i=2;i<=PartyLimits.MaxPlayers;i++)
         {
             int peer=i;
             long lease=n.CombatPlayerLease(peer);
             bool allowed=n.DebugAccess.Allowed(true,peer,actorEpoch,lease,Environment.TickCount64);
             string name=lease<=0?$"P{peer} · 未连接":n.PartyLabel(peer,"队友",showSeat:true);
-            double y=69+(peer-2)*41;
+            double y=69+(peer-2)*38;
             Caption(name,14,y,206,lease>0?0xF6E3BB:0x8FA2C2);
             if(lease<=0)continue;
             var control=AddPauseButton(drawer,224,y,136,28,allowed?"撤销 DEBUG":"授予 DEBUG",
@@ -110,7 +110,7 @@ public partial class ModEntry
         }
         if(p[0] is not ("debugask" or "debugok" or "debugworld"))return false;
         if(p.Length!=8 || !DebugPermissions.Number(p[1],out long run) || actorEpoch!=run ||
-           !int.TryParse(p[2],out int peer) || peer is <2 or >4 ||
+           !int.TryParse(p[2],out int peer) || peer is <2 or >PartyLimits.MaxPlayers ||
            !DebugPermissions.Number(p[3],out long revision) || !DebugPermissions.Number(p[4],out long serial) ||
            !int.TryParse(p[5],out int tab) || tab is <0 or >3 || p[6].Length is <1 or >64 ||
            !MayMergeNativeWorld(n) || IsRemoteKingTransitionActive || !LobbySession._inActualRun)return true;

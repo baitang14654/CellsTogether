@@ -7,14 +7,14 @@ namespace DeadCellsMultiplayerMod;
 internal readonly record struct WorldRecoveryTicket(long Epoch,string Room,NativeWorldWitness Target,
     int Peers,int Repairs,string MapOfRecipe,long RecipeSerial,string SnapshotDigest,int SnapshotRows,bool Manual=false)
 {
-    internal const int AllGuests=0b11100;
+    internal const int AllGuests=PartyLimits.GuestMask;
     internal const int MaxRows=1500;
     internal bool IsValid=>Epoch>0 && NativeWorldRecipe.Name(Room) && Target.IsValid &&
         Peers!=0 && (Peers&~AllGuests)==0 && Repairs!=0 && (Repairs&~Peers)==0 &&
         NativeWorldRecipe.Name(MapOfRecipe,64) && RecipeSerial>0 && SnapshotRows is >=0 and <=MaxRows &&
         SnapshotDigest is {Length:64} && SnapshotDigest.All(char.IsAsciiHexDigit);
 
-    internal static int Bit(int player)=>player is >=2 and <=4?1<<player:0;
+    internal static int Bit(int player)=>player is >=2 and <=PartyLimits.MaxPlayers?1<<player:0;
     internal bool Contains(int id)=>(Peers&Bit(id))!=0;
     internal static bool CanRetargetSuperseded(NativeWorldWitness previous,NativeWorldWitness local,
         NativeWorldWitness host,long after,long sequence)=>
@@ -72,7 +72,7 @@ internal sealed class WorldRecoveryGate(WorldRecoveryTicket ticket,long started)
     internal int Verified {get;private set;}
 
     internal bool Accept(string[] p,int sender,ReadOnlySpan<long> offeredTo,long currentLease) =>
-        p.Length==5 && p[0]=="wback" && sender is >=2 and <=4 && sender<offeredTo.Length &&
+        p.Length==5 && p[0]=="wback" && sender is >=2 and <=PartyLimits.MaxPlayers && sender<offeredTo.Length &&
         currentLease>0 && offeredTo[sender]==currentLease &&
         long.TryParse(p[1],NumberStyles.None,CultureInfo.InvariantCulture,out var serial) &&
         serial==Ticket.Epoch && p[2]==Ticket.Room &&
@@ -118,7 +118,7 @@ internal readonly record struct ManualRecoveryRequest(long Serial,string Room,in
         Dictionary<int,(long Lease,long Serial,long Next)> rates,out ManualRecoveryRequest request)
     {
         request=default;
-        if(sender is <2 or >4 || lease<=0 || p.Length!=6 || p[0]!="wman" || p[2]!=room ||
+        if(sender is <2 or >PartyLimits.MaxPlayers || lease<=0 || p.Length!=6 || p[0]!="wman" || p[2]!=room ||
            !long.TryParse(p[1],NumberStyles.None,CultureInfo.InvariantCulture,out var serial) || serial<=0 ||
            !int.TryParse(p[3],NumberStyles.None,CultureInfo.InvariantCulture,out int run) || run<=0 ||
            !NativeWorldRecipe.Name(p[4],64) ||

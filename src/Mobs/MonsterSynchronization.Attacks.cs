@@ -122,7 +122,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             var reqTarget = requiresTargetInArea ? 1 : 0;
             // Shield.dash has no native finish data. Carry a single-use stop receipt id.
             var dataVal = mob is dc.en.mob.Shield shield && skillId==OldSkillChargeCompletePacketPrefix+"dash" &&
-                targetUserId is >=2 and <=4 && dir!=0
+                targetUserId is >=2 and <=PartyLimits.MaxPlayers && dir!=0
                 ? BeginShieldDash(shield,targetUserId,dir,x) : data ?? 0;
             if(mob is dc.en.mob.boss.giant.HandBase hand &&
                 CoopCombatScopeRules.HandGridCue(skillId) is (CoopCombatScopeRules.GridCue.Prepare or CoopCombatScopeRules.GridCue.Finish))
@@ -632,7 +632,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
 
             try
             {
-                if (!ReferenceEquals(mob.aTarget, detected))
+                if (!IsSameNativeEntity(mob.aTarget, detected))
                     mob.setAttackTarget(detected);
             }
             catch { }
@@ -651,7 +651,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                 if (at != null && IsKnownPlayerEntity(at) && !IsPreservablePlayerCombatTargetForMob(mob, at))
                 {
                     var fallback = ResolveClientFallbackTargetForActiveSkill(mob, excludedTarget: at);
-                    if (fallback != null && !ReferenceEquals(fallback, at))
+                    if (fallback != null && !IsSameNativeEntity(fallback, at))
                     {
                         mob.setAttackTarget(fallback);
                     }
@@ -767,7 +767,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             {
                 if (candidate.destroyed || candidate.life <= 0 || !candidate._targetable || ModEntry.SilentGhost(candidate,forCombat:true))
                     return false;
-                if (!ReferenceEquals(candidate._level, mobLevel))
+                if (!SameNativeMobLevel(candidate._level, mobLevel))
                     return false;
                 if (ModEntry.IsEntityDownedForCombat(candidate))
                     return false;
@@ -906,7 +906,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                 if(HasResidentBranchPresentation(mob))
                 {
                     RefreshBranchTarget(mob);
-                    return !requireTarget || (mob.aTarget is {destroyed:false} live && live._level==mob._level &&
+                    return !requireTarget || (mob.aTarget is {destroyed:false} live && SameNativeMobLevel(live._level,mob._level) &&
                         !ModEntry.IsEntityDownedForCombat(live));
                 }
                 if(RecentSwing(clientTargetLease,mob,out var exact) && exact.Target>0)
@@ -919,7 +919,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                     try {skill?.interrupt();}catch{}
                     return false;
                 }
-                var atValid = at != null && !at.destroyed && at._level==mob._level && !ModEntry.IsEntityDownedForCombat(at);
+                var atValid = at != null && !at.destroyed && SameNativeMobLevel(at._level,mob._level) && !ModEntry.IsEntityDownedForCombat(at);
                 if (atValid)
                     return true;
 
@@ -1163,14 +1163,14 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                 return false;
 
             if (TryGetCurrentHostAttackTarget(mob, out var attackTarget) &&
-                !ReferenceEquals(attackTarget, excludedTarget))
+                !IsSameNativeEntity(attackTarget, excludedTarget))
             {
                 target = attackTarget;
                 return true;
             }
 
             if (TryGetCurrentHostNemesisTarget(mob, out var nemesisTarget) &&
-                !ReferenceEquals(nemesisTarget, excludedTarget))
+                !IsSameNativeEntity(nemesisTarget, excludedTarget))
             {
                 target = nemesisTarget;
                 return true;
@@ -1189,7 +1189,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
 
             try
             {
-                if (!ReferenceEquals(mob.aTarget, livingNemesisTarget))
+                if (!IsSameNativeEntity(mob.aTarget, livingNemesisTarget))
                     mob.setAttackTarget(livingNemesisTarget);
                 return true;
             }
@@ -1273,7 +1273,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
         {
             if (candidate == null)
                 return;
-            if (ReferenceEquals(candidate, mob))
+            if (IsSameNativeEntity(candidate, mob))
                 return;
             if (!IsAcquirablePlayerCombatTargetForMob(mob, candidate, requireDetectArea: true) &&
                 (LobbySession.NetRef is not {IsAlive:true,LeadsEnemyActions:true} n ||
@@ -1356,11 +1356,11 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                 return 0;
 
             var localHero = ModEntry.me ?? ModCore.Modules.Game.Instance?.HeroInstance;
-            if (localHero != null && target==localHero)
+            if (localHero != null && IsSameNativeEntity(target, localHero))
                 return localUserId;
 
             var gameHero = ModCore.Modules.Game.Instance?.HeroInstance;
-            if (gameHero != null && target==gameHero)
+            if (gameHero != null && IsSameNativeEntity(target, gameHero))
                 return localUserId;
 
             for (int i = 0; i < ModEntry.clients.Length; i++)
@@ -1370,7 +1370,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                 if (clientId <= 0 || client == null)
                     continue;
 
-                if (target==client)
+                if (IsSameNativeEntity(target, client))
                     return clientId;
             }
 
@@ -1473,12 +1473,12 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                     var mx=GetWorldX(mob);var my=GetWorldY(mob);
                     if(boss)
                     {
-                        Span<ArenaFighter> roster=stackalloc ArenaFighter[4];
+                        Span<ArenaFighter> roster=stackalloc ArenaFighter[PartyLimits.MaxPlayers];
                         int count=0,seen=0;
                         foreach(var e in hostDetectedTargets)
                         {
                             int id=ResolveHostTargetUserId(e,n.id);
-                            if(id is <1 or >4 || (seen&(1<<id))!=0 || n.MobLease(id)<=0 ||
+                            if(id is <1 or >PartyLimits.MaxPlayers || (seen&(1<<id))!=0 || n.MobLease(id)<=0 ||
                                id!=n.id && ModEntry.Instance?.IsActiveCombatPeerOnCurrentGrid(n,id)!=true)continue;
                             seen|=1<<id;
                             var hit=state.Hits[id];
@@ -1504,7 +1504,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                     foreach(var candidate in hostDetectedTargets)
                     {
                         int id=ResolveHostTargetUserId(candidate,n.id);
-                        if(id is <1 or >4)continue;
+                        if(id is <1 or >PartyLimits.MaxPlayers)continue;
                         var observed=state.Hits[id];
                         double damage=observed.Lease!=0?HostTargetPressure.Decay(observed.Damage,now-observed.At):0;
                         double score=HostTargetPressure.Score(GetWorldX(candidate)-mx,GetWorldY(candidate)-my,
@@ -1597,7 +1597,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             if (ModEntry.Instance is {ArenaRunning:true} mod && LobbySession.NetRef is {} net &&
                 !mod.CanArenaTarget(mob,ResolveHostTargetUserId(entity,net.id)))
                 return false;
-            if (mob._level==null || mob._level!=entity._level || !IsPreservablePlayerCombatTargetEntity(entity))
+            if (mob._level==null || !SameNativeMobLevel(mob._level,entity._level) || !IsPreservablePlayerCombatTargetEntity(entity))
                 return false;
 
             try
@@ -1638,13 +1638,13 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                 return false;
 
             var localHero = ModEntry.me ?? ModCore.Modules.Game.Instance?.HeroInstance;
-            if (localHero != null && ReferenceEquals(entity, localHero))
+            if (localHero != null && IsSameNativeEntity(entity, localHero))
                 return false;
 
             for (int i = 0; i < ModEntry.clients.Length; i++)
             {
                 var client = ModEntry.clients[i];
-                if (client != null && ReferenceEquals(entity, client))
+                if (client != null && IsSameNativeEntity(entity, client))
                     return true;
             }
 
@@ -1820,13 +1820,13 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                 return true;
 
             var localHero = ModEntry.me ?? ModCore.Modules.Game.Instance?.HeroInstance;
-            if (localHero != null && ReferenceEquals(entity, localHero))
+            if (localHero != null && IsSameNativeEntity(entity, localHero))
                 return true;
 
             for (int i = 0; i < ModEntry.clients.Length; i++)
             {
                 var client = ModEntry.clients[i];
-                if (client != null && ReferenceEquals(entity, client))
+                if (client != null && IsSameNativeEntity(entity, client))
                     return true;
             }
 

@@ -2,10 +2,10 @@
   <!-- 共生唯一主线。显示名、包目录、程序集和联机握手必须对应同一版本。 -->
   <PropertyGroup>
     <ModEnglishName>Cells Together</ModEnglishName>
-    <ModDisplayVersion>共生 · Cells Together 1.0.36</ModDisplayVersion>
-    <ModPackageTag>CellsTogether-1.0.36</ModPackageTag>
-    <ModSemVer>1.0.36</ModSemVer>
-    <ModInformationalVersion>1.0.36</ModInformationalVersion>
-    <ModProtocolVersion>35058</ModProtocolVersion>
+    <ModDisplayVersion>共生 · Cells Together 1.0.37</ModDisplayVersion>
+    <ModPackageTag>CellsTogether-1.0.37</ModPackageTag>
+    <ModSemVer>1.0.37</ModSemVer>
+    <ModInformationalVersion>1.0.37</ModInformationalVersion>
+    <ModProtocolVersion>35059</ModProtocolVersion>
   </PropertyGroup>
 </Project>

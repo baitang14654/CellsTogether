@@ -123,7 +123,7 @@ public partial class ModEntry
     private CombatSeat? WatchGroup(NetNode n)
     {
         if(!n.IsHost)return n.LocalSeat;
-        for(int id=2;id<=4;id++)
+        for(int id=2;id<=PartyLimits.MaxPlayers;id++)
             if(assignments[id] is {} seat && seat.Contains(1))return seat;
         return null;
     }
@@ -138,7 +138,7 @@ public partial class ModEntry
         long now=SceneWire.ReceivedAt(until,Environment.TickCount64);
         if(n.IsHost)
         {
-            if(sender is >=2 and <=4 && assignments[sender] is {} group)
+            if(sender is >=2 and <=PartyLimits.MaxPlayers && assignments[sender] is {} group)
                 SceneWire.Report(storyPoll,p,actorEpoch,group,sender,n.CombatPlayerLease(sender),observedTravelLeases[sender],now);
         }
         else if(n.LocalSeat is {} current && SceneWire.ReadScore(p,actorEpoch,current,sender,out var instance,out var tally))
@@ -149,15 +149,15 @@ public partial class ModEntry
     {
         if(!n.IsHost || now<reportNext)return;
         reportNext=now+180;
-        for(int id=2;id<=4;id++)storyPoll.Disconnect(id,n.CombatPlayerLease(id));
+        for(int id=2;id<=PartyLimits.MaxPlayers;id++)storyPoll.Disconnect(id,n.CombatPlayerLease(id));
         int seen=0;
-        for(int peer=2;peer<=4;peer++)
+        for(int peer=2;peer<=PartyLimits.MaxPlayers;peer++)
         {
             if((seen&(1<<peer))!=0 || assignments[peer] is not {Count:>=2} group)continue;
             seen|=group.Mask;
             var count=storyPoll.Count(group,now);
             if(count.Round==0)continue;
-            for(int id=1;id<=4;id++)
+            for(int id=1;id<=PartyLimits.MaxPlayers;id++)
             {
                 if(!group.Contains(id))continue;
                 long instance=storyPoll.Instance(id);

@@ -39,7 +39,7 @@ public partial class ModEntry
         bool sample=now>=nextDropSample;
         if(sample)nextDropSample=now+650;
         HashSet<string>? advanced=null;
-        for(int peer=2;peer<=4;peer++)
+        for(int peer=2;peer<=PartyLimits.MaxPlayers;peer++)
         {
             if(!TryGetAuthorityPeer(n,peer,out var world,out _,out _,false))continue;
             var area=FingerprintScope(world);

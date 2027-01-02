@@ -37,11 +37,11 @@ internal sealed class IncomingHitWindow
         internal readonly int[] Seen = new int[HitReceiptWindow.Capacity];
     }
 
-    private readonly Source?[] peers = new Source[5];
+    private readonly Source?[] peers = new Source[PartyLimits.Slots];
 
     internal bool Accept(int peer, long lease, int serial)
     {
-        if (peer is < 2 or > 4 || lease <= 0 || serial <= 0) return false;
+        if (peer is < 2 or > PartyLimits.MaxPlayers || lease <= 0 || serial <= 0) return false;
         var slot = peers[peer] ??= new();
         if (slot.Lease != lease)
         {

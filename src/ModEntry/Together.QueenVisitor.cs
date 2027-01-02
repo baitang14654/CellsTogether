@@ -15,17 +15,17 @@ public partial class ModEntry
         internal readonly CombatSeat Seat=seat;
         internal readonly int Id=id;
         internal readonly QueenVisitBook Book=new();
-        internal readonly long[] Leases=Enumerable.Range(0,5).Select(p=>
+        internal readonly long[] Leases=Enumerable.Range(0,PartyLimits.Slots).Select(p=>
             p>0 && p!=net.id && seat.Contains(p)?net.MobLease(p):0L).ToArray();
         internal long NextSwing;
         internal long NextTable;
         internal int TablePhase;
-        internal readonly long[] SeenSwing=new long[5];
+        internal readonly long[] SeenSwing=new long[PartyLimits.Slots];
         internal readonly Dictionary<QueenPick,QueenOffer> Offers=new();
         internal readonly Dictionary<QueenArrowId,long> Incoming=new();
-        internal readonly int[] ArrowSerial=new int[5];
+        internal readonly int[] ArrowSerial=new int[PartyLimits.Slots];
         internal long NextArrow;
-        internal readonly int[] VisualSerial=new int[5];
+        internal readonly int[] VisualSerial=new int[PartyLimits.Slots];
         internal long NextDevice;
     }
     private QueenVisit? queenVisit;
@@ -43,7 +43,7 @@ public partial class ModEntry
         if(queenVisit is {} old && (old.Net!=n || old.Id!=id || old.Run!=actorEpoch || old.Seat!=seat ||
            old.Room!=PassageRoom || !SameNativeProxy(q,old.Boss)))queenVisit=null;
         if(queenVisit is {} check)
-            for(int peer=1;peer<=4;peer++)
+            for(int peer=1;peer<=PartyLimits.MaxPlayers;peer++)
                 if(peer!=n.id && seat.Contains(peer) && check.Leases[peer]!=n.MobLease(peer))
                 {queenVisit=null;break;}
         return queenVisit??=new(n,q,actorEpoch,seat,id,PassageRoom);

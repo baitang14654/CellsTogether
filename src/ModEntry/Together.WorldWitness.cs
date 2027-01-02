@@ -6,7 +6,7 @@ namespace DeadCellsMultiplayerMod;
 public partial class ModEntry
 {
     private NetNode? worldWitnessNet;
-    private readonly long[] observedTravelLeases=new long[5];
+    private readonly long[] observedTravelLeases=new long[PartyLimits.Slots];
 
     // The wire id is reused. Reset both halves of a location before consuming
     // a replacement connection's first beacon, including its sequence floor.
@@ -14,7 +14,7 @@ public partial class ModEntry
     {
         EnsureNativeWorldWitnessSession(n);
         if(!n.IsHost)return;
-        for(int id=2;id<=4;id++)
+        for(int id=2;id<=PartyLimits.MaxPlayers;id++)
         {
             long lease=n.CombatPlayerLease(id);
             if(observedTravelLeases[id]==lease)continue;
@@ -35,7 +35,7 @@ public partial class ModEntry
             silent.Remove(id);
             lastContact.Remove(id);
             ClearPeerPresentation(id);
-            for(int i=2;i<=4;i++)
+            for(int i=2;i<=PartyLimits.MaxPlayers;i++)
                 if(assignments[i]?.Contains(id)==true)assignments[i]=null;
             nextSeats=0;
             worldPeerWitnesses.Remove(id);
@@ -56,7 +56,7 @@ public partial class ModEntry
         _net is {IsAlive:true} && LobbySession._inActualRun;
     private bool IsInMenu(int id)
     {
-        if(worldWitnessNet!=_net || id is <1 or >4)return false;
+        if(worldWitnessNet!=_net || id is <1 or >PartyLimits.MaxPlayers)return false;
         if(id!=1 && _net is {IsHost:false,LocalSeat:{} seat} && seat.Contains(id))
             return (seatMenus & (1<<id))!=0 && Environment.TickCount64-lastSeatAt<=3200;
         return worldPeerWitnesses.TryGetValue(id,out var frame) && frame.Activity.HasFlag(PlayerActivity.Menu) &&
@@ -282,7 +282,7 @@ public partial class ModEntry
         int separate=0;
         if(local.IsValid)
             foreach(var (id,frame) in worldPeerWitnesses)
-                if(id is >=1 and <=4 && now-frame.At<=3000 && frame.World.Run==local.Run &&
+                if(id is >=1 and <=PartyLimits.MaxPlayers && now-frame.At<=3000 && frame.World.Run==local.Run &&
                    !frame.World.SameGrid(local))
                     separate|=1<<id;
         n.SetSeparateMobGrids(separate);

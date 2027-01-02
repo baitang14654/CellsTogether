@@ -75,7 +75,7 @@ public partial class InteractionSync
             bool isActivated;
             try
             {
-                if (button.destroyed || button._level != level)
+                if (button.destroyed || !ModEntry.SameNativeProxy(button._level,level))
                 {
                     replaced |= _buttonActivationState.Remove(button);
                     continue;
@@ -130,11 +130,11 @@ public partial class InteractionSync
         if(!InterActivatorAddress.IsTier(tier))return null;
         var choice=tier switch{"Brutality"=>hotel.brutalityButton,"Tactic"=>hotel.tacticButton,
             "Survival"=>hotel.survivalButton,_=>null};
-        return choice!=null && !choice.destroyed && choice._level==candidate._level &&
+        return choice!=null && !choice.destroyed && ModEntry.SameNativeProxy(choice._level,candidate._level) &&
             choice.tier?.ToString()==tier && choice.isActivated()?choice:null;
     }
 
-    private Entity? ResolveActivator(Level level,InterPressurePlateEvent ev, bool refresh = true)
+    private Entity? ResolveActivator(Level level,InterPressurePlateEvent ev,ref bool refreshMissing,bool refresh=true)
     {
         var cache=GetInteractionCache(level);
         bool stale=false;
@@ -145,7 +145,7 @@ public partial class InteractionSync
         double bestSq=PlatePosTolerance*PlatePosTolerance;
         void Consider(Entity e, InterActivatorKind actual)
         {
-            if(e==null || e.destroyed || e._level!=level){stale=true;return;}
+            if(e==null || e.destroyed || !ModEntry.SameNativeProxy(e._level,level)){stale=true;return;}
             if(ev.Kind!=InterActivatorKind.Legacy && ev.Kind!=actual)return;
             if(ev.Kind==InterActivatorKind.RushTier && (e as BossRushTierButton)?.tier?.ToString()!=ev.Tier)return;
             var (ex,ey)=GetEntityPixelPos(e);
@@ -163,11 +163,14 @@ public partial class InteractionSync
         if(ev.Kind is InterActivatorKind.Plate or InterActivatorKind.Legacy)
             foreach(var p in cache.PressurePlates)Consider(p,InterActivatorKind.Plate);
         if(ev.Kind!=InterActivatorKind.Plate){Buttons(cache.Buttons);Buttons(cache.TriggerButtons);}
-        if(stale && refresh)
+        if(refresh && (stale || best==null && refreshMissing))
         {
-            // Do not let a stale entry hide a new plate or turn a tied match into a unique one.
+            // A newly created plate may replace an unrelated entity with no
+            // change in list lengths. Retry a miss once per batch. A stale
+            // candidate can also hide a new plate or break a real tie.
+            refreshMissing=false;
             RebuildInteractionCache(level);
-            return ResolveActivator(level,ev,false);
+            return ResolveActivator(level,ev,ref refreshMissing,false);
         }
         bool mixed=(candidates&(candidates-1))!=0;
         return !tied && best!=null && InterActivatorAddress.MayProject(ev.Kind,bestKind,mixed)?best:null;
@@ -204,12 +207,12 @@ public partial class InteractionSync
 
     private static bool ProjectPulley(Level level,PulleyAttachPoint plate)
     {
-        if(plate.destroyed || plate._level!=level || !plate.active ||
-           plate.linkedTrap is not {destroyed:false,triggered:false} trap || trap._level!=level)
+        if(plate.destroyed || !ModEntry.SameNativeProxy(plate._level,level) || !plate.active ||
+           plate.linkedTrap is not {destroyed:false,triggered:false} trap || !ModEntry.SameNativeProxy(trap._level,level))
             return true;
         // #7968 creates the ball with initGfx. #7970 assumes it exists.
         if(!trap.initialized || trap.ball==null || plate.spr==null || trap.triggerPlate==null)return false;
-        if(!trap.ball.destroyed && trap.triggerPlate==plate)plate.trigger(trap);
+        if(!trap.ball.destroyed && ModEntry.SameNativeProxy(trap.triggerPlate,plate))plate.trigger(trap);
         return true;
     }
 
@@ -249,6 +252,7 @@ public partial class InteractionSync
         {
             RunWithSuppressedRemoteCurse(() =>
             {
+                bool refreshMissing=true;
                 foreach (var ev in events)
                 {
                     if (ev.UserId > 0 && ev.UserId == localId)
@@ -256,7 +260,7 @@ public partial class InteractionSync
                     if (!IsInteractionEventForCurrentLevel(ev.LevelId))
                         continue;
 
-                    var activator=ResolveActivator(level,ev);
+                    var activator=ResolveActivator(level,ev,ref refreshMissing);
                     // A Temple switch cannot notify its map until the manager exists.
                     // Keep the sequence available for a retry during level construction.
                     if(activator==null || activator is ATSwitch && level.atManager==null)continue;

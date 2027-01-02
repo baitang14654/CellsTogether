@@ -80,7 +80,7 @@ public partial class ModEntry
     {
         if(target is not {destroyed:false,life:>0} || IsEntityDownedForCombat(target))return 0;
         if(SameNativeProxy(target,me))return room.Net.id;
-        for(int peer=1;peer<=4;peer++)
+        for(int peer=1;peer<=PartyLimits.MaxPlayers;peer++)
             if(peer!=room.Net.id && room.Seat.Contains(peer) && TryResolveRemoteCameraTarget(peer,out var remote) &&
                SameNativeProxy(target,remote))return peer;
         return 0;
@@ -115,10 +115,7 @@ public partial class ModEntry
         var stamp=new SickleStamp(room.Run,room.Seat.Epoch,room.Seat.World.Generation,room.Id,seq);
         var frame=new SickleFrame(stamp,live,broken);
         string data=frame.Encode();
-        for(int peer=2;peer<=4;peer++)
-            if(peer!=room.Net.id && room.Seat.Contains(peer) &&
-               (!room.Net.IsHost || ConfirmedSeatMember(room.Net,room.Seat,peer)))
-                room.Net.SendTogetherTo(peer,data);
+        SendBossToFollowers(room.Net,room.Seat,data);
 #if TOGETHER_QA
         ObserveSickleFrame(room,frame);
 #endif

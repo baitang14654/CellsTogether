@@ -15,7 +15,7 @@ internal readonly record struct SpectatorDoor(string Door,long Room,long Fall,in
     public static bool Notice(string[] p,bool host,int sender,NativeWorldWitness current,out string key)
     {
         key="";
-        if(!current.IsValid || p.Length!=13 || p[0]!="door" || (host?sender is <2 or >4:sender!=1) ||
+        if(!current.IsValid || p.Length!=13 || p[0]!="door" || (host?sender is <2 or >PartyLimits.MaxPlayers:sender!=1) ||
             p[1]!=current.Map || !int.TryParse(p[2],out int branch) ||
             !int.TryParse(p[3],out _) || !int.TryParse(p[4],out _) ||
             p[5].Length==0 || p[6].Length==0 ||
@@ -31,7 +31,7 @@ internal readonly record struct SpectatorDoor(string Door,long Room,long Fall,in
         now-used>=(key==prior?4000:2500);
 
     internal bool Applies(long room,long fall,int watched,long lease,long now)=>
-        Room>0 && Room==room && Fall>0 && Fall==fall && Target is >=1 and <=4 &&
+        Room>0 && Room==room && Fall>0 && Fall==fall && Target is >=1 and <=PartyLimits.MaxPlayers &&
         Target==watched && Lease>0 && Lease==lease && now<Until && now>=Until-10000;
 }
 

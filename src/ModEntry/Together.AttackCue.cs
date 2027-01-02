@@ -27,7 +27,7 @@ public partial class ModEntry
         if (nativeAttackCueDepth!=0 || replayingAttackCue ||
             _net is not {IsAlive:true} n || !LobbySession._inActualRun ||
             !MultiplayerSettingsStorage.EnableMobsSync || IsRemoteKingTransitionActive ||
-            entity is not Mob {destroyed:false,life:>0} mob || mob._level!=me?._level ||
+            entity is not Mob {destroyed:false,life:>0} mob || !SameNativeProxy(mob._level,me?._level) ||
             MobSync.ApiTryGetSyncId(mob)<=0)
         {
             renderNative();
@@ -104,7 +104,7 @@ public partial class ModEntry
             }
             var mob=MobSync.ApiTryGetMobBySyncId(id);
             if(mob is not {destroyed:false,life:>0,spr:{destroyed:false},hidden:false} ||
-                mob._level!=me?._level || !mob._isOnScreen() || mob._level.fx is not {} fx) continue;
+                !SameNativeProxy(mob._level,me?._level) || !mob._isOnScreen() || mob._level.fx is not {} fx) continue;
             pendingAttackCues.Remove(id);
             replayingAttackCue=true;
             try

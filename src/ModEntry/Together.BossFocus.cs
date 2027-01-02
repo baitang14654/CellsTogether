@@ -43,7 +43,7 @@ public partial class ModEntry
         focusCheckAt = now + 140;
         bool showParty=CanDisplayArena(now) && arenaView is {} participant && participant.Includes(n.id);
         if (!showParty && (n.CombatPartySize < 2 || !n.HasRemote) || me?._level is not {destroyed:false} level ||
-            level.game?.curLevel != level || IsRemoteKingTransitionActive || IsRecoveryBarrierBlocking(n))
+            level.game is not {} game || !SameNativeProxy(game.curLevel,level) || IsRemoteKingTransitionActive || IsRecoveryBarrierBlocking(n))
         {
             if (focusScope.Length != 0) ResetBossFocus();
             return;
@@ -68,7 +68,7 @@ public partial class ModEntry
         else if (now >= focusExpires || n.LocalSeat is not {} seat || (bossFocus.Mask & ~seat.Mask) != 0)
             bossFocus = default;
 
-        if (bossFocus.Mask == 0 && !showParty || LocalMenuOpen || level.game.curCine != null ||
+        if (bossFocus.Mask == 0 && !showParty || LocalMenuOpen || game.curCine != null ||
             dc.ui.HUD.Class.ME?.root is not {} hud || hud.getScene() is not {} scene)
         {
             CloseFocusPanel();
@@ -80,14 +80,14 @@ public partial class ModEntry
         if(showParty && arenaView is {} party)
             status=party.Held?"等待救援":party.Players==0?"正在入场":
                 $"参战 {party.Players} 人  血量 ×{n.CombatRules.Factor(LifeClass.Boss,party.Players):0.00}";
-        if(!display.Valid || focusPanel?.parent==hud && shownFocus==bossFocus && focusDisplay==display && shownArena==status)return;
+        if(!display.Valid || SameNativeProxy(focusPanel?.parent,hud) && shownFocus==bossFocus && focusDisplay==display && shownArena==status)return;
         shownArena=status;
         CloseFocusPanel();
         shownFocus=bossFocus;
         focusDisplay=display;
         bool local = shownFocus.Includes(n.id);
         var names = new List<string>();
-        for (int id = 1; id <= 4; id++)
+        for (int id = 1; id <= PartyLimits.MaxPlayers; id++)
         {
             if (!shownFocus.Includes(id)) continue;
             if (id == n.id) names.Add("你");

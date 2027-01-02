@@ -5,6 +5,8 @@ namespace DeadCellsMultiplayerMod;
 internal readonly record struct PartyPanelLayout(double Margin, double Scale, double LeftWidth,
     double RightWidth, double CardWidth, double RightX)
 {
+    internal const int PerPage = 3;
+    internal static int Pages(int peers) => Math.Max(1,(peers+PerPage-1)/PerPage);
     internal const double Height = 84;
     internal const double Gutter = 8;
     internal double Bottom => Margin + Height * Scale;

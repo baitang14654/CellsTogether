@@ -325,7 +325,7 @@ public partial class MobsSynchronization
 
     private static void ReceiveHardy(Pitcher actor,string wire,int? word,bool area,int peer,int dir,long seq,double x,double y)
     {
-        if(area || seq<=0 || !PitcherCue.Body(wire,word,out int id,out bool bossOrigin) || peer is <0 or >4 || dir is not (-1 or 1) ||
+        if(area || seq<=0 || !PitcherCue.Body(wire,word,out int id,out bool bossOrigin) || peer is <0 or >PartyLimits.MaxPlayers || dir is not (-1 or 1) ||
            LobbySession.NetRef is not {IsAlive:true,LeadsEnemyActions:false,LocalSeat:{} seat} n ||
            !seat.Contains(seat.Owner) || !seat.Contains(n.id) || n.MobLease(seat.Owner)<=0 ||
            peer!=0 && !seat.Contains(peer) || !ReplicaPitcher(actor) || ModEntry.IsRecoveryBarrierBlocking(n) ||

@@ -745,6 +745,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             dc.en.mob.Hook_Fly.fixedUpdate += Hook_Fly_fixedUpdate;
             dc.Hook_Entity.applyAttackResult += Hook_Entity_applyAttackResult_FlyLifecycle;
             dc.en.mob.Hook_Shield.applyAttackResult += ResolveShieldHit;
+            dc.en.mob.Hook_SpikedSatyr.applyAttackResult += ResolveSpikedSatyrHit;
             InstallGuestHitFeedback();
             InstallReplicaEffectFence();
             InstallShieldParry();
@@ -962,6 +963,9 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             // carry (see BeholderArenaSync). Installed last and self-guarded, so a binding mismatch
             // for one boss cannot prevent the generic hooks above from being active.
             BeholderArenaSync.InstallHooks();
+            // Once after hook installation. The worker receives only managed method handles.
+            if(System.Runtime.CompilerServices.RuntimeFeature.IsDynamicCodeCompiled)
+                ThreadPool.UnsafeQueueUserWorkItem(CompileCombatMethods,CombatMethods(entry),preferLocal:false);
         }
 
         void IOnFrameUpdate.OnFrameUpdate(double dt)
@@ -1250,7 +1254,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             if (level == null ||
                 candidateIdentityToken <= 0 ||
                 !s_levelIdentityReady ||
-                currentLevel == null || currentLevel!=level ||
+                currentLevel == null || !SameNativeMobLevel(currentLevel,level) ||
                 trackedMobs.Count <= 0)
             {
                 return false;

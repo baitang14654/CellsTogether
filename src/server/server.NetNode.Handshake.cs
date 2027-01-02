@@ -85,25 +85,19 @@ public sealed partial class NetNode
 
     private bool CompleteHostHandshake(int senderId,int installed)
     {
-        if (_role != NetRole.Host || senderId is <2 or >4)
+        if (_role != NetRole.Host || senderId is <2 or >PartyLimits.MaxPlayers)
             return false;
 
-        var newlyCompleted = false;
+        bool newlyCompleted;
+        ClientConnection? tcp = null;
+        SteamClientConnection? steam = null;
         lock (_clientsLock)
         {
             bool live = _useSteamTransport
-                ? _steamClients.TryGetValue(senderId, out var pending) && !pending.Closing
-                : _clients.ContainsKey(senderId);
+                ? _steamClients.TryGetValue(senderId, out steam) && !steam.Closing
+                : _clients.TryGetValue(senderId, out tcp);
             if (!live || !roomContent.Admit(senderId, installed)) return false;
-            if (_useSteamTransport)
-            {
-                if (_steamClients.TryGetValue(senderId, out var steamClient))
-                    newlyCompleted = steamClient.TryCompleteHandshake();
-            }
-            else if (_clients.TryGetValue(senderId, out var client))
-            {
-                newlyCompleted = client.TryCompleteHandshake();
-            }
+            newlyCompleted = steam?.TryCompleteHandshake() ?? tcp!.TryCompleteHandshake();
 
             _connectedClientCount = CountCompletedHostClientsLocked();
         }
@@ -118,7 +112,7 @@ public sealed partial class NetNode
                 _primaryRemoteId = senderId;
         }
 
-        SeedPartyHealth(senderId);
+        SeedPartyHealth(tcp,steam);
         MainThreadPump.EnqueueCriticalMainThreadCoalesced("net:remote-connected", () =>
         {
             if (!IsCurrentNetworkSession())
@@ -131,22 +125,22 @@ public sealed partial class NetNode
 
     // The transport's welcome carries the host's HP. Older guests may
     // not have taken a hit in minutes. Seed their latest values too.
-    private void SeedPartyHealth(int recipient)
+    private void SeedPartyHealth(ClientConnection? tcp, SteamClientConnection? steam)
     {
-        ClientConnection? tcp;
-        SteamClientConnection? steam;
-        lock (_clientsLock)
-        {
-            _clients.TryGetValue(recipient, out tcp);
-            _steamClients.TryGetValue(recipient, out steam);
-        }
+        // HELLO may precede the first successful Steam ID send. Allow either
+        // completion to trigger the single seed, bound to this exact connection.
+        if (steam != null && !steam.TryBeginHealthSeed()) return;
+        int recipient = steam?.AssignedId ?? tcp!.AssignedId;
+        Span<long> leases = stackalloc long[PartyLimits.Slots];
+        for (int id=2; id<=PartyLimits.MaxPlayers; id++) leases[id] = CombatPlayerLease(id);
         if (!TryGetRemoteHpSnapshots(out var snapshots)) return;
         try
         {
             foreach (var peer in snapshots)
             {
-                if (peer.Id == recipient || peer.Id is <2 or >4 || peer.MaxLife <= 0 ||
-                    !IsHostClientHandshakeComplete(peer.Id) || CombatPlayerLease(peer.Id) == 0) continue;
+                if (peer.Id == recipient || peer.Id is <2 or >PartyLimits.MaxPlayers || peer.MaxLife <= 0 ||
+                    !IsHostClientHandshakeComplete(peer.Id) || leases[peer.Id] == 0 ||
+                    leases[peer.Id] != CombatPlayerLease(peer.Id)) continue;
                 var line = new PlayerHealthFrame(peer.Life, peer.MaxLife, peer.Lif, peer.BonusLife, peer.Recover).Encode(peer.Id);
                 if (tcp != null) _ = SendLineToClientSafe(tcp, line);
                 else if (steam != null) _ = SendLineToSteamClientSafe(steam, line);

@@ -58,9 +58,7 @@ public partial class ModEntry
         if(value!=0)r.Value=value;
         else r.Support=Math.Max(0,support);
         string payload=r.Stamp.Encode(false,++r.Revision,value,value<0?BannerHeight(r.Flag):support);
-        for(int peer=2;peer<=4;peer++)
-            if(peer!=n.id && d.Seat.Contains(peer) && (!n.IsHost || ConfirmedSeatMember(n,d.Seat,peer)))
-                n.SendTogetherTo(peer,payload);
+        SendBossToFollowers(n,d.Seat,payload);
 #if TOGETHER_QA
         if(value==0){QaFlag(r,"support",support);return;}
         QaFlag(r,value switch

@@ -88,7 +88,7 @@ public partial class ModEntry
         nextRoomDetailBroadcast=now+550;
         PublishResidentDoors(n,me._level,scope,0);
         if(!n.IsHost)return;
-        for(int peer=2;peer<=4;peer++)
+        for(int peer=2;peer<=PartyLimits.MaxPlayers;peer++)
             if(TryGetHostResidentCombatBranch(n,peer,out var resident,out var verified,out _,out _,requireReady:false))
                 PublishResidentDoors(n,resident,FingerprintScope(verified),peer);
 

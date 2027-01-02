@@ -24,7 +24,7 @@ internal static class DeferredScrollWire
     internal static Choice? ReadChoice(string[] p,long actor,int sender,bool host)
     {
         if(p.Length!=7 || !PickupWire.Current(p,actor) ||
-           (host ? sender is <2 or >4 || p[0] is not ("scrollSpend" or "scrollPick") :
+           (host ? sender is <2 or >PartyLimits.MaxPlayers || p[0] is not ("scrollSpend" or "scrollPick") :
                    sender!=1 || p[0]!="scrollGrant") ||
            !int.TryParse(p[2],out int number) || number<=0 || p[3] is not ("A" or "B" or "T" or "S") ||
            !int.TryParse(p[4],out int b) || !int.TryParse(p[5],out int t) || !int.TryParse(p[6],out int s))return null;
@@ -37,7 +37,7 @@ internal static class DeferredScrollWire
         if(sender!=1 || p.Length is not (7 or 8) || p[0]!="scrollOffer" || !PickupWire.Current(p,actor) ||
            p[2]!=scope || !int.TryParse(p[3],out int offered) || offered<=last ||
            !PickupWire.Spot(p[4],out string kind,out int x,out int y) ||
-           !int.TryParse(p[5],out int owner) || owner is <1 or >4 || p[6] is not ("0" or "1"))return null;
+           !int.TryParse(p[5],out int owner) || owner is <1 or >PartyLimits.MaxPlayers || p[6] is not ("0" or "1"))return null;
         int dropId=0;
         if(p.Length==8 && (p[6]!="1" || !int.TryParse(p[7],out dropId) || dropId<=0))return null;
         var receipt=new WorldPickups.Receipt(scope,"scroll",x,y,kind,offered,p[6]=="1",dropId);

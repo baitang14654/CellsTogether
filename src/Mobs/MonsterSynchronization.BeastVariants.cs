@@ -174,7 +174,7 @@ public partial class MobsSynchronization
         var net=LobbySession.NetRef;
         if(!BeastVariantLive(b,net))return false;
         int id=ApiTryGetSyncId(b);
-        if(id<=0 || seq<=0 || i.TargetUserId is <1 or >4 || i.AttackDir is not (-1 or 1) ||
+        if(id<=0 || seq<=0 || i.TargetUserId is <1 or >PartyLimits.MaxPlayers || i.AttackDir is not (-1 or 1) ||
            i.RequiresTargetInArea)return true;
         var key=BeastKey(b);
         if(pillar)

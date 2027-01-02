@@ -5,7 +5,7 @@ namespace DeadCellsMultiplayerMod;
 // Stored under RunLaunchCoordinator.Sync, keyed by the transport connection.
 internal sealed class RushDoorBarrier
 {
-    private readonly long[] leases=new long[5];
+    private readonly long[] leases=new long[PartyLimits.Slots];
     private int sequence;
 
     internal static bool CanQueue(string? route,string? door,bool ready,bool spectator)
@@ -19,7 +19,7 @@ internal sealed class RushDoorBarrier
     internal void Clear(){sequence=0;Array.Clear(leases);}
     internal void Observe(int seq,int id,long lease,bool accepted)
     {
-        if(seq<=0 || seq<sequence || id is <2 or >4 || lease<=0)return;
+        if(seq<=0 || seq<sequence || id is <2 or >PartyLimits.MaxPlayers || lease<=0)return;
         if(seq!=sequence){Clear();sequence=seq;}
         if(accepted)leases[id]=lease;
         else if(leases[id]==lease)leases[id]=0;
@@ -28,7 +28,7 @@ internal sealed class RushDoorBarrier
     internal bool All(int seq,DoorReceipt receipt,Func<int,long> current)
     {
         if(seq<=0 || seq!=sequence || !receipt.Valid || receipt.Kind!="BossRushDoor")return false;
-        for(int id=2;id<=4;id++)
+        for(int id=2;id<=PartyLimits.MaxPlayers;id++)
             if(receipt.Token(id)!=0 && (leases[id]<=0 || current(id)!=leases[id]))return false;
         return true;
     }

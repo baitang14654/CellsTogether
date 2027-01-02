@@ -7,7 +7,7 @@ public partial class ModEntry
 {
     private NetNode? rallyNet;
     private long nextLocalRally;
-    private readonly (long Lease,long Until)[] nextPeerRally=new (long,long)[5];
+    private readonly (long Lease,long Until)[] nextPeerRally=new (long,long)[PartyLimits.Slots];
     private const int RallyCooldownMs=4200;
 
     private void ResetRallySessionIfNeeded(NetNode n)
@@ -87,7 +87,7 @@ public partial class ModEntry
 
     private void PublishRallySignal(NetNode n,int player,string map,int branch,QuickSignal signal,string? route)
     {
-        if(!n.IsHost || player is <1 or >4 || !NativeWorldRecipe.Name(map,64) || branch<0)return;
+        if(!n.IsHost || player is <1 or >PartyLimits.MaxPlayers || !NativeWorldRecipe.Name(map,64) || branch<0)return;
         n.SendTogether(RallyWire.Announce(player,map,branch,signal,route));
         ShowRallySignal(n,player,map,branch,signal,route);
     }

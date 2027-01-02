@@ -1481,7 +1481,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             if(mob is dc.en.mob.boss.Dooku mover &&
                skillId is ("@oldcc:teleport" or "@oldprep:teleport" or "@oldcc:shadowStep" or "@oldprep:shadowStep"))
             {
-                if(attackSeq<=0 || requiresTargetInArea || targetUserId is <0 or >4 ||
+                if(attackSeq<=0 || requiresTargetInArea || targetUserId is <0 or >PartyLimits.MaxPlayers ||
                    data is not (null or 0) || !ReplicaDooku(mover) || IsMobCulledLocally(mover))return;
                 if(skillId.StartsWith(OldSkillChargeCompletePacketPrefix,StringComparison.Ordinal) &&
                    !TryPrepareStep(mover,attackX,attackY,skillId=="@oldcc:shadowStep"))return;
@@ -1491,7 +1491,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             {
                 if(!IsResidentFollower(LobbySession.NetRef) && caster._level?.map?.id?.ToString()=="DookuArena")
                 {
-                    if(requiresTargetInArea || targetUserId is <0 or >4 || !ReplicaDooku(caster))return;
+                    if(requiresTargetInArea || targetUserId is <0 or >PartyLimits.MaxPlayers || !ReplicaDooku(caster))return;
                     var map=caster._level.map;
                     bats=DookuBatVolley.Open(data,attackSeq,attackX,attackY,map.wid,map.hei);
                     if(bats==null)return;
@@ -1556,7 +1556,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             if(mob is dc.en.mob.boss.KingsHand banner && skillId==ThroneStandard.Cast &&
                data is not (null or 0) && !HasResidentBranchPresentation(banner))
             {
-                if(requiresTargetInArea || targetUserId is <0 or >4 || attackDir is not (-1 or 1) ||
+                if(requiresTargetInArea || targetUserId is <0 or >PartyLimits.MaxPlayers || attackDir is not (-1 or 1) ||
                    IsMobCulledLocally(banner))return;
                 var clean=new ClientMobAttackIntent(skillId,false,null,targetUserId,attackDir);
                 WithClientNetworkAttackReplayContext(banner,()=>ModEntry.Instance?.ReplayStandards(
@@ -1724,7 +1724,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                 if(!skillId.StartsWith(OldSkillPreparePacketPrefix,StringComparison.Ordinal) &&
                    !skillId.StartsWith(OldSkillChargeCompletePacketPrefix,StringComparison.Ordinal))return;
                 if(ServantNeedsAim(mob,RootAttackSkill(skillId)) &&
-                   (attackSeq<=0 || intent.Data is not >0 || intent.TargetUserId is <1 or >4))return;
+                   (attackSeq<=0 || intent.Data is not >0 || intent.TargetUserId is <1 or >PartyLimits.MaxPlayers))return;
             }
 
             // Never bind a grid on a culled actor. A queued name is not permission to
@@ -1812,7 +1812,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                    intent.Data is not (null or 0))
                 {
                     if(attackSeq<=0 || intent.RequiresTargetInArea || intent.AttackDir is not (-1 or 1) ||
-                       intent.TargetUserId is <1 or >4 || reaper._level?.map is not {} map ||
+                       intent.TargetUserId is <1 or >PartyLimits.MaxPlayers || reaper._level?.map is not {} map ||
                        map.id?.ToString()!="DeathArena" || ScytheFlight.Read(intent.Data,map.hei) is not {} flight)return;
                     var clean=new ClientMobAttackIntent(skillId,false,null,intent.TargetUserId,intent.AttackDir);
                     WithScythe(reaper,flight,()=>ProcessClientOldSkillExecute(reaper,"scytheThrow",clean,attackSeq));
@@ -1825,7 +1825,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                     var value=mob is dc.en.mob.HauntedArmor?BeastAxeSpeed.Read(intent.Data):
                         BeastBoneArc.Read(intent.Data,intent.AttackDir);
                     if(attackSeq<=0 || intent.RequiresTargetInArea || intent.AttackDir is not (-1 or 1) ||
-                       intent.TargetUserId is <1 or >4 || value is not {} parameter)return;
+                       intent.TargetUserId is <1 or >PartyLimits.MaxPlayers || value is not {} parameter)return;
                     var clean=new ClientMobAttackIntent(skillId,false,null,intent.TargetUserId,intent.AttackDir);
                     WithAddLaunch(mob,parameter,()=>ProcessClientOldSkillExecute(mob,
                         skillId[OldSkillChargeCompletePacketPrefix.Length..],clean,attackSeq));
@@ -1954,7 +1954,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
             if(needsCue)
             {
                 if(!committed || attackSeq<=0 || intent.SkillId!=OldSkillChargeCompletePacketPrefix+normalizedSkillId ||
-                   intent.TargetUserId is <1 or >4 || !BeastCue.TryRead(normalizedSkillId,intent.Data,out cue))
+                   intent.TargetUserId is <1 or >PartyLimits.MaxPlayers || !BeastCue.TryRead(normalizedSkillId,intent.Data,out cue))
                 {
                     Log.Warning("[MobsSync] Missing DookuBeast cue skill={Skill} seq={Seq}",normalizedSkillId,attackSeq);
                     return;
@@ -2110,7 +2110,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                     else if(committed && attackSeq>0 && mob is dc.en.mob.AmazonSurvival &&
                             normalizedSkillId is ("cc" or "cc2"))
                     {
-                        if(intent.TargetUserId is <1 or >4 || intent.AttackDir is not (-1 or 1))return;
+                        if(intent.TargetUserId is <1 or >PartyLimits.MaxPlayers || intent.AttackDir is not (-1 or 1))return;
                         mob.aTarget=finishTarget;
                         mob.dir=intent.AttackDir;
                         if(!BeginServantCharge(oldSkill,intent.Data,false))return;
@@ -2232,7 +2232,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                         else if(mob is dc.en.mob.Merman && normalizedSkillId=="shoot" &&
                                 intent.SkillId=="@oldcc:shoot" && BeastArenaAdd(mob))
                         {
-                            if(attackSeq<=0 || intent.RequiresTargetInArea || intent.TargetUserId is <1 or >4 ||
+                            if(attackSeq<=0 || intent.RequiresTargetInArea || intent.TargetUserId is <1 or >PartyLimits.MaxPlayers ||
                                intent.AttackDir is not (-1 or 1))return;
                             ReplayHostCommittedFinish(oldSkill,()=>WithAddLaunch(mob,null,
                                 ()=>oldSkill.execute(null),intent.AttackDir,attackSeq));
@@ -2352,7 +2352,7 @@ namespace DeadCellsMultiplayerMod.Mobs.MobsSynchronization
                     // choice against the local Hero and could also cancel
                     // the windup when the host is outside the local area.
                     bool ball=mob is dc.en.mob.AmazonSurvival && normalizedSkillId is ("cc" or "cc2");
-                    if(ball && (intent.TargetUserId is <1 or >4 || intent.AttackDir is not (-1 or 1) ||
+                    if(ball && (intent.TargetUserId is <1 or >PartyLimits.MaxPlayers || intent.AttackDir is not (-1 or 1) ||
                         serving.chargeMaxF<=0 || serving.chargeMul<=0))return;
                     mob.aTarget=prepareTarget;
                     if(intent.AttackDir is -1 or 1)mob.dir=intent.AttackDir;

@@ -6,11 +6,11 @@ internal sealed class StoryBallot
 {
     internal readonly record struct Tally(long Round,int Yes,int Total)
     {
-        internal bool Agreed=>Total is >=2 and <=4 && Yes==Total && Round>0;
+        internal bool Agreed=>Total is >=2 and <=PartyLimits.MaxPlayers && Yes==Total && Round>0;
     }
     private sealed record View(long Seat,long Lease,string Name,long Instance,long Revision,
         long Last,long Accepted,bool Ended=false);
-    private readonly View?[] views=new View?[5];
+    private readonly View?[] views=new View?[PartyLimits.Slots];
     private long serial;
     internal const int Lifetime=1900;
     internal void Reset()=>Array.Clear(views);
@@ -39,10 +39,10 @@ internal sealed class StoryBallot
         views[player]=updated;
     }
 
-    internal long Instance(int player)=>player is >=1 and <=4 && views[player] is {Ended:false} v ? v.Instance : 0;
+    internal long Instance(int player)=>player is >=1 and <=PartyLimits.MaxPlayers && views[player] is {Ended:false} v ? v.Instance : 0;
     internal void Disconnect(int player,long currentLease)
     {
-        if(player is >=1 and <=4 && views[player]?.Lease!=currentLease)views[player]=null;
+        if(player is >=1 and <=PartyLimits.MaxPlayers && views[player]?.Lease!=currentLease)views[player]=null;
     }
 
     internal Tally Count(CombatSeat group,long now)
@@ -50,7 +50,7 @@ internal sealed class StoryBallot
         if(group.Count<2)return default;
         string? cue=null;
         long round=0;
-        for(int id=1;id<=4;id++)
+        for(int id=1;id<=PartyLimits.MaxPlayers;id++)
         {
             if(!group.Contains(id))continue;
             if(views[id] is not {Ended:false} v || v.Seat!=group.Epoch || now-v.Last>Lifetime ||
@@ -59,7 +59,7 @@ internal sealed class StoryBallot
             round=Math.Max(round,v.Revision);
         }
         int votes=0;
-        for(int id=1;id<=4;id++)
+        for(int id=1;id<=PartyLimits.MaxPlayers;id++)
             if(group.Contains(id) && views[id]?.Accepted==round)votes++;
         return new(round,votes,group.Count);
     }
@@ -78,7 +78,7 @@ internal sealed class StoryBallot
 
     internal void Leave(int player,long lease,long instance)
     {
-        if(player is >=1 and <=4 && views[player] is {} entry && entry.Lease==lease &&
+        if(player is >=1 and <=PartyLimits.MaxPlayers && views[player] is {} entry && entry.Lease==lease &&
            entry.Instance==instance)views[player]=entry with {Ended=true, Accepted=0};
     }
 }

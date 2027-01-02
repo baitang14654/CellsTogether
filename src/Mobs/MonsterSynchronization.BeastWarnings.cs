@@ -218,7 +218,7 @@ public partial class MobsSynchronization
            !IsClient(LobbySession.NetRef) || HasResidentBranchPresentation(b) ||
            !SameNativeMobLevel(b._level,currentLevel) || b._level is not {destroyed:false,map:not null} ||
            i.RequiresTargetInArea || seq<=0 || i.Data is not >0 ||
-           i.TargetUserId is <1 or >4 || i.AttackDir is not (-1 or 1))return true;
+           i.TargetUserId is <1 or >PartyLimits.MaxPlayers || i.AttackDir is not (-1 or 1))return true;
         bool flight=i.SkillId==BeastFlightWarning,fire=i.SkillId==BeastFireWarning;
         bool laser=i.SkillId==BeastLaserWarning,kindle=i.SkillId==BeastKindleWarning,bats=i.SkillId==BeastBatWarning;
         bool stomp=i.SkillId is BeastDropWarning or BeastStompWarning;

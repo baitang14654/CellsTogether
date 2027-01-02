@@ -23,7 +23,7 @@ public partial class MobsSynchronization
     {
         if(LobbySession.NetRef is not {DrivesCombat:false} net || !EarlyArenaLive(t,net) ||
            intent.RequiresTargetInArea || seq is <=0 or >int.MaxValue ||
-           intent.TargetUserId is <1 or >4 || IsMobCulledLocally(t) || t.move==null ||
+           intent.TargetUserId is <1 or >PartyLimits.MaxPlayers || IsMobCulledLocally(t) || t.move==null ||
            !EarlyArenaCue.Read(intent.SkillId,intent.Data,0,out _,out int level,out int cx) || level<1 ||
            t.get_pf() is not {} pf || !EarlyArenaCue.SweepEdge(cx,pf.left,pf.wid))return;
         if(TryEyeSweep(t) is {} old)

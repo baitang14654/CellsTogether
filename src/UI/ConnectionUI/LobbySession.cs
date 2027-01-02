@@ -667,7 +667,7 @@ namespace DeadCellsMultiplayerMod
                 SetIsMainMenu(screen, false);
                 screen.clearMenu();
                 UiBegin();
-                UiInfo("共生  ·  2–4 人联机", 0xF7FC65);
+                UiInfo($"共生  ·  2–{PartyLimits.MaxPlayers} 人联机", 0xF7FC65);
                 UiButton($"昵称  {_username}", () => OpenTextInput(screen, "修改昵称（留空恢复 Steam 名称）", _username, value =>
                 {
                     _customName = !string.IsNullOrWhiteSpace(value);
